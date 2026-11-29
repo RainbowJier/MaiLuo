@@ -1,91 +1,99 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalizeSessions, componentRel, componentSessionKey } from '../src/session-key.js';
+import { canonicalizeSessions, WORKFLOW_STAGES, createEmptyStages } from '../src/session-key.js';
 
-test('componentRel strips the configured frontend prefix and tolerates backslashes', () => {
-  assert.equal(componentRel('frontend/src/views/Order.vue', 'frontend'), 'src/views/Order.vue');
-  assert.equal(componentRel('src\\views\\Order.vue', 'frontend'), 'src/views/Order.vue');
-  assert.equal(componentRel('frontend/src/views/Order.vue', ''), 'frontend/src/views/Order.vue');
-});
-
-test('componentSessionKey is stable and bounded for long paths', () => {
-  assert.equal(componentSessionKey('src/views/Order.vue'), 'vue:src/views/Order.vue');
-  const long = `src/views/${'nested/'.repeat(40)}Order.vue`;
-  const key = componentSessionKey(long);
-  assert.match(key, /^vue:h[0-9a-z]+$/);
-  assert.equal(componentSessionKey(long), key);
-  assert.ok(key.length <= 100);
-});
-
-test('load-time cleanup drops global sessions and merges duplicates per component', () => {
+test('canonicalizeSessions drops legacy component-only sessions and normalizes requirements', () => {
   const list = [
-    { id: 1, name: '会话 1', file: '', claudeKey: 'analysis-1', projectRoot: 'D:/p' },
-    { id: 2, name: '会话 2', file: 'frontend/src/views/Order.vue', claudeKey: 'analysis-2', projectRoot: 'd:\\p' },
-    { id: 3, name: 'Order.vue', file: 'frontend/src/views/Order.vue', claudeKey: 'analysis-3',
-      projectRoot: 'D:/p', analyzed: true, data: { functions: [{ id: 'list' }] }, status: 'done' },
-    { id: 4, name: 'User.vue', file: 'frontend/src/views/User.vue', claudeKey: 'analysis-4', projectRoot: 'D:/p' }
+    { id: 1, name: 'Order.vue', file: 'frontend/src/views/Order.vue', projectRoot: 'D:/p' },
+    {
+      id: 2, isRequirement: true, name: '下单流程', claudeId: 'uuid-1', projectRoot: 'D:/p',
+      stage: 'bizFlow', status: 'running',
+      stages: { bizFlow: { data: { nodes: [{ id: 'a' }] }, confirmed: true } }
+    },
+    {
+      id: 3, isRequirement: true, name: '支付流程', claudeId: 'uuid-2', projectRoot: 'D:/p',
+      stage: 'unknown-stage', status: 'done'
+    }
   ];
-  const chatWeight = s => (s.id === 2 ? 9 : s.id === 3 ? 2 : 0);
-  const result = canonicalizeSessions(list, { frontend: 'frontend', root: 'D:/p', activeId: 2, chatWeight });
-  assert.equal(result.sessions.length, 2);
-  const order = result.sessions.find(s => s.file.endsWith('Order.vue'));
-  assert.equal(order.id, 2, 'keeps the first session id for pointer stability');
-  assert.equal(order.name, 'Order.vue', 'names the session after the Vue menu component');
-  assert.equal(order.file, 'frontend/src/views/Order.vue');
-  assert.equal(order.claudeKey, 'analysis-2', 'keeps the chat with the longest history');
-  assert.equal(order.analyzed, true, 'keeps the available analysis result');
-  assert.deepEqual(order.data, { functions: [{ id: 'list' }] });
-  assert.equal(order.status, 'done');
-  assert.equal(result.activeId, 2);
-  assert.equal(result.sessions.find(s => s.file.endsWith('User.vue')).id, 4);
+  const res = canonicalizeSessions(list, { root: 'D:/p', activeId: 1 });
+  assert.equal(res.sessions.length, 2, 'legacy Vue component session must be dropped');
+  assert.equal(res.sessions[0].id, 2);
+  assert.equal(res.sessions[0].status, 'idle', 'running status must never survive restart');
+  assert.equal(res.sessions[0].stages.bizFlow.confirmed, true);
+  assert.equal(res.sessions[1].stage, 'discuss', 'invalid stage falls back to discuss');
+  assert.equal(res.activeId, 2, 'dropped activeId falls back to first remaining requirement');
 });
 
-test('an active duplicate session is remapped to the merged component session', () => {
-  const result = canonicalizeSessions([
-    { id: 5, file: 'frontend/src/views/A.vue', projectRoot: 'D:/p' },
-    { id: 6, file: 'frontend/src/views/A.vue', projectRoot: 'D:/p', analyzed: true, data: { functions: [] } }
-  ], { frontend: 'frontend', root: 'D:/p', activeId: 6 });
-  assert.equal(result.sessions.length, 1);
-  assert.equal(result.activeId, 5);
-  assert.equal(result.sessions[0].analyzed, true);
+test('reload preserves completed replies and drafts, but clears in-flight operation state', () => {
+  const res = canonicalizeSessions([{
+    id: 1, isRequirement: true, name: '重载回归', claudeId: 'reload-session',
+    stage: 'discuss', status: 'running', runningStage: 'discuss',
+    runningRequestId: 'old-request', runningGuideKey: 'goal',
+    guide: { goal: '尚未提交的新草稿' }, guideStep: 2,
+    replies: { goal: { text: '上次已完成的回复', answer: '上次提交的答案', updatedAt: '2026-11-28T02:00:00.000Z' } },
+    notes: '保留备注', stages: createEmptyStages(),
+  }], { activeId: 1 });
+  const s = res.sessions[0];
+  assert.equal(res.activeId, 1);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.runningStage, null);
+  assert.ok(!s.runningRequestId && !s.runningGuideKey, 'reload must never resume an in-flight request');
+  assert.equal(s.guide.goal, '尚未提交的新草稿');
+  assert.equal(s.guideStep, 2);
+  assert.equal(s.notes, '保留备注');
+  assert.deepEqual(s.replies.goal, {
+    text: '上次已完成的回复', answer: '上次提交的答案', updatedAt: '2026-11-28T02:00:00.000Z',
+    followUps: [], ignored: [],
+  });
 });
 
-test('the same component in different projects stays as two independent sessions', () => {
-  const result = canonicalizeSessions([
-    { id: 1, file: 'frontend/src/views/Order.vue', projectRoot: 'D:/a' },
-    { id: 2, file: 'frontend/src/views/Order.vue', projectRoot: 'D:/b' }
-  ], { frontend: 'frontend', root: 'D:/a' });
-  assert.equal(result.sessions.length, 2);
-  assert.deepEqual(result.sessions.map(s => s.id), [1, 2]);
+test('reload ignores malformed or unknown reply entries without dropping valid replies', () => {
+  const res = canonicalizeSessions([{
+    id: 1, isRequirement: true, name: '回复归一化',
+    replies: {
+      goal: { text: '  有效回复  ', answer: '回答' },
+      background: { text: '   ' }, roles: null, flow: { text: 123 },
+      exceptions: [], data: 'bad', unknown: { text: '不属于引导步骤' },
+    },
+  }]);
+  assert.deepEqual(res.sessions[0].replies, {
+    goal: { text: '有效回复', answer: '回答', updatedAt: null, followUps: [], ignored: [] },
+  });
 });
 
-test('an activeId whose session disappeared falls back to the first remaining session', () => {
-  const result = canonicalizeSessions([
-    { id: 1, file: '', claudeKey: 'analysis-1', projectRoot: 'D:/p' },
-    { id: 2, file: 'frontend/src/views/A.vue', projectRoot: 'D:/p' }
-  ], { frontend: 'frontend', root: 'D:/p', activeId: 1 });
-  assert.equal(result.sessions.length, 1);
-  assert.equal(result.activeId, 2);
+test('follow-up threads are normalized, capped and deduplicated on reload', () => {
+  const res = canonicalizeSessions([{
+    id: 1, isRequirement: true, name: '追问归一',
+    replies: {
+      goal: {
+        text: '主回复', answer: '回答', updatedAt: 't',
+        followUps: [
+          { question: 'Q1', text: ' A1 ' },
+          { question: 'Q2', text: 'A2', updatedAt: 't2' },
+          { question: 'Q3', text: 'A3' },
+          { question: 'Q4', text: '   ' },
+        ],
+        ignored: ['缺口A', '缺口A', '  ', null],
+      },
+    },
+  }]);
+  const reply = res.sessions[0].replies.goal;
+  assert.equal(reply.followUps.length, 2, 'only the latest two follow-ups survive reload');
+  assert.deepEqual(reply.followUps.map(f => f.text), ['A2', 'A3']);
+  assert.deepEqual(reply.ignored, ['缺口A']);
 });
 
-test('sessions of the current project are re-based onto the configured frontend dir', () => {
-  const result = canonicalizeSessions([
-    { id: 1, file: 'frontend\\src\\views\\A.vue', projectRoot: 'D:\\p' }
-  ], { frontend: 'frontend\\src\\views', root: 'D:/p' });
-  assert.equal(result.sessions[0].file, 'frontend/src/views/A.vue');
-  assert.equal(result.sessions[0].name, 'A.vue');
-});
-
-test('sessions of another project are never re-prefixed with the current frontend dir', () => {
-  // file 是相对「它自己项目」的前端目录记录的。用当前项目的前端配置去重拼，每次启动都会把
-  // 别人的路径越拼越长（web/src/… → frontend/src/views/web/src/…），而且会被存回磁盘。
-  const stored = { id: 7, file: 'web/src/views/Login.vue', projectRoot: 'D:/other', analyzed: true, data: { functions: [{ id: 'a' }] } };
-  let file = stored.file;
-  for (const frontend of ['frontend', 'frontend/src/views', 'admin']) {   // 在不同项目配置下来回启动
-    const result = canonicalizeSessions([{ ...stored, file }], { frontend, root: 'D:/current' });
-    file = result.sessions[0].file;
-  }
-  assert.equal(file, 'web/src/views/Login.vue');
-  assert.equal(canonicalizeSessions([{ ...stored, file: 'web\\src\\views\\Login.vue' }], { frontend: 'frontend', root: 'D:/current' })
-    .sessions[0].file, 'web/src/views/Login.vue', 'only separators are normalized');
+test('canonicalizeSessions deduplicates by claudeId and keeps the richer workflow state', () => {
+  const s1 = { id: 10, isRequirement: true, name: '需求A', claudeId: 'same-uuid', stage: 'discuss', stages: createEmptyStages() };
+  const s2 = {
+    id: 11, isRequirement: true, name: '需求A-更新', claudeId: 'same-uuid', stage: 'apiFlow',
+    stages: { ...createEmptyStages(), bizFlow: { data: { nodes: [] }, confirmed: true } }
+  };
+  const res = canonicalizeSessions([s1, s2], { root: 'D:/p', activeId: 11 });
+  assert.equal(res.sessions.length, 1);
+  assert.equal(res.sessions[0].id, 10);
+  // 未开放的阶段（apiFlow）被收敛回需求讨论；数据槽位保留
+  assert.equal(res.sessions[0].stage, 'discuss');
+  assert.equal(res.activeId, 10, 'activeId remapped to surviving duplicate');
+  assert.deepEqual(WORKFLOW_STAGES, ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
 });

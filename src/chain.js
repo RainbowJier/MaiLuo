@@ -8,6 +8,10 @@ export const NODE_STYLE = {
   logic:{ bg: '#D97757' },
   data: { bg: '#5A6E8C' },
   err:  { bg: '#B54A35', label: '#B54A35' },
+  start:    { bg: '#5F7D58' },
+  step:     { bg: '#D97757' },
+  decision: { bg: '#B08034' },
+  end:      { bg: '#5A6E8C' },
 };
 /** HTTP 节点统一使用 GET 的绿色（不再按方法着色） */
 export const METHOD_COLOR = { get: '#5F7D58', post: '#5F7D58', put: '#5F7D58', delete: '#5F7D58' };
@@ -146,5 +150,103 @@ export function buildFnGraph(fn) {
     }
     links.push(baseLink(srcName, errName, '✗ 失败', { c: 0.12, color: '#C96A54', type: 'dashed', labelColor: '#B54A35' }));
   });
+  return { nodes, links };
+}
+
+/**
+ * 业务流程图：基于有向边做无环分层（BFS/最长前驱层），自动计算 (x, y) 坐标，
+ * 回环边（loop）以较大曲率绕行，避免与主流程边重叠。
+ */
+export function buildBizFlowGraph(bizFlow, width = 900) {
+  const rawNodes = Array.isArray(bizFlow?.nodes) ? bizFlow.nodes : [];
+  const rawEdges = Array.isArray(bizFlow?.edges) ? bizFlow.edges : [];
+  if (!rawNodes.length) return { nodes: [], links: [] };
+
+  const out = new Map(rawNodes.map(n => [n.id, []]));
+  const inDeg = new Map(rawNodes.map(n => [n.id, 0]));
+  for (const e of rawEdges) {
+    if (!out.has(e.from) || !out.has(e.to) || e.from === e.to) continue;
+    // 回环边不参与前向分层，避免形成环导致全部节点塌缩
+    if (e.kind === 'loop') continue;
+    out.get(e.from).push(e.to);
+    inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1);
+  }
+
+  // Kahn 拓扑分层；遇到非 loop 标记的隐式环时，按剩余节点顺序补层
+  const layer = new Map();
+  const queue = [];
+  for (const n of rawNodes) {
+    if ((inDeg.get(n.id) || 0) === 0) { layer.set(n.id, 0); queue.push(n.id); }
+  }
+  if (!queue.length) { layer.set(rawNodes[0].id, 0); queue.push(rawNodes[0].id); }
+
+  const visited = new Set();
+  while (queue.length) {
+    const u = queue.shift();
+    if (visited.has(u)) continue;
+    visited.add(u);
+    const lu = layer.get(u) ?? 0;
+    for (const v of out.get(u) || []) {
+      layer.set(v, Math.max(layer.get(v) ?? 0, lu + 1));
+      const nextDeg = (inDeg.get(v) || 0) - 1;
+      inDeg.set(v, nextDeg);
+      if (nextDeg <= 0 && !visited.has(v)) queue.push(v);
+    }
+  }
+  let maxLayer = Math.max(0, ...layer.values());
+  for (const n of rawNodes) {
+    if (!layer.has(n.id)) layer.set(n.id, ++maxLayer);
+  }
+
+  const cols = new Map();
+  for (const n of rawNodes) {
+    const l = layer.get(n.id);
+    if (!cols.has(l)) cols.set(l, []);
+    cols.get(l).push(n);
+  }
+  const colKeys = [...cols.keys()].sort((a, b) => a - b);
+  const startX = 90;
+  const colGap = Math.max(120, Math.min(200, (width - 180) / Math.max(1, colKeys.length - 1)));
+  const maxRows = Math.max(1, ...[...cols.values()].map(a => a.length));
+  const rowGap = 115;
+  const centerY = Math.max(160, (maxRows * rowGap) / 2 + 40);
+
+  const idToNodeName = new Map();
+  const nodes = [];
+  colKeys.forEach((lk, ci) => {
+    const list = cols.get(lk);
+    const x = startX + ci * colGap;
+    const topY = centerY - ((list.length - 1) * rowGap) / 2;
+    list.forEach((n, ri) => {
+      const y = topY + ri * rowGap;
+      const nodeName = `${n.id}::${n.label}`;
+      idToNodeName.set(n.id, nodeName);
+      const size = n.type === 'start' || n.type === 'end' ? 46 : (n.type === 'decision' ? 44 : 40);
+      const tipParts = [];
+      if (n.actor) tipParts.push(`角色：${escapeHtml(n.actor)}`);
+      if (n.desc) tipParts.push(escapeHtml(n.desc));
+      nodes.push(baseNode(nodeName, x, y, size, n.type, {
+        short: cut(n.label, 12),
+        tip: tipParts.join('<br/>'),
+        pos: ri % 2 === 0 ? 'bottom' : 'top',
+        fSize: 10.5
+      }));
+    });
+  });
+
+  const links = rawEdges
+    .filter(e => idToNodeName.has(e.from) && idToNodeName.has(e.to))
+    .map(e => {
+      const isLoop = e.kind === 'loop';
+      const isBranch = e.kind === 'branch';
+      return baseLink(idToNodeName.get(e.from), idToNodeName.get(e.to), e.label || '', {
+        color: isLoop ? '#5A6E8C' : (isBranch ? '#B08034' : '#B3B0A6'),
+        type: isLoop || isBranch ? 'dashed' : 'solid',
+        c: isLoop ? 0.35 : (isBranch ? 0.16 : 0.06),
+        labelColor: isLoop ? '#5A6E8C' : (isBranch ? '#B08034' : '#83827D'),
+        showLabel: !!e.label
+      });
+    });
+
   return { nodes, links };
 }

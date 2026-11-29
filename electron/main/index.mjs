@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs';
 import { readJson, writeJson } from './persist.mjs';
-import { detectProjects, scanVueFiles } from './project.mjs';
+import { detectProjects } from './project.mjs';
 import { createTerminalHost, resolveClaudeExecutable } from './terminal-host.mjs';
 import nodePty from 'node-pty';
 
@@ -128,7 +128,7 @@ const terminalHost = createTerminalHost({
   debug: (line) => debugLog(line)
 });
 setInterval(() => terminalHost.tick(), 1000).unref();
-for (const action of ['start', 'write', 'resize', 'stop', 'analyze', 'cancel']) {
+for (const action of ['start', 'write', 'resize', 'stop', 'analyze', 'cancel', 'inject']) {
   ipcMain.handle(`terminal:${action}`, async (event, data) => {
     if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame)
       throw new Error('不受信任的终端请求');
@@ -153,7 +153,6 @@ ipcMain.handle('dialog:selectFolder', async () => {
 });
 
 ipcMain.handle('project:detect', async (_e, root) => detectProjects(root));
-ipcMain.handle('project:scanVue', async (_e, root, frontend) => scanVueFiles(root, frontend));
 
 ipcMain.handle('config:get', async () => {
   const c = await readJson('config.json', {});
@@ -166,9 +165,6 @@ ipcMain.handle('sessions:save', async (_e, data) => { await writeJson('sessions.
 
 ipcMain.handle('layouts:load', async () => readJson('layouts.json', {}));
 ipcMain.handle('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });
-
-ipcMain.handle('groups:load', async () => readJson('groups.json', {}));
-ipcMain.handle('groups:save', async (_e, data) => { await writeJson('groups.json', data); return true; });
 
 ipcMain.handle('claude:check', async () => {
   // 与终端走同一个解析器（原生 claude.exe，不经 shell）：状态栏显示「已检测到」时，

@@ -15,7 +15,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { S, activeSession, setTerminalState } from '../store.js';
+import { S, activeSession, setTerminalState, recoverTerminalRequest } from '../store.js';
 
 const hostEl = ref(null);
 const alive = ref(false);
@@ -56,7 +56,15 @@ async function start(s = session()) {
       setTerminalState({ alive: false, error: error.value });
       return;
     }
+    await recoverTerminalRequest(s.claudeId, result.busy);
+    if (seq !== startSeq || !term) return;
     alive.value = true;
+    // 复用的 PTY 不一定再输出启动消息，不能依赖下一次 data 才恢复可发送状态。
+    if (result.restarted === false) setTerminalState({ alive: true, error: '' });
+  } catch (e) {
+    if (seq !== startSeq || !term) return;
+    error.value = e?.message || '无法重新连接原生 Claude Code 终端';
+    setTerminalState({ alive: false, error: error.value });
   } finally {
     if (seq === startSeq) starting.value = false;
   }
@@ -128,6 +136,7 @@ watch(() => [S.activeId, session()?.claudeId, session()?.projectRoot], () => {
   if (!session()?.projectRoot) { alive.value = false; return; }
   void start();
 });
+watch(() => S.terminalFocusNonce, () => { if (S.terminalOpen) focusTerminal(); });
 watch(alive, v => { if (v) refit(); });
 
 onBeforeUnmount(() => {

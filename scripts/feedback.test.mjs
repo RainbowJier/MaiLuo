@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseFeedback, feedbackSummary, pendingFeedbackItems, visibleFeedbackItems,
+  cleanFeedbackLine, locateDraftAnswer, rewriteDraftAnswer, MAX_FEEDBACK_ITEMS,
+} from '../src/feedback.js';
+
+test('structured replies split understanding, inline gaps and questions', () => {
+  const parsed = parseFeedback([
+    '理解：把扫描仪配置导出成 Excel。',
+    '缺口：导出范围未定；密码与租户信息需脱敏；是否包含扫描文件列表。',
+    '追问：导出的是配置本身还是扫描文件清单？；需要按租户拆分吗？',
+  ].join('\n'));
+  assert.equal(parsed.structured, true);
+  assert.equal(parsed.understanding, '把扫描仪配置导出成 Excel。');
+  assert.deepEqual(parsed.gaps, ['导出范围未定', '密码与租户信息需脱敏', '是否包含扫描文件列表。']);
+  assert.deepEqual(parsed.questions, ['导出的是配置本身还是扫描文件清单？', '需要按租户拆分吗？']);
+  assert.equal(feedbackSummary(parsed), '5 个待确认');
+  assert.deepEqual(pendingFeedbackItems(parsed), [
+    '导出范围未定', '密码与租户信息需脱敏', '是否包含扫描文件列表。',
+    '导出的是配置本身还是扫描文件清单？', '需要按租户拆分吗？',
+  ]);
+});
+
+test('「无」is not counted as a gap or question', () => {
+  const parsed = parseFeedback('理解：导出配置\n缺口：无\n追问：无');
+  assert.equal(parsed.structured, true);
+  assert.deepEqual(parsed.gaps, []);
+  assert.deepEqual(parsed.questions, []);
+  assert.equal(feedbackSummary(parsed), '0 个待确认');
+});
+
+test('gaps and questions merge into 待确认 and drop punctuation-only duplicates', () => {
+  const parsed = parseFeedback([
+    '理解：导出扫描仪配置',
+    '缺口：谁有导出权限。；导出范围',
+    '追问：谁有导出权限；导出列',
+  ].join('\n'));
+  assert.deepEqual(pendingFeedbackItems(parsed), ['谁有导出权限。', '导出范围', '导出列']);
+  assert.equal(feedbackSummary(parsed), '3 个待确认');
+});
+
+test('multi-line items under a section are collected and capped', () => {
+  const lines = ['理解：一句话', '缺口：'];
+  for (let i = 0; i < 8; i++) lines.push(`- 缺口条目 ${i}`);
+  const parsed = parseFeedback(lines.join('\n'));
+  assert.equal(parsed.gaps.length, MAX_FEEDBACK_ITEMS);
+  assert.equal(parsed.gaps[0], '缺口条目 0');
+});
+
+test('legacy markdown replies fall back to a cleaned first-line summary', () => {
+  const parsed = parseFeedback([
+    '## 我理解的需求',
+    '',
+    '在扫描仪接入模块里增加 **导出 Excel** 功能，使用 `GET /platform/scanner/config/get`。',
+    '',
+    '## 遗漏或矛盾',
+    '1. **导出对象有歧义**，需要确认。',
+  ].join('\n'));
+  assert.equal(parsed.structured, false);
+  assert.equal(parsed.understanding, '在扫描仪接入模块里增加 导出 Excel 功能，使用 GET /platform/scanner/config/get。');
+  assert.deepEqual(parsed.gaps, []);
+  const texts = parsed.lines.map(l => l.text);
+  assert.ok(texts.includes('我理解的需求'), 'heading kept as text');
+  assert.ok(texts.includes('在扫描仪接入模块里增加 导出 Excel 功能，使用 GET /platform/scanner/config/get。'), 'bold and code markers stripped');
+  assert.ok(texts.includes('导出对象有歧义，需要确认。'), 'ordered-list marker stripped');
+  assert.equal(parsed.lines.find(l => l.text === '我理解的需求').heading, true);
+  assert.equal(feedbackSummary(parsed), '自由回复');
+});
+
+test('a plain 问题： line in a legacy reply does not switch it to structured', () => {
+  const parsed = parseFeedback('## 结论\n\n问题：需要确认导出范围。\n这是正文。');
+  assert.equal(parsed.structured, false);
+  assert.equal(parsed.questions.length, 0);
+  assert.ok(parsed.lines.some(l => l.text === '问题：需要确认导出范围。'));
+});
+
+test('answered draft blocks are located and overwritten in place', () => {
+  const draft = '原始回答\n\n问题：谁有导出权限\n回答：仅管理员\n\n问题：导出范围\n回答：当前租户';
+  assert.equal(locateDraftAnswer(draft, '谁有导出权限')?.answer, '仅管理员');
+  assert.equal(locateDraftAnswer(draft, '不存在的问题'), null);
+  assert.equal(rewriteDraftAnswer(draft, '不存在的问题', '回答'), null);
+
+  const next = rewriteDraftAnswer(draft, '谁有导出权限', '管理员 + 审计');
+  assert.equal(next.previous, '仅管理员');
+  assert.equal(next.text, '原始回答\n\n问题：谁有导出权限\n回答：管理员 + 审计\n\n问题：导出范围\n回答：当前租户');
+});
+
+test('an unchanged answer reports the existing block without rewriting the draft', () => {
+  const draft = '问题：导出范围\n回答：当前租户';
+  assert.deepEqual(rewriteDraftAnswer(draft, '导出范围', '当前租户'), { text: draft, previous: '当前租户' });
+});
+
+test('overwriting also drops duplicate blocks left by the old append behavior', () => {
+  const draft = '问题：导出范围\n回答：旧值\n\n问题：导出范围\n回答：另一个旧值';
+  assert.deepEqual(rewriteDraftAnswer(draft, '导出范围', '新值'), {
+    text: '问题：导出范围\n回答：新值',
+    previous: '旧值',
+  });
+});
+
+test('questions with regex characters still match their own block', () => {
+  const draft = '问题：导出（Excel）？\n回答：是';
+  assert.equal(rewriteDraftAnswer(draft, '导出（Excel）？', '否').text, '问题：导出（Excel）？\n回答：否');
+});
+
+test('ignored items are filtered by exact text', () => {
+  const items = ['A', 'B', 'C'];
+  assert.deepEqual(visibleFeedbackItems(items, ['B']), ['A', 'C']);
+  assert.deepEqual(visibleFeedbackItems(items, []), items);
+  assert.deepEqual(visibleFeedbackItems(items, ['B', 'B']), ['A', 'C']);
+});
+
+test('cleanFeedbackLine strips inline markdown without touching ordinary punctuation', () => {
+  assert.equal(cleanFeedbackLine('**重点**：`code` 与 [链接](https://x)'), '重点：code 与 链接');
+  assert.equal(cleanFeedbackLine('正常的一句话，不需要改动。'), '正常的一句话，不需要改动。');
+});

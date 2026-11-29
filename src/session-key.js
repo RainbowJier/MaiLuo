@@ -1,4 +1,21 @@
-/** 会话身份：一个 Vue 组件（菜单）固定一条会话。与 Vue 无关，可单测。 */
+/** 需求工作流会话模型与载入归一（纯函数，与 Vue 无关，可单测）。 */
+
+export const WORKFLOW_STAGES = ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
+
+/**
+ * 当前开放的流水线阶段（UI 可进入/可执行）。
+ * 引擎与数据模型仍保留全部五阶段，收口在这里即可整体放开。
+ */
+export const ENABLED_STAGES = ['discuss'];
+
+export const STAGE_LABELS = {
+  discuss:   '需求讨论',
+  digest:    '提炼画像',
+  bizFlow:   '业务流程',
+  apiFlow:   '接口流程图',
+  tasks:     '拆分任务',
+  implement: '功能实现',
+};
 
 export function rootKey(value) {
   const raw = String(value || '').trim().replace(/\\/g, '/');
@@ -7,80 +24,168 @@ export function rootKey(value) {
   return /^[a-z]:(?:\/|$)/i.test(raw) || raw.startsWith('//') ? key.toLowerCase() : key;
 }
 
-/** 把前端目录前缀剥掉：frontend/src/views/A.vue -> src/views/A.vue */
-export function componentRel(file, frontend = '') {
-  let raw = String(file || '').replace(/\\/g, '/');
-  const fe = String(frontend || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  if (fe && raw.startsWith(`${fe}/`)) raw = raw.slice(fe.length + 1);
-  return raw;
-}
-
-export function componentSessionKey(rel) {
-  const r = String(rel || '').replace(/\\/g, '/');
-  if (`vue:${r}`.length <= 100) return `vue:${r}`;
-  let h = 0;
-  for (let i = 0; i < r.length; i++) h = (h * 31 + r.charCodeAt(i)) >>> 0;
-  return `vue:h${h.toString(36)}`;
-}
-
-const basename = rel => String(rel || '').split('/').pop() || '';
-
-function displayFile(rel, frontend) {
-  const fe = String(frontend || '').replace(/\\/g, '/').replace(/\/+$/, '');
-  return fe ? `${fe}/${rel}` : rel;
-}
-
-function mergeTwo(a, b, rel, chatWeight) {
-  const chatSrc = chatWeight(b) > chatWeight(a) ? b : a;
-  const dataSrc = a.analyzed && a.data ? a : b.analyzed && b.data ? b : (a.id >= b.id ? a : b);
-  const termSrc = (b.term?.length || 0) > (a.term?.length || 0) ? b : a;
-  const hasData = !!(dataSrc.analyzed && dataSrc.data);
+export function createEmptyStages() {
   return {
-    ...dataSrc,
+    bizFlow:   { data: null, confirmed: false, updatedAt: null },
+    apiFlow:   { data: null, confirmed: false, updatedAt: null },
+    tasks:     { data: null, confirmed: false, updatedAt: null },
+    implement: { data: null, confirmed: false, updatedAt: null },
+  };
+}
+
+/** 需求画像：讨论阶段的结构化沉淀，自动附加到后续各阶段提示词 */
+export function createEmptyProfile() {
+  return { goal: '', background: '', scope: '', constraints: '', acceptance: [] };
+}
+
+export function normalizeProfile(raw) {
+  const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    goal: String(p.goal || ''),
+    background: String(p.background || ''),
+    scope: String(p.scope || ''),
+    constraints: String(p.constraints || ''),
+    acceptance: Array.isArray(p.acceptance) ? p.acceptance.map(x => String(x ?? '')).filter(x => x.trim()) : [],
+  };
+}
+
+/** 引导式访谈步骤：MaiLuo 一步一步向用户提问，把答案整理后发给 agent 讨论 */
+export const GUIDE_STEPS = [
+  { key: 'goal',       title: '需求目标',   question: '这个需求要解决什么问题？希望达成什么效果？',
+    placeholder: '例如：支持用户下单时叠加使用优惠券，并在库存不足时给出替代建议' },
+  { key: 'background', title: '业务背景',   question: '为什么现在要做这个需求？业务背景或动机是什么？',
+    placeholder: '例如：大促临近，现有下单流程不支持优惠叠加，运营无法配置组合活动' },
+  { key: 'roles',      title: '角色与职责', question: '有哪些角色参与这个业务？各自负责或关注什么？',
+    placeholder: '例如：用户（下单）、运营（配置活动）、库存服务（扣减/回补）、风控（拦截异常单）' },
+  { key: 'flow',       title: '主流程场景', question: '正常情况下，业务从头到尾怎么走？按步骤描述。',
+    placeholder: '例如：选商品 → 领券 → 提交订单（自动选最优券组合）→ 扣库存 → 支付 → 生成订单' },
+  { key: 'exceptions', title: '异常与边界', question: '哪些情况会失败或需要特殊处理？',
+    placeholder: '例如：库存不足、优惠券过期/不可叠加、并发下单超卖、支付超时回补库存' },
+  { key: 'data',       title: '数据与接口', question: '涉及哪些核心数据/实体？对接口形态有什么预期？',
+    placeholder: '例如：订单、订单明细、优惠券模板/用户券；期望提供下单、取消、查询接口' },
+  { key: 'nonfunc',    title: '非功能约束', question: '有性能、安全、兼容性、合规等方面的要求吗？',
+    placeholder: '例如：下单接口 P95 < 300ms；优惠计算需审计日志；兼容现有 Vue2 页面' },
+];
+
+export function createEmptyGuide() {
+  const g = {};
+  for (const s of GUIDE_STEPS) g[s.key] = '';
+  return g;
+}
+
+export function normalizeGuide(raw) {
+  const g = createEmptyGuide();
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  for (const k of Object.keys(g)) g[k] = String(src[k] || '');
+  return g;
+}
+
+/** 每一步最多允许的追问轮数：追问只补充细节，不把一步变成无限对话。 */
+export const MAX_FOLLOW_UPS = 2;
+
+export function normalizeReplies(raw) {
+  const replies = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return replies;
+  for (const { key } of GUIDE_STEPS) {
+    const reply = raw[key];
+    if (!reply || typeof reply !== 'object' || typeof reply.text !== 'string' || !reply.text.trim()) continue;
+    const followUps = (Array.isArray(reply.followUps) ? reply.followUps : [])
+      .filter(f => f && typeof f === 'object' && typeof f.text === 'string' && f.text.trim())
+      .slice(-MAX_FOLLOW_UPS)
+      .map(f => ({
+        question: String(f.question || '').trim(),
+        text: f.text.trim(),
+        updatedAt: typeof f.updatedAt === 'string' ? f.updatedAt : null,
+      }));
+    const ignored = [...new Set((Array.isArray(reply.ignored) ? reply.ignored : [])
+      .map(x => String(x ?? '').trim()).filter(Boolean))];
+    replies[key] = {
+      text: reply.text.trim(), answer: String(reply.answer || ''),
+      updatedAt: typeof reply.updatedAt === 'string' ? reply.updatedAt : null,
+      followUps,
+      ignored,
+    };
+  }
+  return replies;
+}
+
+export function normalizeGuideStep(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) ? Math.max(0, Math.min(GUIDE_STEPS.length - 1, n)) : 0;
+}
+
+function normalizeStageSlot(raw) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const data = s.data && typeof s.data === 'object' ? s.data : null;
+  return {
+    data,
+    confirmed: !!(data && s.confirmed),
+    updatedAt: s.updatedAt || null,
+  };
+}
+
+export function normalizeStages(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    bizFlow:   normalizeStageSlot(src.bizFlow),
+    apiFlow:   normalizeStageSlot(src.apiFlow),
+    tasks:     normalizeStageSlot(src.tasks),
+    implement: normalizeStageSlot(src.implement),
+  };
+}
+
+function mergeTwo(a, b) {
+  const score = s => WORKFLOW_STAGES.reduce(
+    (n, k) => n + (s.stages?.[k]?.data ? 2 : 0) + (s.stages?.[k]?.confirmed ? 1 : 0),
+    0
+  );
+  const primary = score(b) > score(a) ? b : a;
+  return {
+    ...primary,
     id: a.id,
-    name: basename(rel),
-    file: a.file,
-    projectRoot: a.projectRoot,
-    claudeKey: chatSrc.claudeKey || dataSrc.claudeKey || componentSessionKey(rel),
-    claudeId: chatSrc.claudeId || dataSrc.claudeId || null,
-    claudeStatus: chatSrc.claudeStatus || dataSrc.claudeStatus || 'idle',
-    claudeError: dataSrc.claudeError || chatSrc.claudeError || '',
-    backend: dataSrc.backend || chatSrc.backend || '',
-    term: termSrc.term || a.term || [],
-    analyzed: hasData,
-    data: hasData ? dataSrc.data : null,
-    status: hasData ? 'done' : (dataSrc.status || 'idle')
+    name: primary.name || a.name,
+    projectRoot: a.projectRoot || primary.projectRoot,
+    claudeId: primary.claudeId || a.claudeId || null,
+    status: primary.status === 'running' ? 'idle' : (primary.status || 'idle'),
   };
 }
 
 /**
- * 载入时归一：丢弃没有组件归属的旧版全局会话；同一项目内的同一组件只保留一份，
- * 合并时取最完整的分析结果、最长的对话历史和终端输出。
+ * 载入时归一：丢弃旧版仅绑定 Vue 组件的历史会话，按 claudeId（或 id）去重，
+ * 确保阶段结构完整且不把上次残留的 running 状态带进新会话。
  */
-export function canonicalizeSessions(list, { frontend = '', root = '', activeId = null, chatWeight = () => 0 } = {}) {
+export function canonicalizeSessions(list, { root = '', activeId = null } = {}) {
   const slots = new Map();
   const order = [];
   const remap = new Map();
   for (const raw of Array.isArray(list) ? list : []) {
     if (!raw || typeof raw !== 'object') continue;
-    const projectRoot = raw.projectRoot || root;
-    // 其它项目的会话：file 是相对它自己项目的前端目录记录的。不能用「当前项目」的前端配置
-    // 给它重新加前缀——两个项目前端目录不同时，每次启动都会把别人的路径越拼越长，还会被存回磁盘。
-    const foreign = !!root && rootKey(projectRoot) !== rootKey(root);
-    const rel = componentRel(raw.file, frontend);
-    if (!rel) continue;
-    const key = `${rootKey(projectRoot)}|${componentSessionKey(rel)}`;
+    const isReq = !!(raw.isRequirement || raw.stages || WORKFLOW_STAGES.includes(raw.stage));
+    if (!isReq) continue;
+    const projectRoot = raw.projectRoot || root || '';
+    // 未开放的阶段一律收敛回需求讨论（历史数据保留在 stages 槽位里，不删）
+    const stage = ENABLED_STAGES.includes(raw.stage) ? raw.stage : 'discuss';
+    const stages = normalizeStages(raw.stages);
+    const key = raw.claudeId ? `cid:${raw.claudeId}` : `id:${raw.id}`;
     const session = {
-      ...raw,
-      name: basename(rel),
-      file: foreign ? String(raw.file).replace(/\\/g, '/') : displayFile(rel, frontend),
+      id: raw.id,
+      isRequirement: true,
+      name: String(raw.name || '未命名需求').trim() || '未命名需求',
+      notes: String(raw.notes || ''),
       projectRoot,
+      frontend: String(raw.frontend || ''),
+      backend: String(raw.backend || ''),
       claudeId: raw.claudeId || null,
-      claudeStatus: raw.claudeStatus || 'idle',
-      claudeError: raw.claudeError || '',
-      claudeMessages: [],
-      claudePermissions: [],
-      term: raw.term || []
+      claudeError: String(raw.claudeError || ''),
+      stage,
+      stages,
+      profile: normalizeProfile(raw.profile),
+      guide: normalizeGuide(raw.guide),
+      replies: normalizeReplies(raw.replies),
+      guideStep: normalizeGuideStep(raw.guideStep),
+      openQuestions: (Array.isArray(raw.openQuestions) ? raw.openQuestions : []).map(String).filter(Boolean),
+      status: raw.status === 'running' ? 'idle' : (raw.status || 'idle'),
+      runningStage: null,
     };
     const seen = slots.get(key);
     if (!seen) {
@@ -88,7 +193,7 @@ export function canonicalizeSessions(list, { frontend = '', root = '', activeId 
       order.push(session);
       remap.set(session.id, session.id);
     } else {
-      const merged = mergeTwo(seen.session, session, rel, chatWeight);
+      const merged = mergeTwo(seen.session, session);
       seen.session = merged;
       order[seen.index] = merged;
       remap.set(session.id, merged.id);
@@ -96,5 +201,8 @@ export function canonicalizeSessions(list, { frontend = '', root = '', activeId 
   }
   const valid = new Set(order.map(s => s.id));
   const target = activeId != null ? remap.get(activeId) ?? activeId : null;
-  return { sessions: order, activeId: target != null && valid.has(target) ? target : order[0]?.id ?? null };
+  return {
+    sessions: order,
+    activeId: target != null && valid.has(target) ? target : order[0]?.id ?? null,
+  };
 }

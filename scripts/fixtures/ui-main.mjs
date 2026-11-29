@@ -1,0 +1,624 @@
+/**
+ * Test-only Electron main process for `scripts/ui-regression.mjs`.
+ *
+ * This file is NEVER loaded by the production app. It launches the real built
+ * renderer (`out/renderer/index.html`) with the real built preload
+ * (`out/preload/index.mjs`) and answers every preload IPC channel with an
+ * in-memory mock. No `claude` CLI, no real user config, no production main.
+ *
+ * Control channel: the runner appends JSON commands to
+ *   <run-dir>/ipc/rpc-in.ndjson
+ * and this process appends JSON responses to
+ *   <run-dir>/ipc/rpc-out.ndjson
+ * The file transport is deliberate: Electron's stdout is unreliable for GUI
+ * subsystem processes on Windows, while file IO is deterministic.
+ */
+import { app, BrowserWindow, ipcMain } from 'electron';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const RUN_DIR = process.env.MAILUO_UI_RUN_DIR;
+const PROJECT_ROOT = process.env.MAILUO_UI_PROJECT_ROOT;
+const REPO_ROOT = process.env.MAILUO_UI_REPO_ROOT;
+if (!RUN_DIR || !PROJECT_ROOT || !REPO_ROOT) {
+  console.error('[ui-fixture] missing MAILUO_UI_RUN_DIR / PROJECT_ROOT / REPO_ROOT');
+  process.exit(2);
+}
+
+const IPC_DIR = path.join(RUN_DIR, 'ipc');
+const MOCK_DIR = path.join(RUN_DIR, 'mock-state');
+const SHOT_DIR = path.join(RUN_DIR, 'screenshots');
+const RPC_IN = path.join(IPC_DIR, 'rpc-in.ndjson');
+const RPC_OUT = path.join(IPC_DIR, 'rpc-out.ndjson');
+for (const dir of [IPC_DIR, MOCK_DIR, SHOT_DIR, path.join(RUN_DIR, 'userdata')]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+fs.writeFileSync(RPC_IN, '');
+fs.writeFileSync(RPC_OUT, '');
+const LOG_FILE = path.join(RUN_DIR, 'electron.log');
+fs.writeFileSync(LOG_FILE, '');
+
+function log(line) {
+  try { fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${line}\n`); } catch { /* ignore */ }
+}
+function rpcOut(obj) {
+  try { fs.appendFileSync(RPC_OUT, `${JSON.stringify({ t: Date.now(), ...obj })}\n`); } catch (e) { log(`rpcOut failed ${e.message}`); }
+}
+function readJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+function writeJson(file, value) {
+  try { fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`); } catch (e) { log(`writeJson ${file} failed: ${e.message}`); }
+}
+
+app.setPath('userData', path.join(RUN_DIR, 'userdata'));
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,HardwareMediaKeyHandling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+
+/* ------------------------------------------------------------------ */
+/* Mock state                                                          */
+/* ------------------------------------------------------------------ */
+
+const initial = readJson(path.join(RUN_DIR, 'initial.json'), null);
+const state = {
+  config: initial?.config || { root: PROJECT_ROOT, frontend: '', backend: '' },
+  sessions: initial?.sessions || { sessions: [], activeId: null },
+  layouts: initial?.layouts || {},
+};
+let terminal = null;       // { root, sessionId, cols, rows }
+let autoDataTimer = null;
+let requestSeq = 0;
+let callSeq = 0;
+const calls = [];
+const pending = [];
+const emitted = [];
+let win = null;
+
+function sanitize(value) {
+  try {
+    const text = JSON.stringify(value);
+    if (text.length <= 6000) return JSON.parse(text);
+    return { truncated: true, preview: text.slice(0, 6000) };
+  } catch { return String(value); }
+}
+function record(channel, payload) {
+  const entry = { seq: ++callSeq, t: Date.now(), channel, payload: sanitize(payload) };
+  calls.push(entry);
+  if (calls.length > 4000) calls.shift();
+  return entry;
+}
+function emitTerminal(event) {
+  if (!event || typeof event !== 'object') return;
+  emitted.push({ t: Date.now(), ...sanitize(event) });
+  if (emitted.length > 800) emitted.shift();
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    win.webContents.send('terminal:event', event);
+  }
+}
+function persistMock() {
+  writeJson(path.join(MOCK_DIR, 'config.json'), state.config);
+  writeJson(path.join(MOCK_DIR, 'sessions.json'), state.sessions);
+  writeJson(path.join(MOCK_DIR, 'layouts.json'), state.layouts);
+}
+persistMock();
+
+function scheduleAutoData(sessionId) {
+  clearTimeout(autoDataTimer);
+  autoDataTimer = setTimeout(() => {
+    if (!terminal || terminal.sessionId !== sessionId) return;
+    record('mock:auto-data', { sessionId });
+    emitTerminal({ type: 'data', chunk: '\x1b[32mMaiLuo UI mock Claude ready\x1b[0m\r\n> ' });
+  }, 120);
+}
+
+/* ------------------------------------------------------------------ */
+/* Preload IPC mock (same channel names as production)                  */
+/* ------------------------------------------------------------------ */
+
+ipcMain.handle('dialog:selectFolder', async () => PROJECT_ROOT);
+ipcMain.handle('project:detect', async () => ({ frontend: 'src', backend: 'server' }));
+
+ipcMain.handle('config:get', async () => state.config);
+ipcMain.handle('config:save', async (_e, cfg) => {
+  record('config:save', cfg);
+  state.config = cfg || {};
+  persistMock();
+  return true;
+});
+
+ipcMain.handle('sessions:load', async () => {
+  record('sessions:load', { count: state.sessions?.sessions?.length || 0, activeId: state.sessions?.activeId ?? null });
+  return state.sessions;
+});
+ipcMain.handle('sessions:save', async (_e, data) => {
+  record('sessions:save', { activeId: data?.activeId ?? null, sessions: data?.sessions || [] });
+  state.sessions = data || { sessions: [], activeId: null };
+  persistMock();
+  return true;
+});
+
+ipcMain.handle('layouts:load', async () => state.layouts);
+ipcMain.handle('layouts:save', async (_e, data) => {
+  record('layouts:save', data);
+  state.layouts = data || {};
+  persistMock();
+  return true;
+});
+
+ipcMain.handle('claude:check', async () => ({ ok: true, version: 'mock-claude 0.0.0' }));
+
+function currentTerminalRequest() {
+  return pending.find((request) => !request.done && request.sessionId === terminal?.sessionId);
+}
+function cancelTerminalRequest(error) {
+  const request = currentTerminalRequest();
+  if (!request) return;
+  request.cancelled = true;
+  request.done = true;
+  emitTerminal({
+    type: request.kind === 'inject' ? 'discussion' : 'analysis',
+    stage: request.stage || 'discuss', sessionId: request.sessionId, requestId: request.requestId,
+    canceled: true, error,
+  });
+}
+function requestError(payload) {
+  if (!terminal) return '终端未启动';
+  if (payload.sessionId && payload.sessionId !== terminal.sessionId)
+    return '终端会话与当前需求不一致，请重试';
+  if (currentTerminalRequest()) return '当前会话已有任务在进行';
+  return '';
+}
+
+ipcMain.handle('terminal:start', async (_e, payload = {}) => {
+  record('terminal:start', payload);
+  if (terminal?.root === payload.root && terminal?.sessionId === payload.sessionId) {
+    const request = currentTerminalRequest();
+    const busy = request ? {
+      requestId: request.requestId,
+      kind: request.kind === 'inject' ? 'discussion' : 'analysis',
+      stage: request.stage || 'discuss',
+    } : null;
+    return { ok: true, restarted: false, busy };
+  }
+  cancelTerminalRequest('终端已切换或关闭，本次任务中止');
+  terminal = { root: payload.root, sessionId: payload.sessionId, cols: payload.cols, rows: payload.rows };
+  scheduleAutoData(payload.sessionId);
+  return { ok: true, restarted: true, busy: null };
+});
+ipcMain.handle('terminal:write', async (_e, { data } = {}) => {
+  record('terminal:write', { data: String(data ?? '').slice(0, 500) });
+  return { ok: true };
+});
+ipcMain.handle('terminal:resize', async (_e, { cols, rows } = {}) => {
+  record('terminal:resize', { cols, rows });
+  if (terminal) { terminal.cols = cols; terminal.rows = rows; }
+  return { ok: true };
+});
+ipcMain.handle('terminal:stop', async () => {
+  record('terminal:stop', {});
+  clearTimeout(autoDataTimer);
+  const sessionId = terminal?.sessionId;
+  cancelTerminalRequest('终端已切换或关闭，本次任务中止');
+  terminal = null;
+  if (sessionId) setTimeout(() => emitTerminal({ type: 'exit', sessionId, exitCode: 0 }), 0);
+  return { ok: true };
+});
+ipcMain.handle('terminal:analyze', async (_e, payload = {}) => {
+  const requestIdProvided = Object.prototype.hasOwnProperty.call(payload, 'requestId') && !!payload.requestId;
+  const requestId = payload.requestId || `mock-req-${++requestSeq}`;
+  record('terminal:analyze', { ...payload, requestId, requestIdProvided });
+  const error = requestError(payload);
+  if (error) return { ok: false, error };
+  pending.push({ kind: 'analyze', requestId, requestIdProvided, sessionId: payload.sessionId, stage: payload.stage, payload, at: Date.now() });
+  return { ok: true, requestId };
+});
+ipcMain.handle('terminal:inject', async (_e, payload = {}) => {
+  const requestIdProvided = Object.prototype.hasOwnProperty.call(payload, 'requestId') && !!payload.requestId;
+  const requestId = payload.requestId || `mock-req-${++requestSeq}`;
+  record('terminal:inject', { ...payload, requestId, requestIdProvided });
+  const error = requestError(payload);
+  if (error) return { ok: false, error };
+  pending.push({ kind: 'inject', requestId, requestIdProvided, sessionId: payload.sessionId, stage: payload.stage || null, payload, at: Date.now() });
+  return { ok: true, requestId };
+});
+ipcMain.handle('terminal:cancel', async (_e, payload = {}) => {
+  record('terminal:cancel', payload);
+  if (payload.sessionId && payload.sessionId !== terminal?.sessionId)
+    return { ok: false, error: '终端会话不一致' };
+  const p = pending.find((request) => !request.done && request.sessionId === terminal?.sessionId &&
+    (!payload.requestId || request.requestId === payload.requestId));
+  if (!p) return { ok: false, error: '该请求已结束或已被替换' };
+  p.cancelled = true;
+  p.done = true;
+  emitTerminal({
+    type: p.kind === 'inject' ? 'discussion' : 'analysis',
+    stage: p.stage || 'discuss', sessionId: p.sessionId, requestId: p.requestId,
+    canceled: true, error: '本次任务已取消',
+  });
+  return { ok: true };
+});
+
+ipcMain.handle('window:minimize', async () => true);
+ipcMain.handle('window:maximize', async () => true);
+ipcMain.handle('window:close', async () => true);
+ipcMain.handle('window:isMaximized', async () => false);
+
+/* ------------------------------------------------------------------ */
+/* Native interaction helpers                                          */
+/* ------------------------------------------------------------------ */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function elementPoint({ selector, text = '', index = 0 }) {
+  const code = `(() => {
+    const selector = ${JSON.stringify(selector)};
+    const text = ${JSON.stringify(text)};
+    const index = ${Number(index) || 0};
+    const all = [...document.querySelectorAll(selector)];
+    const matches = all.filter((el) => {
+      if (text && !((el.innerText || el.textContent || '').includes(text))) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const el = matches[index];
+    if (!el) return { found: false, total: all.length, matches: matches.length };
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    const r = el.getBoundingClientRect();
+    const x = Math.round(r.left + r.width / 2);
+    const y = Math.round(r.top + r.height / 2);
+    const top = document.elementFromPoint(x, y);
+    return {
+      found: true,
+      x, y,
+      w: Math.round(r.width), h: Math.round(r.height),
+      left: Math.round(r.left), top2: Math.round(r.top),
+      tag: el.tagName,
+      text: (el.innerText || el.textContent || '').trim().slice(0, 240),
+      hit: !!(top && (top === el || el.contains(top) || top.contains(el)))
+    };
+  })()`;
+  return win.webContents.executeJavaScript(code, true);
+}
+
+async function mouseClick(point, { button = 'left', dbl = false } = {}) {
+  const wc = win.webContents;
+  wc.focus();
+  wc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+  wc.sendInputEvent({ type: 'mouseDown', x: point.x, y: point.y, button, clickCount: 1 });
+  wc.sendInputEvent({ type: 'mouseUp', x: point.x, y: point.y, button, clickCount: 1 });
+  if (dbl) {
+    await sleep(30);
+    wc.sendInputEvent({ type: 'mouseDown', x: point.x, y: point.y, button, clickCount: 2 });
+    wc.sendInputEvent({ type: 'mouseUp', x: point.x, y: point.y, button, clickCount: 2 });
+  }
+  await sleep(80);
+}
+
+async function screenshot(name) {
+  if (!win || win.isDestroyed()) throw new Error('window gone');
+  await sleep(140);
+  const image = await win.webContents.capturePage();
+  if (!image || image.isEmpty()) throw new Error('capturePage returned an empty image');
+  const size = image.getSize();
+  const png = image.toPNG();
+  const safe = String(name || 'shot').replace(/[^a-z0-9._-]+/gi, '-');
+  const file = path.join(SHOT_DIR, `${safe}.png`);
+  fs.writeFileSync(file, png);
+  const bitmap = image.getBitmap();
+  const colors = new Set();
+  const step = Math.max(4, Math.floor(bitmap.length / 4000 / 4) * 4);
+  for (let i = 0; i + 3 < bitmap.length; i += step) {
+    colors.add(`${bitmap[i]},${bitmap[i + 1]},${bitmap[i + 2]},${bitmap[i + 3]}`);
+    if (colors.size > 64) break;
+  }
+  const stat = fs.statSync(file);
+  return {
+    file, bytes: stat.size, width: size.width, height: size.height,
+    distinctColors: colors.size, nonEmpty: stat.size > 5000 && size.width > 100 && size.height > 100,
+    capturedAt: new Date().toISOString(),
+  };
+}
+
+function waitForLoad(timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => { if (!done) { done = true; reject(new Error('renderer reload timeout')); } }, timeoutMs);
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      setTimeout(resolve, 350);
+    };
+    win.webContents.once('did-finish-load', finish);
+    win.webContents.once('did-fail-load', (_e, code, desc) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(new Error(`renderer load failed ${code} ${desc}`));
+    });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* RPC command handling                                                */
+/* ------------------------------------------------------------------ */
+
+async function handle(cmd) {
+  switch (cmd.cmd) {
+    case 'eval': {
+      const value = await win.webContents.executeJavaScript(String(cmd.code || 'undefined'), true);
+      return value === undefined ? null : value;
+    }
+    case 'click':
+    case 'dblclick': {
+      const point = await elementPoint(cmd);
+      if (!point.found) {
+        throw new Error(`element not found selector=${JSON.stringify(cmd.selector)} text=${JSON.stringify(cmd.text || '')} index=${cmd.index || 0} (total=${point.total})`);
+      }
+      await mouseClick(point, { button: cmd.button || 'left', dbl: cmd.cmd === 'dblclick' });
+      return point;
+    }
+    case 'type': {
+      win.webContents.focus();
+      await win.webContents.insertText(String(cmd.text ?? ''));
+      await sleep(40);
+      return true;
+    }
+    case 'select-all': {
+      win.webContents.focus();
+      if (typeof win.webContents.selectAll === 'function') win.webContents.selectAll();
+      else {
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'A', modifiers: ['control'] });
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'A', modifiers: ['control'] });
+      }
+      await sleep(30);
+      return true;
+    }
+    case 'key': {
+      win.webContents.focus();
+      const keyCode = String(cmd.keyCode || 'Enter');
+      const modifiers = Array.isArray(cmd.modifiers) ? cmd.modifiers : [];
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+      await sleep(cmd.waitMs != null ? Number(cmd.waitMs) : 70);
+      return true;
+    }
+    case 'drag': {
+      const point = await elementPoint(cmd);
+      if (!point.found) throw new Error(`drag target not found: ${cmd.selector}`);
+      const wc = win.webContents;
+      const dx = Number(cmd.dx || 0);
+      const dy = Number(cmd.dy || 0);
+      const steps = Math.max(2, Number(cmd.steps || 8));
+      wc.focus();
+      wc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+      wc.sendInputEvent({ type: 'mouseDown', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+      for (let i = 1; i <= steps; i++) {
+        wc.sendInputEvent({
+          type: 'mouseMove',
+          x: Math.round(point.x + (dx * i) / steps),
+          y: Math.round(point.y + (dy * i) / steps)
+        });
+        await sleep(16);
+      }
+      wc.sendInputEvent({ type: 'mouseUp', x: Math.round(point.x + dx), y: Math.round(point.y + dy), button: 'left', clickCount: 1 });
+      await sleep(120);
+      return true;
+    }
+    case 'screenshot':
+      return screenshot(cmd.name);
+    case 'event': {
+      emitTerminal(cmd.event);
+      return true;
+    }
+    case 'complete': {
+      let entry = null;
+      if (cmd.requestId) {
+        // An explicit requestId must match exactly; silently falling back would
+        // hide requestId routing bugs in the renderer.
+        entry = pending.find((p) => p.requestId === cmd.requestId && !p.done) || null;
+      } else {
+        const pool = pending.filter((p) => !p.done && (!cmd.kind || p.kind === cmd.kind));
+        entry = pool[pool.length - 1] || null;
+      }
+      if (!entry) throw new Error(`no pending ${cmd.kind || 'request'} to complete`);
+      entry.done = true;
+      let event;
+      if (cmd.kind === 'discussion' || entry.kind === 'inject') {
+        event = {
+          type: 'discussion',
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          ok: cmd.ok !== false,
+          text: String(cmd.text ?? ''),
+        };
+        if (cmd.ok === false) event.error = String(cmd.error || '讨论失败');
+      } else {
+        event = {
+          type: 'analysis',
+          stage: cmd.stage || entry.stage,
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          ok: cmd.ok !== false,
+        };
+        if (cmd.ok !== false) event.data = cmd.data === undefined ? null : cmd.data;
+        else event.error = String(cmd.error || '分析失败');
+      }
+      emitTerminal(event);
+      return event;
+    }
+    case 'resize-window': {
+      const width = Number(cmd.width || 1280);
+      const height = Number(cmd.height || 860);
+      win.setContentSize(Math.max(980, width), Math.max(640, height));
+      await sleep(450);
+      return win.getContentBounds();
+    }
+    case 'focus': {
+      win.focus();
+      win.webContents.focus();
+      await sleep(60);
+      return true;
+    }
+    case 'state': {
+      return {
+        config: state.config,
+        sessions: state.sessions,
+        layouts: state.layouts,
+        terminal,
+        pending: pending.map((p) => ({ ...p })),
+        calls: calls.slice(-(Number(cmd.callLimit) || 600)),
+        emitted: emitted.slice(-(Number(cmd.emittedLimit) || 400)),
+        callCount: calls.length,
+        emittedCount: emitted.length,
+        bounds: win && !win.isDestroyed() ? win.getContentBounds() : null,
+        windowVisible: !!win && !win.isDestroyed() && win.isVisible(),
+      };
+    }
+    case 'reload': {
+      const loaded = waitForLoad();
+      win.webContents.reload();
+      await loaded;
+      return true;
+    }
+    case 'reset': {
+      clearTimeout(autoDataTimer);
+      terminal = null;
+      requestSeq = 0;
+      callSeq = 0;
+      calls.length = 0;
+      pending.length = 0;
+      emitted.length = 0;
+      if (cmd.config) state.config = cmd.config;
+      if (cmd.sessions) state.sessions = cmd.sessions;
+      state.layouts = cmd.layouts || {};
+      persistMock();
+      const loaded = waitForLoad();
+      win.webContents.reload();
+      await loaded;
+      return true;
+    }
+    case 'shutdown': {
+      setTimeout(() => { try { app.quit(); } catch { /* ignore */ } }, 80);
+      return true;
+    }
+    default:
+      throw new Error(`unknown fixture command: ${cmd.cmd}`);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* RPC poll loop                                                       */
+/* ------------------------------------------------------------------ */
+
+const queue = [];
+let processing = false;
+let inOffset = 0;
+
+function drainQueue() {
+  if (processing) return;
+  processing = true;
+  (async () => {
+    try {
+      while (queue.length) {
+        const cmd = queue.shift();
+        try {
+          const value = await handle(cmd);
+          rpcOut({ type: 'response', id: cmd.id, ok: true, value });
+        } catch (e) {
+          log(`command ${cmd.cmd}#${cmd.id} failed: ${e?.stack || e}`);
+          rpcOut({ type: 'response', id: cmd.id, ok: false, error: String(e?.message || e) });
+        }
+      }
+    } finally {
+      processing = false;
+    }
+  })();
+}
+
+setInterval(() => {
+  let size = 0;
+  try { size = fs.statSync(RPC_IN).size; } catch { return; }
+  if (size <= inOffset) return;
+  let text = '';
+  let advance = 0;
+  try {
+    const fd = fs.openSync(RPC_IN, 'r');
+    try {
+      const buf = Buffer.alloc(size - inOffset);
+      const read = fs.readSync(fd, buf, 0, buf.length, inOffset);
+      text = buf.subarray(0, read).toString('utf8');
+      const lastNl = text.lastIndexOf('\n');
+      if (lastNl < 0) return;               // incomplete line: keep offset
+      const complete = text.slice(0, lastNl + 1);
+      advance = Buffer.byteLength(complete, 'utf8');
+      text = complete;
+    } finally { fs.closeSync(fd); }
+  } catch (e) { log(`rpc-in read failed: ${e.message}`); return; }
+  inOffset += advance;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const cmd = JSON.parse(line);
+      if (cmd && cmd.id != null) queue.push(cmd);
+    } catch (e) { log(`rpc-in parse failed: ${e.message}`); }
+  }
+  drainQueue();
+}, 35);
+
+/* ------------------------------------------------------------------ */
+/* Window                                                              */
+/* ------------------------------------------------------------------ */
+
+async function createWindow() {
+  const preload = path.join(REPO_ROOT, 'out', 'preload', 'index.mjs');
+  const indexHtml = path.join(REPO_ROOT, 'out', 'renderer', 'index.html');
+  if (!fs.existsSync(preload)) throw new Error(`missing built preload: ${preload}`);
+  if (!fs.existsSync(indexHtml)) throw new Error(`missing built renderer: ${indexHtml}`);
+
+  win = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    minWidth: 980,
+    minHeight: 640,
+    show: false,
+    title: 'MaiLuo UI Regression',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#FAF9F5', symbolColor: '#1F1E1D', height: 32 },
+    backgroundColor: '#FAF9F5',
+    webPreferences: {
+      preload,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  win.setMenu(null);
+  const wc = win.webContents;
+  wc.on('console-message', (_e, level, message, line, sourceId) => log(`console(${level}) ${message} @ ${sourceId}:${line}`));
+  wc.on('preload-error', (_e, p, err) => log(`preload-error ${p}: ${err?.stack || err}`));
+  wc.on('did-fail-load', (_e, code, desc, url) => log(`did-fail-load ${code} ${desc} ${url}`));
+  wc.on('render-process-gone', (_e, details) => log(`render-process-gone ${JSON.stringify(details)}`));
+
+  const loaded = waitForLoad(25000);
+  await win.loadFile(indexHtml);
+  await loaded;
+  win.showInactive();
+  wc.focus();
+  await sleep(250);
+  rpcOut({ type: 'ready', bounds: win.getContentBounds(), version: { electron: process.versions.electron, chrome: process.versions.chrome } });
+  log('fixture ready');
+}
+
+app.whenReady().then(createWindow).catch((e) => {
+  log(`createWindow failed: ${e?.stack || e}`);
+  rpcOut({ type: 'fatal', error: String(e?.message || e) });
+  setTimeout(() => app.quit(), 100);
+});
+
+app.on('window-all-closed', () => app.quit());
+app.on('before-quit', () => { clearTimeout(autoDataTimer); });

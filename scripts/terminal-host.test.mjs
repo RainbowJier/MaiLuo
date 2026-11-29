@@ -136,6 +136,34 @@ test('restarting the same session is idempotent; switching swaps the pty', async
   });
 });
 
+test('reusing a terminal reports its tracked request without interrupting or respawning it', async () => {
+  const ptys = [];
+  await withRig({ spawn: () => { const p = fakePty(); ptys.push(p); return p; } }, async ({ host, f, pty }) => {
+    const start = () => host.start({ root: f.root, sessionId: UUID });
+    assert.equal(start().busy, null);
+    host.write({ data: '用户直接输入的对话\r' });
+    const beforeReuse = pty().written.length;
+    assert.deepEqual(start(), { ok: true, restarted: false, busy: null });
+    assert.equal(pty().written.length, beforeReuse, 'an untracked manual turn must not receive Esc');
+    for (const kind of ['discussion', 'analysis']) {
+      const request = { sessionId: UUID, requestId: OTHER };
+      const result = kind === 'discussion'
+        ? host.inject({ ...request, text: '刷新前的讨论' })
+        : host.analyze({ ...request, stage: 'digest', context: {} });
+      assert.equal(result.ok, true);
+      const writesBefore = pty().written.length;
+      assert.deepEqual(start(), {
+        ok: true, restarted: false,
+        busy: { requestId: OTHER, kind, stage: kind === 'discussion' ? 'discuss' : 'digest' },
+      });
+      assert.equal(pty().written.length, writesBefore, 'start must only report, not cancel the live request');
+      assert.equal(host.cancel(request).ok, true);
+      assert.equal(start().busy, null);
+    }
+    assert.equal(ptys.length, 1, 'reloading the renderer must reuse the live PTY');
+  });
+});
+
 test('analysis injects a bracketed paste and extracts the contract from its own turn in the session log', async () => {
   await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
     writeFileSync(file, userLine('历史消息'));
@@ -147,7 +175,7 @@ test('analysis injects a bracketed paste and extracts the contract from its own 
     assert.ok(injected.endsWith('\x1b[201~\r'));
     assert.ok(injected.includes('src/views/Order.vue'));
     assert.ok(injected.includes('最高权限'));
-    assert.deepEqual(host.analyze({ entryRel: 'x' }), { ok: false, error: '当前会话已有分析在进行' });
+    assert.deepEqual(host.analyze({ entryRel: 'x' }), { ok: false, error: '当前会话已有任务在进行' });
 
     // 模拟 CLI 落盘：先写入用户提示词记录（本次分析的界碑），再流式块，最后 end_turn 收尾
     appendFileSync(file, userLine(pastedPrompt(pty())));
@@ -255,11 +283,13 @@ test('cancel drops the pending analysis; the next analysis starts at once and ig
     appendFileSync(file, assistantLine([textBlock(contractText)]));
     flush();
     pump(2000);
-    assert.equal(analysisEvents(events).length, 0);
+    assert.equal(analysisEvents(events).length, 1, 'cancel emits exactly one terminal result');
+    assert.equal(analysisEvents(events)[0].canceled, true);
     appendFileSync(file, userLine(nextPrompt) + assistantLine([textBlock(contractText)]));
     flush();
     pump(1600);
-    assert.equal(analysisEvents(events)[0]?.ok, true);
+    assert.equal(analysisEvents(events).length, 2);
+    assert.equal(analysisEvents(events)[1]?.ok, true);
   });
 });
 
@@ -299,7 +329,7 @@ test('analyze refuses when the terminal belongs to another session', async () =>
   await withRig({}, async ({ host, f }) => {
     await host.start({ root: f.root, sessionId: UUID });
     assert.deepEqual(host.analyze({ entryRel: 'a.vue', sessionId: OTHER }),
-      { ok: false, error: '终端会话与当前组件不一致，请重试' });
+      { ok: false, error: '终端会话与当前需求不一致，请重试' });
     assert.equal(host.analyze({ entryRel: 'a.vue', sessionId: UUID }).ok, true);
   });
 });
@@ -360,5 +390,138 @@ test('malformed model output is normalized instead of throwing', async () => {
     assert.deepEqual(done.data.functions.map(x => x.id), ['a', 'a_2', 'fn2']);
     assert.deepEqual(done.data.functions[0].front, [{ t: 'vue', n: '', s: '' }]);
     assert.deepEqual(done.data.functions[0].logic, [{ t: 'logic', n: '', where: '', branch: false, tx: null }]);
+  });
+});
+
+test('inject tracks its own plain-text reply and rejects overlapping prompts', async () => {
+  await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
+    await host.start({ root: f.root, sessionId: UUID });
+    assert.deepEqual(host.inject({ text: 'x', sessionId: OTHER }),
+      { ok: false, error: '终端会话与当前需求不一致，请重试' });
+    assert.deepEqual(host.inject({ text: '   ', sessionId: UUID }), { ok: false, error: '发送内容为空' });
+    const requestId = 'aaaaaaaa-2222-3333-4444-555555555555';
+    assert.equal(host.inject({ text: '请就业务背景向我提问\r\n一次一个', sessionId: UUID, requestId }).ok, true);
+    const written = pty().written.at(-1);
+    assert.ok(written.startsWith('\x1b[200~'));
+    assert.ok(written.includes('请就业务背景向我提问\n一次一个'));
+    assert.ok(written.includes('【MaiLuo-discussion:'));
+    assert.ok(written.endsWith('\x1b[201~\r'));
+    assert.equal(host.snapshot().analyzing, true, 'discussion needs a completion watcher too');
+    const n = pty().written.length;
+    assert.equal(host.inject({ text: '重复', sessionId: UUID }).ok, false);
+    assert.equal(host.analyze({ stage: 'digest', sessionId: UUID }).ok, false);
+    assert.equal(pty().written.length, n);
+    appendFileSync(file, assistantLine([textBlock('上一轮文字')]));
+    flush(); pump(2000);
+    assert.equal(events.filter(e => e.type === 'discussion').length, 0);
+    appendFileSync(file, userLine(pastedPrompt(pty())) + assistantLine([textBlock('业务背景是什么？')]));
+    flush(); pump(1600);
+    const result = events.find(e => e.type === 'discussion');
+    assert.deepEqual(result, { type: 'discussion', stage: 'discuss', sessionId: UUID, requestId, ok: true, text: '业务背景是什么？' });
+    assert.equal(host.snapshot().analyzing, false);
+    assert.equal(analysisEvents(events).length, 0, 'plain replies must not be parsed as JSON');
+  });
+});
+
+for (const end of ['cancel', 'stop', 'exit', 'switch', 'timeout']) {
+  test(`discussion ${end} finishes with its request ID and ignores late output`, async () => {
+    await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
+      await host.start({ root: f.root, sessionId: UUID });
+      const requestId = 'aaaaaaaa-2222-3333-4444-555555555555';
+      host.inject({ text: '讨论', sessionId: UUID, requestId });
+      const prompt = pastedPrompt(pty());
+      if (end === 'cancel') {
+        assert.equal(host.cancel({ sessionId: OTHER, requestId }).ok, false);
+        assert.equal(host.cancel({ sessionId: UUID, requestId: 'bbbbbbbb-2222-3333-4444-555555555555' }).ok, false);
+        assert.equal(host.snapshot().analyzing, true);
+        host.cancel({ sessionId: UUID, requestId });
+        assert.equal(pty().written.at(-1), '\x1b');
+      }
+      if (end === 'stop') host.stop();
+      if (end === 'exit') pty().exit(1);
+      if (end === 'switch') host.start({ root: f.root, sessionId: OTHER });
+      if (end === 'timeout') pump(5 * 60_000 + 1);
+      const result = events.find(e => e.type === 'discussion');
+      assert.ok(result && !result.ok, `${end} must report the terminal state`);
+      assert.equal(result.sessionId, UUID);
+      assert.equal(result.requestId, requestId);
+      if (end === 'cancel') assert.equal(result.canceled, true);
+      appendFileSync(file, userLine(prompt) + assistantLine([textBlock('迟到输出')]));
+      flush(); pump(1600);
+      assert.equal(events.filter(e => e.type === 'discussion').length, 1);
+    });
+  });
+}
+
+test('a canceled discussion cannot finish the next tracked request', async () => {
+  await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
+    await host.start({ root: f.root, sessionId: UUID });
+    const first = 'aaaaaaaa-2222-3333-4444-555555555555';
+    const second = 'bbbbbbbb-2222-3333-4444-555555555555';
+    host.inject({ text: '旧问题', sessionId: UUID, requestId: first });
+    const oldPrompt = pastedPrompt(pty());
+    host.cancel({ sessionId: UUID, requestId: first });
+    host.inject({ text: '新问题', sessionId: UUID, requestId: second });
+    const prompt = pastedPrompt(pty());
+    appendFileSync(file, userLine(oldPrompt) + assistantLine([textBlock('旧回复')]));
+    flush(); pump(2000);
+    assert.equal(events.filter(e => e.type === 'discussion' && e.ok).length, 0);
+    appendFileSync(file, userLine(prompt) + assistantLine([textBlock('新回复')]));
+    flush(); pump(1600);
+    const result = events.find(e => e.type === 'discussion' && e.ok);
+    assert.equal(result.requestId, second);
+    assert.equal(result.text, '新回复');
+  });
+});
+
+test('analysis events echo the renderer request ID', async () => {
+  await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
+    await host.start({ root: f.root, sessionId: UUID });
+    const requestId = 'aaaaaaaa-2222-3333-4444-555555555555';
+    host.analyze({ stage: 'digest', sessionId: UUID, requestId });
+    appendFileSync(file, userLine(pastedPrompt(pty())) + assistantLine([textBlock('{"goal":"目标","acceptance":[],"openQuestions":[]}')]));
+    flush(); pump(1600);
+    assert.equal(analysisEvents(events)[0]?.requestId, requestId);
+  });
+});
+
+test('multi-stage workflow extracts bizFlow and respects extended timeout on implement stage', async () => {
+  await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
+    await host.start({ root: f.root, sessionId: UUID });
+    assert.equal(host.analyze({ stage: 'discuss' }).ok, false, 'discuss stage has no automated contract');
+
+    assert.equal(host.analyze({
+      stage: 'bizFlow',
+      context: { requirementName: '退款流程' },
+      sessionId: UUID
+    }).ok, true);
+    const bizContract = '{"title":"退款","nodes":[{"id":"s","label":"申请","type":"start"}],"edges":[]}';
+    appendFileSync(file, userLine(pastedPrompt(pty())) + assistantLine([textBlock('```json\n' + bizContract + '\n```')]));
+    flush();
+    pump(1600);
+    const bizEvent = analysisEvents(events).at(-1);
+    assert.equal(bizEvent.ok, true);
+    assert.equal(bizEvent.stage, 'bizFlow');
+    assert.equal(bizEvent.data.title, '退款');
+
+    assert.equal(host.analyze({
+      stage: 'implement',
+      context: { tasks: { tasks: [{ id: 'T1', title: '实现' }] } },
+      sessionId: UUID
+    }).ok, true);
+    const implPrompt = promptOf(pty());
+    assert.match(implPrompt, /调度并行子代理/);
+    // 超过只读阶段 15 分钟上限时，implement 阶段不应提前超时
+    pump(20 * 60_000);
+    assert.equal(analysisEvents(events).length, 1, 'implement stage must allow > 15m execution');
+
+    const implContract = '{"summary":"ok","results":[{"taskId":"T1","status":"done","filesChanged":["a.js"],"notes":"ok"}],"nextSteps":[]}';
+    appendFileSync(file, userLine(pastedPrompt(pty())) + assistantLine([textBlock('```json\n' + implContract + '\n```')]));
+    flush();
+    pump(1600);
+    const implEvent = analysisEvents(events).at(-1);
+    assert.equal(implEvent.ok, true);
+    assert.equal(implEvent.stage, 'implement');
+    assert.equal(implEvent.data.results[0].taskId, 'T1');
   });
 });

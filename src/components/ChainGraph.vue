@@ -5,8 +5,12 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount } from 'vue';
 import * as echarts from 'echarts';
-import { S, currentFunctions, loadLayout, saveLayout, clearLayout } from '../store.js';
-import { buildAllGraph, buildFnGraph, chartOption } from '../chain.js';
+import { S, currentBizFlow, currentFunctions, loadLayout, saveLayout, clearLayout } from '../store.js';
+import { buildAllGraph, buildBizFlowGraph, buildFnGraph, chartOption } from '../chain.js';
+
+const props = defineProps({
+  mode: { type: String, default: 'apiFlow' }
+});
 
 const area = ref(null);
 let chart = null;
@@ -18,15 +22,21 @@ function render() {
   if (chart) { try { chart.dispose(); } catch {} chart = null; }
   const wrap = document.createElement('div');
   wrap.className = 'graph-container';
-  wrap.style.height = (S.currentFn === 'all' ? Math.max(320, 70 + currentFunctions().length * 120) : 320) + 'px';
+  const availW = area.value.clientWidth || 900;
+  let g;
+  if (props.mode === 'bizFlow') {
+    g = buildBizFlowGraph(currentBizFlow(), availW);
+    wrap.style.height = '360px';
+  } else {
+    wrap.style.height = (S.currentFn === 'all' ? Math.max(320, 70 + currentFunctions().length * 120) : 320) + 'px';
+    g = S.currentFn === 'all'
+      ? buildAllGraph(currentFunctions(), availW)
+      : buildFnGraph(currentFunctions().find(f => f.id === S.currentFn) || currentFunctions()[0]);
+  }
   area.value.innerHTML = '';
   area.value.appendChild(wrap);
   chart = echarts.init(wrap);
 
-  const availW = wrap.clientWidth || 900;
-  const g = S.currentFn === 'all'
-    ? buildAllGraph(currentFunctions(), availW)
-    : buildFnGraph(currentFunctions().find(f => f.id === S.currentFn) || currentFunctions()[0]);
   const saved = loadLayout();
   if (saved) g.nodes.forEach(n => { const p = saved[n.name]; if (p) { n.x = p.x; n.y = p.y; } });
   S.layoutDirty = false;

@@ -1,48 +1,24 @@
 /**
- * 端到端冒烟：真实调用本机 claude CLI 分析 samples/demo-app，
- * 验证 提示词 → stream-json 流 → JSON 契约解析 全链路。
+ * 冒烟检查：验证五阶段提示词组装、JSON 契约抽取与归一化可正常运行。
  * 用法：npm run smoke
  */
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runClaudeAnalysis, buildPrompt } from '../electron/main/analyzer.mjs';
+import assert from 'node:assert/strict';
+import { buildStagePrompt, extractStageJson, normalizeStageContract } from '../electron/main/analyzer.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '../samples/demo-app');
-const ENTRY = 'frontend/src/views/OrderList.vue';
-const BACKEND = 'backend';
+const bizPrompt = buildStagePrompt('bizFlow', { requirementName: '订单创建与库存扣减', backendRel: 'backend' });
+assert.ok(bizPrompt.includes('订单创建与库存扣减'));
 
-console.log(`[smoke] cwd=${ROOT}`);
-console.log(`[smoke] entry=${ENTRY}`);
-const prompt = buildPrompt(ENTRY, BACKEND);
-console.log(`[smoke] prompt ${prompt.length} chars, starting claude…\n`);
+const bizRaw = '```json\n{"title":"下单","actors":["用户"],"nodes":[{"id":"n1","label":"提交订单","type":"start"}],"edges":[]}\n```';
+const bizData = normalizeStageContract('bizFlow', extractStageJson('bizFlow', bizRaw));
+assert.equal(bizData?.nodes.length, 1);
 
-let lineCount = 0;
-const t0 = Date.now();
-const ctrl = runClaudeAnalysis({
-  cwd: ROOT,
-  prompt,
-  onLine: (line) => {
-    lineCount++;
-    if (lineCount <= 40 || line.startsWith('✓') || line.startsWith('✗')) console.log('  ', line.slice(0, 110));
-  },
-  onStatus: (st) => console.log(`[status] ${st}`)
-});
+const apiPrompt = buildStagePrompt('apiFlow', { requirementName: '订单创建', bizFlow: bizData, backendRel: 'backend' });
+assert.ok(apiPrompt.includes('"functions"'));
 
-const r = await ctrl.promise;
-console.log(`\n[smoke] finished in ${((Date.now() - t0) / 1000).toFixed(1)}s, ${lineCount} lines`);
+const tasksPrompt = buildStagePrompt('tasks', { bizFlow: bizData, apiFlow: { functions: [{ id: 'create', name: '下单' }] } });
+assert.ok(tasksPrompt.includes('"tasks"'));
 
-if (r.ok) {
-  const { functions } = r.data;
-  console.log(`[smoke] ✓ 解析成功：file=${r.data.file} functions=${functions.length}`);
-  for (const f of functions) {
-    console.log(`  - ${f.method.toUpperCase()} ${f.url} 「${f.name}」 front=${f.front.length} logic=${f.logic.length} ` +
-      `params=${f.params.path.length + f.params.query.length + f.params.body.length}`);
-    for (const l of f.logic) console.log(`      ${l.t.padEnd(5)} ${l.n}  ←  ${l.where}`);
-  }
-  process.exit(0);
-} else {
-  console.error('[smoke] ✗ 失败：', r.error);
-  console.error('[smoke] raw tail:', r.raw.slice(-600));
-  process.exit(1);
-}
+const implPrompt = buildStagePrompt('implement', { tasks: { tasks: [{ id: 'T1', title: '实现接口', files: ['OrderController.java'] }] } });
+assert.ok(implPrompt.includes('Agent') || implPrompt.includes('子代理'));
+
+console.log('[smoke] ✓ 五阶段工作流契约链路检查通过');

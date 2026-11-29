@@ -1,6 +1,17 @@
 import { reactive, computed } from 'vue';
 import { seq } from './chain.js';
-import { canonicalizeSessions, componentRel, componentSessionKey } from './session-key.js';
+import {
+  WORKFLOW_STAGES,
+  ENABLED_STAGES,
+  STAGE_LABELS,
+  GUIDE_STEPS,
+  MAX_FOLLOW_UPS,
+  createEmptyStages,
+  createEmptyProfile,
+  createEmptyGuide,
+  canonicalizeSessions,
+} from './session-key.js';
+import { rewriteDraftAnswer } from './feedback.js';
 
 const api = window.api;
 
@@ -13,29 +24,31 @@ export const S = reactive({
   claudeVersion: '',
   config: { root: '', frontend: '', backend: '' },
   configOpen: false,
-  files: [],                // [{rel, dir, name}]
-  fileApiCount: {},         // rel -> n（分析完成后回写角标）
-  selectedFile: null,       // rel（相对前端目录）
-  sessions: [],             // {id,name,file,projectRoot,claudeKey,claudeId,analyzed,status,data}
+  sessions: [],             // 需求工作流列表：{ id, isRequirement, name, notes, projectRoot, claudeId, stage, stages, status, runningStage, claudeError }
   activeId: null,
   sessionSeq: 0,
   analyzing: false,
-  dataRev: 0,                // 每次分析成功 +1：驱动链路图重建（重新分析后功能数量可能没变，key 仍需变化）
-  currentFn: 'all',
-  terminalOpen: false,
-  terminal: { alive: false, error: '' },   // 原生 Claude Code 终端（PTY）状态
-  layouts: {},              // "file|fn" -> {nodeName:{x,y}}
-  groups: {},               // projectRoot -> [{id,name,files:[rel],children:[Group]}]
+  dataRev: 0,               // 每次阶段产物更新 +1：驱动图重建
+  currentFn: 'all',         // apiFlow 阶段的当前接口页签
+  feedbackKey: null,        // 右侧 AI 回复抽屉当前展示的引导步骤 key（null = 关闭）
+  sidebarOpen: true,        // 左栏需求列表（抽屉式，可收起）
+  terminalOpen: false,      // 底部终端抽屉是否展开（默认折叠，由用户手动打开）
+  terminalHeight: 300,      // 终端抽屉高度（px）
+  terminalFocusNonce: 0,
+  terminal: { alive: false, error: '' },
+  layouts: {},              // "<claudeId>|bizFlow" 或 "<claudeId>|apiFlow|<fn>" -> { nodeName: {x,y} }
   layoutDirty: false,
   layoutHasSaved: false,
   toast: ''
 });
 
-export const activeSession = () => S.sessions.find(s => s.id === S.activeId);
-export const currentData = () => activeSession()?.analyzed ? activeSession().data : null;
-export const currentFunctions = () => currentData()?.functions || [];
-export const displayPath = (rel) => rel ? `${S.config.frontend ? S.config.frontend + '/' : ''}${rel}` : '';
-export const fileName = (rel) => rel?.split('/').pop() || '';
+export const activeSession = () => S.sessions.find(s => s.id === S.activeId) || null;
+export const currentStage = () => activeSession()?.stage || 'discuss';
+export const currentBizFlow = () => activeSession()?.stages?.bizFlow?.data || null;
+export const currentApiFlow = () => activeSession()?.stages?.apiFlow?.data || null;
+export const currentFunctions = () => currentApiFlow()?.functions || [];
+export const currentTasks = () => activeSession()?.stages?.tasks?.data || null;
+export const currentImplement = () => activeSession()?.stages?.implement?.data || null;
 export const setTerminalState = (state) => { Object.assign(S.terminal, state); };
 
 export const stats = computed(() => {
@@ -58,69 +71,187 @@ export const stats = computed(() => {
 
 /* ---------------- 初始化 ---------------- */
 export async function initApp() {
-  const [cfg, ses, layouts, groups, ck] = await Promise.all([
-    api.getConfig(), api.loadSessions(), api.loadLayouts(), api.loadGroups(), api.claudeCheck()
+  const [cfg, ses, layouts, ck] = await Promise.all([
+    api.getConfig(), api.loadSessions(), api.loadLayouts(), api.claudeCheck()
   ]);
   S.claudeOk = !!ck.ok;
   S.claudeVersion = ck.version || '';
   S.config = { ...S.config, ...cfg };
   S.layouts = layouts || {};
-  S.groups = groups || {};
+
   if (ses?.sessions?.length) {
-    S.sessions = ses.sessions.map(s => ({
-      ...s, projectRoot: s.projectRoot || S.config.root,
-      claudeKey: s.claudeKey || `analysis-${s.id}`,
-      claudeId: s.claudeId || null, claudeError: ''
-    }));
-    S.sessionSeq = Math.max(0, ...S.sessions.map(s => s.id));
-    S.activeId = ses.activeId ?? S.sessions[0].id;
+    S.sessions = ses.sessions;
+    S.sessionSeq = Math.max(0, ...S.sessions.map(s => Number(s.id) || 0));
+    S.activeId = ses.activeId ?? S.sessions[0]?.id ?? null;
   }
   wireEvents();
-  await refreshFiles();
-  // 一组件一会话：清掉旧版无组件归属的全局会话，合并同一组件的重复会话。
+
   const canonical = canonicalizeSessions(S.sessions, {
-    frontend: S.config.frontend, root: S.config.root, activeId: S.activeId
+    root: S.config.root,
+    activeId: S.activeId
   });
   S.sessions = canonical.sessions;
   S.activeId = canonical.activeId;
-  S.sessionSeq = Math.max(0, ...S.sessions.map(s => s.id));
-  if (!S.sessions.some(s => s.id === S.activeId)) S.activeId = S.sessions[0]?.id ?? null;
-  const active = activeSession();
-  S.selectedFile = active?.file ? toFrontendRel(active.file) : null;
-  if (S.selectedFile && !S.files.find(f => f.rel === S.selectedFile)) S.selectedFile = null;
-  // 启动即展示原生终端面板（当前菜单的会话自动恢复）
-  S.terminalOpen = !!active?.file;
+  S.sessionSeq = Math.max(0, ...S.sessions.map(s => Number(s.id) || 0));
+
+  S.terminalOpen = false;
   if (S.sessions.length) persistSessions();
   S.ready = true;
 }
-function toFrontendRel(rootRel) {
-  return componentRel(rootRel, S.config.frontend);
+
+// 请求令牌只活在本次 renderer 生命周期中，不落盘、不在重启后恢复。
+const pendingRequests = new Map();
+const ownsRequest = op => !!op && pendingRequests.get(op.requestId) === op &&
+  S.sessions.includes(op.session) && op.session.claudeId === op.sessionId &&
+  op.session.runningRequestId === op.requestId;
+const canSendRequest = op => ownsRequest(op) && S.activeId === op.session.id &&
+  S.config.root === op.root && (!op.session.projectRoot || op.session.projectRoot === op.root);
+
+/** 复用终端时，仅清理当前 renderer 已失去跟踪的请求；不打断仍受跟踪的请求或手动对话。 */
+export async function recoverTerminalRequest(sessionId, busy) {
+  if (!busy?.requestId || activeSession()?.claudeId !== sessionId) return;
+  const op = pendingRequests.get(busy.requestId);
+  if (ownsRequest(op) && op.sessionId === sessionId) return;
+  const result = await api.terminalCancel({ sessionId, requestId: busy.requestId });
+  // 请求可能恰好在取消前完成或被替换；宿主按精确 ID 拒绝，不应误伤后续请求。
+  if (result?.ok && activeSession()?.claudeId === sessionId)
+    showToast('窗口重新连接，已取消上次未完成的请求；草稿已保留，请重新提交', 6000);
+}
+
+function beginRequest(s, stage, guideKey = null, followUp = null) {
+  if (s.status === 'running') { showToast('当前需求已有任务正在执行中，可等待回复或取消'); return null; }
+  if (!S.config.root) { S.configOpen = true; return null; }
+  if (s.projectRoot && s.projectRoot !== S.config.root) {
+    showToast('当前需求属于另一个项目根路径，请先切换回原项目'); return null;
+  }
+  const op = {
+    session: s, sessionId: ensureSessionUuid(s), requestId: crypto.randomUUID(),
+    root: S.config.root, stage, guideKey, followUp, accepted: false, sent: false
+  };
+  pendingRequests.set(op.requestId, op);
+  s.status = 'running'; s.runningStage = stage;
+  s.runningRequestId = op.requestId; s.runningGuideKey = guideKey;
+  s.claudeError = '';
+  S.analyzing = true;
+  persistSessions();
+  return op;
+}
+
+function acceptRequest(op) {
+  if (!ownsRequest(op) || op.accepted) return;
+  op.accepted = true;
+}
+
+function endRequest(op, { error = '', canceled = false } = {}) {
+  if (!ownsRequest(op)) return;
+  const s = op.session;
+  pendingRequests.delete(op.requestId);
+  op.finished = true; op.canceled = canceled; op.ok = !error && !canceled;
+  s.runningRequestId = null; s.runningGuideKey = null; s.runningStage = null;
+  s.status = error && !canceled ? 'error' : s.stages?.[op.stage]?.data ? 'done' : 'idle';
+  s.claudeError = canceled ? '' : error;
+  if (S.activeId === s.id) S.analyzing = false;
+  persistSessions();
+}
+
+function failRequest(op, message) {
+  if (!ownsRequest(op)) return;
+  endRequest(op, { error: message });
+  if (S.activeId === op.session.id) showToast(message, 6000);
+}
+
+function abortSessionRequest(s) {
+  if (!s?.runningRequestId) return;
+  const op = pendingRequests.get(s.runningRequestId);
+  const payload = { sessionId: s.claudeId, requestId: s.runningRequestId };
+  if (op) endRequest(op, { canceled: true });
+  else {
+    s.status = 'idle'; s.runningStage = null; s.runningRequestId = null; s.runningGuideKey = null;
+    if (S.activeId === s.id) S.analyzing = false;
+  }
+  // 先作废令牌，再发取消 IPC。等待就绪时还没有发送，不应打断终端中的其他输入。
+  if (op?.sent) void (async () => {
+    try { await api.terminalCancel(payload); }
+    catch { if (S.activeId === s.id) showToast('已停止等待；终端中断失败，可在底部终端按 Esc', 6000); }
+  })();
+  persistSessions();
 }
 
 function wireEvents() {
-  // 原生终端事件：data/exit 由终端组件消费，这里只处理分析结果回填。
   api.onTerminalEvent(event => {
     if (!event) return;
-    if (event.type === 'hint') { showToast(event.text, 9000); return; }
-    if (event.type !== 'analysis') return;
-    // 结果与失败一律回到「发起分析的会话」。事件到达时用户可能已经切到别的菜单，
-    // 若按当前激活会话回填，会把新菜单标成失败，而真正在分析的那个永远停在「分析中」。
-    const s = S.sessions.find(x => x.claudeId && x.claudeId === event.sessionId) || activeSession();
-    const active = !!s && s.id === S.activeId;
-    if (active) S.analyzing = false;
-    if (!s) return;
-    if (event.ok && event.data) {
-      s.data = event.data; s.analyzed = true; s.status = 'done'; s.claudeError = '';
-      S.dataRev += 1;
-      if (s.file) S.fileApiCount[toFrontendRel(s.file)] = event.data.functions.length;
-      if (active) { S.currentFn = 'all'; showToast(`✓ 分析完成：${event.data.functions.length} 个功能`); }
-    } else {
-      s.status = 'error';
-      s.claudeError = event.error || '分析失败';
-      if (active) showToast(`分析失败：${s.claudeError}`, 6000);
-      else showToast(`「${s.name}」的分析已中止`, 5000);
+    const s = S.sessions.find(x => x.claudeId && x.claudeId === event.sessionId);
+    const op = pendingRequests.get(event.requestId);
+    if (!s || !ownsRequest(op) || op.session !== s) return;
+    const active = s.id === S.activeId;
+    if (event.type === 'hint') { if (active) showToast(event.text, 9000); return; }
+    if (event.type !== (op.stage === 'discuss' ? 'discussion' : 'analysis')) return;
+    if (event.type === 'analysis' && event.stage !== op.stage) return;
+    if (event.canceled) { endRequest(op, { canceled: true }); return; }
+    if (!event.ok) { failRequest(op, event.error || '本次请求执行失败，请重试'); return; }
+
+    if (event.type === 'discussion') {
+      const text = String(event.text || '').trim();
+      if (!text) { failRequest(op, '本轮讨论未收到文字回复，请重试'); return; }
+      acceptRequest(op);
+      if (op.guideKey) {
+        s.replies ||= {};
+        const now = new Date().toISOString();
+        if (op.followUp) {
+          // 追问不覆盖主回复，只追加到本步的轻量线程里（最多 MAX_FOLLOW_UPS 轮）。
+          const reply = s.replies[op.guideKey];
+          if (reply) {
+            reply.followUps = Array.isArray(reply.followUps) ? reply.followUps : [];
+            reply.followUps.push({ question: op.followUp, text, updatedAt: now });
+            if (reply.followUps.length > MAX_FOLLOW_UPS) {
+              reply.followUps = reply.followUps.slice(-MAX_FOLLOW_UPS);
+            }
+          }
+        } else {
+          // 重新提交同一问题时主回复被替换，旧的追问线程与忽略项一并作废。
+          s.replies[op.guideKey] = {
+            text, answer: op.answer || '', updatedAt: now, followUps: [], ignored: [],
+          };
+        }
+        // 主回复到达后自动把右侧抽屉拉到这一步；追问不强行重开用户已关闭的抽屉。
+        if (active && !op.followUp) S.feedbackKey = op.guideKey;
+      }
+      endRequest(op);
+      if (active) showToast(op.followUp ? '✓ AI 已自动填充到输入框' : '✓ AI 回复已回填到对应问题');
+      return;
     }
-    persistSessions();
+
+    const stage = op.stage;
+    if (!event.data) { failRequest(op, '未收到有效的阶段结果，请重试'); return; }
+    acceptRequest(op);
+    // digest 只写需求画像，不改变阶段或下游确认状态。空数组是明确清空，不是忽略。
+    if (stage === 'digest') {
+      const p = s.profile || createEmptyProfile();
+      for (const k of ['goal', 'background', 'scope', 'constraints']) {
+        if (typeof event.data[k] === 'string') p[k] = event.data[k].trim();
+      }
+      const strings = values => values.map(x => String(x ?? '').trim()).filter(Boolean);
+      if (Array.isArray(event.data.acceptance)) p.acceptance = strings(event.data.acceptance);
+      if (Array.isArray(event.data.openQuestions)) s.openQuestions = strings(event.data.openQuestions);
+      s.profile = p;
+      endRequest(op);
+      if (active) showToast('✓ AI 已把讨论要点提炼进需求画像');
+      return;
+    }
+
+    if (s.stages?.[stage]) {
+      s.stages[stage] = { data: event.data, confirmed: false, updatedAt: new Date().toISOString() };
+      const idx = WORKFLOW_STAGES.indexOf(stage);
+      for (let i = idx + 1; i < WORKFLOW_STAGES.length; i++) {
+        if (s.stages[WORKFLOW_STAGES[i]]) s.stages[WORKFLOW_STAGES[i]].confirmed = false;
+      }
+      S.dataRev += 1;
+      endRequest(op);
+      if (active) {
+        if (stage === 'apiFlow') S.currentFn = 'all';
+        showToast(`✓ ${STAGE_LABELS[stage] || stage}已生成`);
+      }
+    }
   });
 }
 
@@ -128,28 +259,40 @@ let toastT = null;
 export function showToast(msg, ms = 2600) {
   S.toast = msg;
   clearTimeout(toastT);
-  toastT = setTimeout(() => S.toast = '', ms);
+  toastT = setTimeout(() => { S.toast = ''; }, ms);
 }
 
 let persistT = null;
-export function persistSessions() {
+export function persistSessions(immediate = false) {
   clearTimeout(persistT);
-  persistT = setTimeout(() => {
-    const sessions = S.sessions.map(s => ({
-      id: s.id, name: s.name, file: s.file, analyzed: s.analyzed,
-      projectRoot: s.projectRoot || S.config.root, claudeKey: s.claudeKey || `analysis-${s.id}`,
-      claudeId: s.claudeId || null, backend: s.backend || '',
-      status: s.analyzed ? 'done' : 'idle', data: s.analyzed ? s.data : null
-    }));
-    api.saveSessions(plain({ sessions, activeId: S.activeId })).catch(() => {});
-  }, 400);
+  if (immediate) return saveSessionsSnapshot();
+  persistT = setTimeout(saveSessionsSnapshot, 300);
 }
 
-/* ---------------- 文件与配置 ---------------- */
-export async function refreshFiles() {
-  if (!S.config.root) { S.files = []; return; }
-  S.files = await api.scanVue(S.config.root, S.config.frontend);
+function saveSessionsSnapshot() {
+  const sessions = S.sessions.map(s => ({
+    id: s.id,
+    isRequirement: true,
+    name: s.name,
+    notes: s.notes || '',
+    projectRoot: s.projectRoot || S.config.root,
+    frontend: s.frontend || S.config.frontend || '',
+    backend: s.backend || S.config.backend || '',
+    claudeId: s.claudeId || null,
+    stage: s.stage || 'discuss',
+    stages: s.stages,
+    profile: s.profile || createEmptyProfile(),
+    guide: s.guide || createEmptyGuide(),
+    replies: s.replies || {},
+    guideStep: Number.isInteger(s.guideStep) ? s.guideStep : 0,
+    openQuestions: Array.isArray(s.openQuestions) ? s.openQuestions : [],
+    claudeError: s.claudeError || '',
+    status: s.status === 'running' ? 'idle' : (s.status || 'idle')
+  }));
+  return api.saveSessions(plain({ sessions, activeId: S.activeId })).catch(() => {});
 }
+
+/* ---------------- 项目配置 ---------------- */
 export async function saveConfigFlow(cfg) {
   S.config = { ...S.config, ...cfg };
   await api.saveConfig(plain(S.config));
@@ -157,213 +300,405 @@ export async function saveConfigFlow(cfg) {
   if (!S.config.frontend && det.frontend) S.config.frontend = det.frontend;
   if (!S.config.backend && det.backend) S.config.backend = det.backend;
   await api.saveConfig(plain(S.config));
-  await refreshFiles();
   S.configOpen = false;
   showToast('配置已保存');
 }
 
-/* ---------------- 组件选择：一个组件一个会话 ---------------- */
-export function sessionForComponent(rel, projectRoot = S.config.root) {
-  const target = componentSessionKey(rel);
-  return S.sessions.find(s => (s.projectRoot || S.config.root) === projectRoot &&
-    (s.file ? componentSessionKey(toFrontendRel(s.file)) === target : s.claudeKey === target)) || null;
-}
-export function selectFile(rel) {
-  let s = sessionForComponent(rel);
-  if (!s) s = createComponentSession(rel);
-  S.selectedFile = rel;
-  S.terminalOpen = true;
-  if (S.activeId !== s.id) {
-    S.activeId = s.id;
-    S.currentFn = 'all';
-    S.analyzing = s.status === 'running';
-    persistSessions();
-  }
-}
-
-/* ---------------- 分析：注入原生终端，从会话日志提取契约 ---------------- */
+/* ---------------- 需求工作流 CRUD ---------------- */
 function ensureSessionUuid(s) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.claudeId || '')) {
     s.claudeId = crypto.randomUUID();
   }
   return s.claudeId;
 }
-async function waitForTerminal(timeout = 15000) {
-  for (let i = 0; i < timeout / 100; i++) {
-    if (S.terminal.alive) break;
-    if (S.terminal.error) return false;
-    await new Promise(r => setTimeout(r, 100));
-  }
-  if (!S.terminal.alive) return false;
-  // 刚切到某个菜单时 alive 可能还是上一个终端留下的，所以由终端组件在切换时先清掉，
-  // 这里等到的是「这个会话的终端有了首次输出」。首帧输出时 TUI 未必已进入 raw 模式，
-  // 再稍等片刻才注入，避免整段粘贴被当成普通按键逐行提交。
-  await new Promise(r => setTimeout(r, 300));
-  return true;
-}
-export async function startAnalysis() {
-  const current = activeSession();
-  if (!current) return;
-  if (!S.config.root) { S.configOpen = true; return; }
-  const selected = S.selectedFile || (current.file ? toFrontendRel(current.file) : null);
-  if (!selected) { showToast('请先从左侧选择一个 Vue 组件'); return; }
-  // 一组件一会话：当前会话与所选组件不符时，切到（或新建）该组件的会话
-  let s = current;
-  if (!s.file || componentSessionKey(toFrontendRel(s.file)) !== componentSessionKey(selected)) {
-    selectFile(selected);
-    s = activeSession();
-    if (!s) return;
-  }
-  if (s.status === 'running') { showToast('当前组件正在分析中；切换菜单会中止本次分析'); return; }
-  if (s.projectRoot && s.projectRoot !== S.config.root) {
-    showToast('当前会话属于另一个项目，请切换回原项目');
-    return;
-  }
-  s.backend = S.config.backend;
-  S.selectedFile = selected;
-  // 重新分析时保留上一次的结果：新结果解析成功才替换，失败不会把已有的链路图清掉
-  s.status = 'running'; s.claudeError = '';
-  S.analyzing = true;
-  S.terminalOpen = true;
-  ensureSessionUuid(s);
-  persistSessions();
-  // 启动阶段的失败只算在发起分析的这个会话头上；用户若已切走，界面状态由 selectFile 负责
-  const fail = (message) => {
-    s.status = 'error'; s.claudeError = message;
-    if (S.activeId === s.id) { S.analyzing = false; showToast(message, 6000); }
-    persistSessions();
-  };
-  if (!await waitForTerminal()) { fail(S.terminal.error || '原生 Claude Code 终端未能启动'); return; }
-  if (S.activeId !== s.id) {
-    // 等终端就绪期间切走了菜单：指令还没发出，不算「正在分析」
-    s.status = s.analyzed ? 'done' : 'idle';
-    persistSessions();
-    return;
-  }
-  const result = await api.terminalAnalyze({ entryRel: toFrontendRel(s.file), backendRel: s.backend || '', sessionId: s.claudeId });
-  if (!result?.ok) fail(result?.error || '无法开始分析');
-}
-/** 取消分析：让宿主丢弃这次分析并向 TUI 发 Esc（Claude Code 原生的打断键）。 */
-export function cancelAnalysis() {
-  const s = activeSession();
-  if (!s || s.status !== 'running') return;
-  s.status = s.analyzed ? 'done' : 'idle';
-  S.analyzing = false;
-  persistSessions();
-  // 只发 Esc 的话宿主仍在等这一轮的 end_turn：下一次点分析会被「已有分析在进行」拒绝
-  void api.terminalCancel();
-}
 
-/* ---------------- 会话：按组件创建，一组件一会话 ---------------- */
-function createComponentSession(rel) {
+export function createRequirement(name = '', notes = '') {
+  if (!S.config.root) { S.configOpen = true; return null; }
+  abortSessionRequest(activeSession());
   S.sessionSeq += 1;
-  const s = { id: S.sessionSeq, name: fileName(rel), file: displayPath(rel), projectRoot: S.config.root,
-    claudeKey: componentSessionKey(rel), claudeId: null, claudeError: '',
-    analyzed: false, status: 'idle', data: null };
-  S.sessions.push(s);
+  const title = String(name || '').trim() || `需求 ${S.sessionSeq}`;
+  const s = {
+    id: S.sessionSeq,
+    isRequirement: true,
+    name: title,
+    notes: String(notes || ''),
+    projectRoot: S.config.root,
+    frontend: S.config.frontend || '',
+    backend: S.config.backend || '',
+    claudeId: crypto.randomUUID(),
+    claudeError: '',
+    stage: 'discuss',
+    stages: createEmptyStages(),
+    profile: createEmptyProfile(),
+    guide: createEmptyGuide(),
+    replies: {},
+    guideStep: 0,
+    openQuestions: [],
+    status: 'idle',
+    runningStage: null,
+    runningRequestId: null,
+    runningGuideKey: null,
+  };
+  S.sessions.unshift(s);
+  S.activeId = s.id;
+  S.currentFn = 'all';
+  S.feedbackKey = null;
+  S.analyzing = false;
+  S.terminalFocusNonce += 1;
   persistSessions();
   return s;
 }
+
+export function renameRequirement(id, name) {
+  const s = S.sessions.find(x => x.id === id);
+  const trimmed = String(name || '').trim();
+  if (!s || !trimmed) return;
+  s.name = trimmed;
+  persistSessions();
+}
+
+export function deleteRequirement(id) {
+  const idx = S.sessions.findIndex(x => x.id === id);
+  if (idx < 0) return;
+  const wasActive = S.activeId === id;
+  abortSessionRequest(S.sessions[idx]);
+  S.sessions.splice(idx, 1);
+  if (wasActive) {
+    const next = S.sessions[idx] || S.sessions[idx - 1] || null;
+    S.activeId = next ? next.id : null;
+    S.currentFn = 'all';
+    S.feedbackKey = null;
+    S.analyzing = next?.status === 'running';
+    if (!next) void api.terminalStop();
+  }
+  persistSessions();
+}
+
 export function switchSession(id) {
   if (id === S.activeId) return;
   const s = S.sessions.find(x => x.id === id);
   if (!s) return;
+  abortSessionRequest(activeSession());
   S.activeId = id;
   S.currentFn = 'all';
+  S.feedbackKey = null;
   S.analyzing = s.status === 'running';
-  S.config.backend = s.backend || S.config.backend;
-  S.selectedFile = s.analyzed || s.file ? toFrontendRel(s.file || '') : null;
-  if (S.selectedFile && !S.files.find(f => f.rel === S.selectedFile)) S.selectedFile = null;
+  S.layoutDirty = false;
+  S.layoutHasSaved = !!S.layouts[layoutKey()];
+  persistSessions(true);
+}
+
+/* ---------------- 阶段流转与确认 ---------------- */
+export function setStage(stage) {
+  const s = activeSession();
+  if (!s || !ENABLED_STAGES.includes(stage)) return;
+  s.stage = stage;
+  S.currentFn = 'all';
+  S.layoutDirty = false;
+  S.layoutHasSaved = !!S.layouts[layoutKey()];
   persistSessions();
 }
 
-/* ---------------- 组件分组 ---------------- */
-let groupsT = null;
-function persistGroups() {
-  clearTimeout(groupsT);
-  groupsT = setTimeout(() => api.saveGroups(plain(S.groups)).catch(() => {}), 400);
+export function backToDiscussion() {
+  const s = activeSession();
+  if (!s) return;
+  s.stage = 'discuss';
+  S.terminalFocusNonce += 1;
+  persistSessions();
+  showToast('已回到需求讨论，可继续补充或修改');
 }
-function groupsList() {
-  if (!S.config.root) return null;
-  if (!Array.isArray(S.groups[S.config.root])) S.groups[S.config.root] = [];
-  return S.groups[S.config.root];
-}
-export function groupsForRoot() {
-  return S.config.root && Array.isArray(S.groups[S.config.root]) ? S.groups[S.config.root] : [];
-}
-function findGroupNode(list, id) {
-  for (const g of list) {
-    if (g.id === id) return g;
-    const hit = findGroupNode(g.children || [], id);
-    if (hit) return hit;
+
+export async function confirmAndAdvance(stage) {
+  const s = activeSession();
+  if (!s || !s.stages?.[stage]?.data) return;
+  s.stages[stage].confirmed = true;
+  const nextMap = { bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
+  const nextStage = nextMap[stage];
+  if (!nextStage || !ENABLED_STAGES.includes(nextStage)) { persistSessions(); return; }
+  s.stage = nextStage;
+  S.currentFn = 'all';
+  persistSessions();
+  if (!s.stages[nextStage]?.data) {
+    await runStage(nextStage);
   }
-  return null;
 }
-function ensureNode(g) {
-  if (!Array.isArray(g.files)) g.files = [];
-  if (!Array.isArray(g.children)) g.children = [];
-  return g;
+
+/* ---------------- 执行阶段提示词与侧信道提取 ---------------- */
+
+/** 把引导访谈答案 + 画像 + 自由备注合成为附加给各阶段提示词的「需求上下文」 */
+export function composeRequirementNotes(s) {
+  const parts = [];
+  const labels = { goal: '需求目标', background: '业务背景', roles: '角色与职责', flow: '主流程场景',
+    exceptions: '异常与边界', data: '数据与接口', nonfunc: '非功能约束' };
+  const g = s.guide || {};
+  const p = s.profile || {};
+  for (const k of ['goal', 'background', 'roles', 'flow', 'exceptions', 'data', 'nonfunc']) {
+    const v = String(g[k] || '').trim() || (k === 'goal' || k === 'background' ? String(p[k] || '').trim() : '');
+    if (v) parts.push(`【${labels[k]}】${v}`);
+  }
+  if (p.scope) parts.push(`【范围与排除项】${p.scope}`);
+  if (p.constraints) parts.push(`【约束】${p.constraints}`);
+  const acc = (p.acceptance || []).filter(Boolean);
+  if (acc.length) parts.push(`【验收标准】\n${acc.map(x => `- ${x}`).join('\n')}`);
+  const oq = (s.openQuestions || []).filter(Boolean);
+  if (oq.length) parts.push(`【未决问题】\n${oq.map(x => `- ${x}`).join('\n')}`);
+  const notes = String(s.notes || '').trim();
+  if (notes) parts.push(`【补充说明】\n${notes}`);
+  return parts.join('\n');
 }
-export function addGroup(parentId = null, name = '新建分组') {
-  const list = groupsList();
-  if (!list) return null;
-  const node = ensureNode({
-    id: `g${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-    name, files: [], children: []
-  });
-  const parent = parentId ? findGroupNode(list, parentId) : null;
-  (parent ? ensureNode(parent).children : list).push(node);
-  persistGroups();
-  return node.id;
+
+async function waitForTerminal(op, timeout = 15000) {
+  for (let i = 0; i < timeout / 100; i++) {
+    if (!canSendRequest(op)) return false;
+    if (S.terminal.error) return false;
+    if (S.terminal.alive) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  if (!canSendRequest(op) || !S.terminal.alive) return false;
+  await new Promise(r => setTimeout(r, 300));
+  return canSendRequest(op) && S.terminal.alive && !S.terminal.error;
 }
-export function renameGroup(id, name) {
-  const g = findGroupNode(groupsList() || [], id);
-  const trimmed = String(name || '').trim();
-  if (!g || !trimmed) return;
-  g.name = trimmed;
-  persistGroups();
+
+export async function runStage(targetStage = currentStage()) {
+  const s = activeSession();
+  if (!s) return;
+  if (targetStage === 'discuss') { backToDiscussion(); return; }
+  if (targetStage !== 'digest' && !ENABLED_STAGES.includes(targetStage)) {
+    showToast('该阶段暂未开放'); return;
+  }
+  const op = beginRequest(s, targetStage);
+  if (!op) return;
+  s.stage = WORKFLOW_STAGES.includes(targetStage) ? targetStage : s.stage;
+  s.frontend = S.config.frontend || s.frontend || '';
+  s.backend = S.config.backend || s.backend || '';
+  try {
+    const ready = await waitForTerminal(op);
+    if (!ownsRequest(op)) return;
+    if (!canSendRequest(op)) { abortSessionRequest(s); return; }
+    if (!ready) { failRequest(op, S.terminal.error || '原生 Claude Code 终端未能启动'); return; }
+    op.sent = true;
+    const result = await api.terminalAnalyze(plain({
+      stage: targetStage, sessionId: op.sessionId, requestId: op.requestId,
+      context: {
+        requirementName: s.name,
+        notes: composeRequirementNotes(s),
+        frontendRel: s.frontend || S.config.frontend || '',
+        backendRel: s.backend || S.config.backend || '',
+        bizFlow: s.stages.bizFlow?.data || null,
+        apiFlow: s.stages.apiFlow?.data || null,
+        tasks: s.stages.tasks?.data || null,
+      }
+    }));
+    if (!ownsRequest(op)) return;
+    if (!canSendRequest(op)) { abortSessionRequest(s); return; }
+    if (!result?.ok) failRequest(op, result?.error || `无法启动${STAGE_LABELS[targetStage] || '阶段'}执行`);
+    else acceptRequest(op);
+  } catch (e) { failRequest(op, e?.message || '无法发送阶段指令'); }
 }
-export function deleteGroup(id) {
-  const list = groupsList();
-  if (!list) return;
-  const i = list.findIndex(g => g.id === id);
-  if (i >= 0) { list.splice(i, 1); persistGroups(); return; }
-  const walk = (nodes) => {
-    for (const g of nodes) {
-      const j = (g.children || []).findIndex(c => c.id === id);
-      if (j >= 0) { g.children.splice(j, 1); return true; }
-      if (walk(g.children || [])) return true;
+
+/** 取消讨论或阶段任务；先作废请求，所有等待和迟到回调都会停止。 */
+export function cancelAnalysis() { abortSessionRequest(activeSession()); }
+
+export function resetWorkflow() {
+  const s = activeSession();
+  if (!s) return;
+  abortSessionRequest(s);
+  s.stage = 'discuss';
+  s.stages = createEmptyStages();
+  // 讨论内容也属于当前需求：一并清空，否则只开放 discuss 时按钮看起来毫无反应。
+  s.guide = createEmptyGuide();
+  s.replies = {};
+  s.guideStep = 0;
+  s.profile = createEmptyProfile();
+  s.openQuestions = [];
+  s.notes = '';
+  // 换一个新的 Claude 会话：旧 transcript 仍在磁盘上，继续 --resume 会把清掉的讨论带回来。
+  s.claudeId = crypto.randomUUID();
+  s.status = 'idle';
+  s.runningStage = null;
+  s.runningRequestId = null;
+  s.runningGuideKey = null;
+  s.claudeError = '';
+  S.currentFn = 'all';
+  S.feedbackKey = null;
+  S.analyzing = false;
+  persistSessions();
+  showToast('已清空当前需求内容，可重新开始讨论');
+}
+
+/* ---------------- 引导式需求访谈：MaiLuo 组织话术发给 agent ---------------- */
+
+/** 向当前终端提交讨论，并跟踪该请求自己的完成/失败/取消事件。 */
+export async function quickAsk(text, { guideKey = null, answer = '', followUp = null } = {}) {
+  const s = activeSession();
+  if (!s) return false;
+  const op = beginRequest(s, 'discuss', guideKey, followUp);
+  if (!op) return false;
+  op.answer = answer;
+  try {
+    if (!S.terminal.alive && !await waitForTerminal(op)) {
+      if (ownsRequest(op)) failRequest(op, S.terminal.error || '原生 Claude Code 终端未能启动');
+      return false;
     }
+    if (!canSendRequest(op)) { if (ownsRequest(op)) abortSessionRequest(s); return false; }
+    if (S.terminal.error) { failRequest(op, S.terminal.error); return false; }
+    S.terminalFocusNonce += 1;
+    op.sent = true;
+    const result = await api.terminalInject({ sessionId: op.sessionId, requestId: op.requestId, text });
+    // 模型结果可能先于 IPC 应答到达；已完成的请求不应再次前进或修改新任务。
+    if (!ownsRequest(op)) return !!op.ok;
+    if (!canSendRequest(op)) { abortSessionRequest(s); return false; }
+    if (!result?.ok) { failRequest(op, result?.error || '发送失败'); return false; }
+    acceptRequest(op);
+    return true;
+  } catch (e) {
+    failRequest(op, e?.message || '发送失败');
     return false;
-  };
-  if (walk(list)) persistGroups();
+  }
 }
-export function addFileToGroup(id, rel) {
-  const g = findGroupNode(groupsList() || [], id);
-  if (!g) return;
-  ensureNode(g);
-  if (!g.files.includes(rel)) g.files.push(rel);
-  persistGroups();
+
+/** 有答案时提交；只发送，不自动跳步——跳步交给用户点「下一步」。 */
+export async function submitGuideStep(key) {
+  const s = activeSession();
+  if (!s) return false;
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  if (!step) return false;
+  const answer = String(s.guide?.[key] || '').trim();
+  if (!answer) return false;
+  const prompt = `【需求讨论 · ${step.title}】
+引导问题：${step.question}
+我的回答：${answer}
+
+请严格按下面三行格式回复（不要 Markdown 标题、加粗、代码块、文件路径，不要空行，总长不超过 150 字）：
+理解：一句话复述我的需求，不超过 40 字
+缺口：我没想到的关键点，最多 3 条，用「；」分隔，每条不超过 25 字；没有写「无」
+追问：必须由我确认的问题，最多 2 个，用「；」分隔，每个不超过 30 字；没有写「无」
+不要分析代码实现，不要给方案，不要复述我的原话。`;
+  return quickAsk(prompt, { guideKey: key, answer });
 }
-export function removeFileFromGroup(id, rel) {
-  const g = findGroupNode(groupsList() || [], id);
-  if (!g) return;
-  g.files = (g.files || []).filter(r => r !== rel);
-  persistGroups();
+
+/** 针对某一条缺口/追问继续问 AI；不覆盖主回复，最多 MAX_FOLLOW_UPS 轮。 */
+export async function askFollowUp(key, question) {
+  const s = activeSession();
+  if (!s) return false;
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  const reply = s.replies?.[key];
+  const item = String(question || '').trim();
+  if (!step || !reply || !item) return false;
+  const used = Array.isArray(reply.followUps) ? reply.followUps.length : 0;
+  if (used >= MAX_FOLLOW_UPS) { showToast(`每一步最多自动填充 ${MAX_FOLLOW_UPS} 次`); return false; }
+  const answer = String(s.guide?.[key] || reply.answer || '').trim();
+  const prompt = `【需求讨论 · ${step.title} · 追问】
+我在这一步的回答：${answer || '（未填写）'}
+你之前指出的这一点：${item}
+
+请只围绕这一点回答，最多两行、每行不超过 40 字；不要 Markdown 标题、加粗、代码块或文件路径，不要展开其它问题。`;
+  return quickAsk(prompt, { guideKey: key, answer, followUp: item });
 }
-/** 弹窗确认：整体重设分组内组件（勾选集合） */
-export function setGroupFiles(id, rels) {
-  const g = findGroupNode(groupsList() || [], id);
-  if (!g) return;
-  ensureNode(g);
-  g.files = [...rels];
-  persistGroups();
+
+/** 把「AI 问题 + 用户现场写的回答」成段追加进该步回答草稿。 */
+export function appendQuestionAnswerToGuide(key, question, answer) {
+  const s = activeSession();
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  const q = String(question || '').trim();
+  const a = String(answer || '').trim();
+  if (!s || !step || !q || !a) return false;
+  const cur = String(s.guide?.[key] || '').trim();
+  const replaced = rewriteDraftAnswer(cur, q, a);
+  if (replaced) {
+    if (replaced.previous === a) { showToast('这条问答已经在回答草稿里'); return false; }
+    s.guide[key] = replaced.text;
+    persistSessions();
+    showToast(`已覆盖「${step.title}」里这条问答的回答`);
+    return true;
+  }
+  const block = `问题：${q}\n回答：${a}`;
+  s.guide[key] = cur ? `${cur}\n\n${block}` : block;
+  persistSessions();
+  showToast(`问答已追加到「${step.title}」的回答草稿`);
+  return true;
 }
+
+/** 一键把多条「问题 + 回答」写入草稿：已有的覆盖，没有的追加，返回写入条数。 */
+export function appendQuestionAnswersToGuide(key, entries) {
+  const s = activeSession();
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  if (!s || !step || !Array.isArray(entries)) return 0;
+  let text = String(s.guide?.[key] || '').trim();
+  let count = 0;
+  for (const entry of entries) {
+    const q = String(entry?.question || '').trim();
+    const a = String(entry?.answer || '').trim();
+    if (!q || !a) continue;
+    const replaced = rewriteDraftAnswer(text, q, a);
+    if (replaced) {
+      if (replaced.previous === a) continue;
+      text = replaced.text;
+      count += 1;
+    } else {
+      const block = `问题：${q}\n回答：${a}`;
+      text = text ? `${text}\n\n${block}` : block;
+      count += 1;
+    }
+  }
+  if (!count) return 0;
+  s.guide[key] = text;
+  persistSessions();
+  showToast(`已写入 ${count} 条问答到「${step.title}」的回答草稿`);
+  return count;
+}
+
+export function ignoreFeedbackItem(key, text) {
+  const reply = activeSession()?.replies?.[key];
+  const item = String(text || '').trim();
+  if (!reply || !item) return false;
+  reply.ignored = Array.isArray(reply.ignored) ? reply.ignored : [];
+  if (!reply.ignored.includes(item)) reply.ignored.push(item);
+  persistSessions();
+  return true;
+}
+
+export function restoreIgnoredFeedback(key) {
+  const reply = activeSession()?.replies?.[key];
+  if (!reply) return;
+  reply.ignored = [];
+  persistSessions();
+}
+
+function advanceGuideStep(s, fromKey) {
+  if (!s?.guide) return;
+  const idx = GUIDE_STEPS.findIndex(x => x.key === fromKey);
+  if (idx < 0) return;
+  // 提交最后一步后停留在本步；画像提炼由独立按钮触发。
+  const order = [...GUIDE_STEPS.keys()].slice(idx + 1);
+  s.guideStep = order.find(i => !String(s.guide[GUIDE_STEPS[i].key] || '').trim()) ?? GUIDE_STEPS.length - 1;
+  persistSessions();
+}
+
+export function nextGuideStep(fromKey) { advanceGuideStep(activeSession(), fromKey); }
+
+export function gotoGuideStep(i) {
+  const s = activeSession();
+  if (!s) return;
+  s.guideStep = Math.max(0, Math.min(GUIDE_STEPS.length - 1, i));
+  persistSessions();
+}
+
+export function openFeedback(key) {
+  if (!activeSession()?.replies?.[key]) return false;
+  if (!GUIDE_STEPS.some(x => x.key === key)) return false;
+  S.feedbackKey = key;
+  return true;
+}
+
+export function closeFeedback() { S.feedbackKey = null; }
 
 /* ---------------- 布局 ---------------- */
 export function layoutKey() {
   const s = activeSession();
-  return `${s?.file || 'none'}|${S.currentFn}`;
+  const st = s?.stage || 'discuss';
+  const id = s?.claudeId || s?.id || 'none';
+  return st === 'apiFlow' ? `${id}|apiFlow|${S.currentFn}` : `${id}|${st}`;
 }
 export function loadLayout() { return S.layouts[layoutKey()] || null; }
 export function saveLayout(map) {
@@ -381,14 +716,15 @@ export function clearLayout() {
   showToast('已恢复默认布局');
 }
 
-/* ---------------- 页签 ---------------- */
+/* ---------------- 接口页签 ---------------- */
 export function selectFn(id) {
   S.currentFn = id;
   S.layoutDirty = false;
   S.layoutHasSaved = !!S.layouts[layoutKey()];
 }
 export const graphSubtitle = computed(() => {
-  if (S.currentFn === 'all') return '全部功能';
+  if (currentStage() === 'bizFlow') return currentBizFlow()?.title || '业务流程';
+  if (S.currentFn === 'all') return '全部接口';
   const f = currentFunctions().find(x => x.id === S.currentFn);
   return f ? `${f.name} · ${f.method.toUpperCase()} ${f.url}` : '';
 });

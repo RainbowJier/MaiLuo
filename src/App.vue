@@ -1,8 +1,10 @@
 <template>
-  <div class="layout">
+  <div class="app-shell">
     <Sidebar />
-    <DetailPanel />
-    <AgentTerminal />
+    <div class="main-stack">
+      <DetailPanel />
+      <AgentTerminal />
+    </div>
   </div>
   <ConfigModal />
   <div class="global-toast" :class="{ hide: !S.toast }">{{ S.toast }}</div>

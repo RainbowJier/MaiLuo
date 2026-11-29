@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { buildPrompt, extractJson, normalizeContract } from './analyzer.mjs';
+import { randomUUID } from 'node:crypto';
+import { STAGE_META, buildStagePrompt, extractStageJson, normalizeStageContract } from './analyzer.mjs';
 import { stripClaudeSessionMarkers } from './child-env.mjs';
 
 /** Resolve the native CLI, never execute a .cmd wrapper through a shell. */
@@ -51,6 +52,8 @@ const textOfUser = content => typeof content === 'string' ? content : textOfCont
 
 /** 注入提示词开头的标记前缀：会话日志里出现「本次标记」的那条 user 记录之后，才属于本次分析的那一轮。 */
 const ANALYSIS_MARKER = '【MaiLuo-analysis';
+const DISCUSSION_MARKER = '【MaiLuo-discussion';
+const DISCUSSION_TIMEOUT_MS = 5 * 60_000;
 const ANALYSIS_TIMEOUT_MS = 15 * 60_000;   // 整轮分析的硬上限
 const SETTLE_IDLE_MS = 1500;               // 见到含文本的 end_turn 后，日志静默多久算本轮结束
 const NO_TEXT_GRACE_MS = 30_000;           // 只见到不含文本的 end_turn 行时，再等多久才判定失败
@@ -58,8 +61,8 @@ const SILENT_HINT_MS = 20_000;             // 注入后日志多久仍零增长�
 
 /**
  * 原生终端宿主：PTY 里跑本机 claude TUI（交互全原生），会话 jsonl 作为
- * 机器可读侧信道，仅用于「开始分析」的结构化结果提取。
- * 同一时间只保留一个活动的 PTY；切换菜单 = 结束当前、按同一 sessionId 重启续聊。
+ * 机器可读侧信道：跟踪普通讨论的完成状态，以及结构化阶段产物的提取。
+ * 同一时间只保留一个活动的 PTY 和一个在途请求；切换需求会中止请求并续聊目标会话。
  */
 export function createTerminalHost({ notify, spawnPty, env = process.env, home = os.homedir(), now = Date.now, debug = () => {} }) {
   let term = null;   // { pty, root, sessionId, file, byteOffset, pending, decoder, lastChange, analysis, poll }
@@ -69,12 +72,12 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
 
   function stop(sendExit = true) {
     if (!term) return;
-    clearInterval(term.poll);
-    const analysis = term.analysis;
-    try { term.pty.kill(); } catch { /* already gone */ }
-    term = null;
-    if (analysis && !analysis.done) finishAnalysis(analysis, { error: '终端已切换或关闭，本次分析中止' });
-    if (sendExit) emit({ type: 'exit' });
+    const current = term;
+    clearInterval(current.poll);
+    term = null; // kill() 可能同步触发 onExit；先脱离，避免重复收尾。
+    try { current.pty.kill(); } catch { /* already gone */ }
+    if (current.analysis) finishAnalysis(current.analysis, { error: '终端已切换或关闭，本次任务中止', canceled: true });
+    if (sendExit) emit({ type: 'exit', sessionId: current.sessionId });
   }
 
   function start({ root, sessionId, model, cols = 100, rows = 30 }) {
@@ -83,7 +86,11 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
       return { ok: false, error: `项目根目录无效：${JSON.stringify(root)}` };
     if (!isUuid(sessionId)) return { ok: false, error: '会话 ID 无效' };
     if (model && (String(model).length > 100 || /[\s"']/.test(model))) return { ok: false, error: '无效的模型' };
-    if (term && term.root === root && term.sessionId === sessionId) return { ok: true, restarted: false };
+    if (term && term.root === root && term.sessionId === sessionId) {
+      const a = term.analysis;
+      const busy = a && !a.done ? { requestId: a.requestId, kind: a.kind, stage: a.stage } : null;
+      return { ok: true, restarted: false, busy };
+    }
     stop(false);
     const file = claudeSessionFile(root, sessionId, { env, home });
     // 会话已存在时必须用 --resume 续聊；再传 --session-id 会报 "already in use"
@@ -103,17 +110,17 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     term = { pty, root, sessionId, file, byteOffset: fileSize(file), pending: '', decoder: new StringDecoder('utf8'),
       lastChange: now(), analysis: null };
     // 切换会话后旧 PTY 可能还有尾包输出：不能转发给新会话的终端，也不能让它把新终端标成 alive
-    pty.onData(chunk => { if (term && term.pty === pty) emit({ type: 'data', chunk }); });
+    pty.onData(chunk => { if (term && term.pty === pty) emit({ type: 'data', sessionId, chunk }); });
     pty.onExit(({ exitCode } = {}) => {
       if (!term || term.pty !== pty) return;
       const analysis = term.analysis;
       clearInterval(term.poll);
       term = null;
-      if (analysis && !analysis.done) finishAnalysis(analysis, { error: 'Claude Code 会话已退出，本次分析中止' });
-      emit({ type: 'exit', exitCode });
+      if (analysis) finishAnalysis(analysis, { error: 'Claude Code 会话已退出，本次任务中止' });
+      emit({ type: 'exit', sessionId, exitCode });
     });
     term.poll = setInterval(pollSessionFile, 300);
-    return { ok: true, restarted: true };
+    return { ok: true, restarted: true, busy: null };
   }
 
   /** 喂一行会话日志给正在等待的分析任务。 */
@@ -182,44 +189,99 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     if (a && !a.done && shouldSettle(a)) settleAnalysis();
   }
 
-  /** 注入分析提示词（括号粘贴序列保证多行不提前提交），从 jsonl 侧信道取回契约。 */
-  function analyze({ entryRel, backendRel, sessionId }) {
+  function beginRequest(kind, stage, requestId, timeoutMs) {
+    const prefix = kind === 'discussion' ? DISCUSSION_MARKER : `${ANALYSIS_MARKER}:${stage}`;
+    const a = {
+      kind, stage, requestId, sessionId: term.sessionId,
+      done: false, sawPrompt: false, turnDone: false, turnHasText: false,
+      marker: `${prefix}:${requestId}】`, text: '',
+      startOffset: term.byteOffset, startAt: now(), hinted: false,
+      deadline: timeoutMs > 0 ? now() + timeoutMs : Infinity
+    };
+    term.analysis = a;
+    return a;
+  }
+
+  function sendRequest(a, body) {
+    try {
+      const prompt = `${a.marker}\n${body}\n`.replace(/\r\n/g, '\n');
+      term.pty.write(`\x1b[200~${prompt}\x1b[201~\r`);
+      return { ok: true };
+    } catch (e) {
+      const error = e?.message || '无法向终端发送指令';
+      finishAnalysis(a, { error });
+      return { ok: false, error };
+    }
+  }
+
+  /** 注入阶段提示词（括号粘贴序列保证多行不提前提交），从 jsonl 侧信道取回契约。 */
+  function analyze({ stage = 'apiFlow', context = {}, entryRel, backendRel, sessionId, requestId = randomUUID(), timeoutMs } = {}) {
     if (!term) return { ok: false, error: '终端未启动' };
-    if (sessionId && sessionId !== term.sessionId) return { ok: false, error: '终端会话与当前组件不一致，请重试' };
-    if (term.analysis) return { ok: false, error: '当前会话已有分析在进行' };
-    // 每次分析一个独立标记：上一次（被取消的）分析迟到的提示词记录不会被当成本次的
-    const marker = `${ANALYSIS_MARKER}:${Math.random().toString(36).slice(2, 8)}】`;
-    term.analysis = { sessionId: term.sessionId, done: false, sawPrompt: false, turnDone: false, turnHasText: false,
-      marker, text: '', startOffset: term.byteOffset, startAt: now(), hinted: false, deadline: now() + ANALYSIS_TIMEOUT_MS };
-    const prompt = `${marker}请分析当前 Vue 组件并输出链路 JSON。以最高权限直接执行、无需确认；保持只读分析，不要修改项目文件。\n\n${buildPrompt(entryRel, backendRel)}\n`;
-    term.pty.write(`\x1b[200~${prompt.replace(/\r\n/g, '\n')}\x1b[201~\r`);
+    if (sessionId && sessionId !== term.sessionId) return { ok: false, error: '终端会话与当前需求不一致，请重试' };
+    if (term.analysis) return { ok: false, error: '当前会话已有任务在进行' };
+    if (!isUuid(requestId)) return { ok: false, error: '请求 ID 无效' };
+    const meta = STAGE_META[stage];
+    if (!meta || !meta.hasContract) return { ok: false, error: `无效的执行阶段: ${stage}` };
+    const body = buildStagePrompt(stage, {
+      ...context,
+      entryRel: context.entryRel ?? entryRel,
+      backendRel: context.backendRel ?? backendRel
+    });
+    const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : (meta.timeoutMs || ANALYSIS_TIMEOUT_MS);
+    const a = beginRequest('analysis', stage, requestId, effectiveTimeout);
+    const rule = meta.readOnly
+      ? `请执行【${meta.label}】阶段并输出 JSON 契约。以最高权限直接执行、无需确认；保持只读分析，不要修改项目文件。`
+      : `请执行【${meta.label}】阶段并调度并行子代理实现代码，完成后输出实现汇总 JSON。以最高权限直接执行、无需确认；仅修改任务清单涉及的文件，不要执行破坏性命令。`;
+    return sendRequest(a, `${rule}\n\n${body}`);
+  }
+
+  /** 先校验请求归属再打断，旧取消 IPC 不能中止刚启动的新请求。 */
+  function cancel({ sessionId, requestId } = {}) {
+    if (!term) return { ok: false, error: '终端未启动' };
+    if (sessionId && sessionId !== term.sessionId) return { ok: false, error: '终端会话与当前需求不一致，请重试' };
+    const a = term.analysis;
+    if (requestId && requestId !== a?.requestId) return { ok: false, error: '该请求已结束或已被替换' };
+    if (a) finishAnalysis(a, { error: '本次任务已取消', canceled: true });
+    term.pty.write('\x1b');
     return { ok: true };
   }
 
-  /** 用户取消：向 TUI 发 Esc 打断本轮，并丢弃这次分析（不能再让宿主等它的 end_turn）。 */
-  function cancel() {
+  /** 普通讨论同样跟踪自己的 user/end_turn 边界，但正文不经过 JSON 解析。 */
+  function inject({ text, sessionId, requestId = randomUUID() } = {}) {
     if (!term) return { ok: false, error: '终端未启动' };
-    const a = term.analysis;
-    if (a && !a.done) { a.done = true; term.analysis = null; }
-    term.pty.write('\x1b');
-    return { ok: true };
+    if (sessionId && sessionId !== term.sessionId) return { ok: false, error: '终端会话与当前需求不一致，请重试' };
+    if (term.analysis) return { ok: false, error: '当前会话已有任务在进行' };
+    if (!isUuid(requestId)) return { ok: false, error: '请求 ID 无效' };
+    const t = String(text || '').replace(/\r\n/g, '\n');
+    if (!t.trim()) return { ok: false, error: '发送内容为空' };
+    return sendRequest(beginRequest('discussion', 'discuss', requestId, DISCUSSION_TIMEOUT_MS), t);
   }
 
   function settleAnalysis() {
     const a = term?.analysis;
     if (!a || a.done) return;
+    if (a.kind === 'discussion') {
+      const text = a.text.trim();
+      finishAnalysis(a, text ? { ok: true, text } : { error: '本轮讨论未收到文字回复，请重试' });
+      return;
+    }
     let data = null;
-    try { data = normalizeContract(extractJson(a.text)); }
-    catch (e) { debug(`analysis normalize failed: ${e?.message}`); }
-    if (!data) { finishAnalysis(a, { error: '未能从回复中解析出链路 JSON' }); return; }
+    try { data = normalizeStageContract(a.stage, extractStageJson(a.stage, a.text)); }
+    catch (e) { debug(`analysis normalize failed (${a.stage}): ${e?.message}`); }
+    if (!data) {
+      const label = STAGE_META[a.stage]?.label || '阶段';
+      finishAnalysis(a, { error: `未能从回复中解析出【${label}】JSON 契约` });
+      return;
+    }
     finishAnalysis(a, { ok: true, data });
   }
 
   function finishAnalysis(a, payload) {
+    if (a.done) return;
     a.done = true;
     if (term && term.analysis === a) term.analysis = null;
-    // 带上 sessionId：事件到达时用户可能已经切到别的菜单，结果必须回到发起分析的那个会话
-    emit({ type: 'analysis', sessionId: a.sessionId, ...payload });
+    // 会话和请求都必须匹配：取消后重试时，旧结果不能结束新任务。
+    emit({ type: a.kind, stage: a.stage, sessionId: a.sessionId, requestId: a.requestId, ...payload });
   }
 
   /** 看门狗：由外部定时调用（测试可注入时钟）。每次先主动读一次日志，再判断收尾/超时。 */
@@ -228,12 +290,16 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     pollSessionFile();
     const a = term?.analysis;
     if (!a || a.done) return;
-    if (now() > a.deadline) { finishAnalysis(a, { error: '分析超时（15 分钟内未完成）' }); return; }
+    if (now() > a.deadline) {
+      const label = STAGE_META[a.stage]?.label || '分析';
+      finishAnalysis(a, { error: `${label}超时未完成` });
+      return;
+    }
     if (!a.sawPrompt && !a.hinted && now() - a.startAt >= SILENT_HINT_MS && fileSize(term.file) <= a.startOffset) {
       // 注入后日志一个字节都没长：多半是 transcript 没落盘，或粘贴没被终端接收。不中止，只提示。
       a.hinted = true;
-      emit({ type: 'hint', sessionId: a.sessionId,
-        text: '分析指令已发出，但 20 秒内会话日志没有任何写入。若终端底部显示 “Transcript saving is off”，MaiLuo 读不到分析结果：请从普通终端（而非 Claude Code 会话内）启动 MaiLuo；也可取消后等终端就绪再试。' });
+      emit({ type: 'hint', sessionId: a.sessionId, requestId: a.requestId,
+        text: '指令已发出，但 20 秒内会话日志没有任何写入。若终端底部显示 “Transcript saving is off”，MaiLuo 读不到执行结果：请从普通终端（而非 Claude Code 会话内）启动 MaiLuo；也可取消后等终端就绪再试。' });
     }
     if (shouldSettle(a)) settleAnalysis();
   }
@@ -242,8 +308,11 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     start, stop: () => stop(),
     write: ({ data }) => { if (!term) return { ok: false, error: '终端未启动' }; term.pty.write(String(data)); return { ok: true }; },
     resize: ({ cols, rows }) => { if (!term) return { ok: false }; try { term.pty.resize(cols, rows); } catch { /* gone */ } return { ok: true }; },
-    analyze, cancel, tick,
-    snapshot: () => term ? { root: term.root, sessionId: term.sessionId, alive: true } : null,
+    analyze, cancel, inject, tick,
+    snapshot: () => term ? {
+      root: term.root, sessionId: term.sessionId, alive: true,
+      analyzing: !!(term.analysis && !term.analysis.done), stage: term.analysis?.stage || null
+    } : null,
     dispose: () => stop(false)
   };
 }

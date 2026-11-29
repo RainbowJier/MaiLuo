@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPrompt, extractJson, normalizeContract } from '../electron/main/analyzer.mjs';
+import {
+  buildPrompt, extractJson, normalizeContract,
+  buildStagePrompt, extractStageJson, normalizeStageContract
+} from '../electron/main/analyzer.mjs';
 
 const CONTRACT = { file: 'Order.vue', functions: [{ id: 'list', name: '查询', method: 'get', url: '/api/list', front: [], logic: [] }] };
 const json = JSON.stringify(CONTRACT);
@@ -19,7 +22,6 @@ test('extractJson reads a fenced json block', () => {
 });
 
 test('extractJson reads bare JSON that follows prose with stray braces and quotes', () => {
-  // 模型常不按要求的代码块输出，而是直接贴 JSON；前面的叙述里出现孤立括号/引号很常见
   assert.deepEqual(extractJson('请求参数放在 body { year, statuses }，方法为 "POST"。\n' + json), CONTRACT);
   assert.deepEqual(extractJson('先看 {id} 对应的接口：\n' + json + '\n以上。'), CONTRACT);
   assert.deepEqual(extractJson('参数 { year 不填时取当前年度。\n' + json), CONTRACT, 'an unclosed brace in prose must not swallow the contract');
@@ -41,7 +43,6 @@ test('extractJson returns null when there is no contract', () => {
   assert.equal(extractJson('{"functions":"x"}'), null);
   assert.deepEqual(extractJson('先给个空壳 {"functions":[]}，正式结果：\n' + json), CONTRACT,
     'an empty skeleton must not shadow the real contract');
-  // 被截断的 JSON：不能把半截对象当成结果
   assert.equal(extractJson(json.slice(0, json.length - 12)), null);
 });
 
@@ -65,7 +66,6 @@ test('normalizeContract fills defaults for a well-formed contract', () => {
 });
 
 test('normalizeContract never throws on null / non-object elements', () => {
-  // 这里跑在主进程定时器里：抛异常会触发 Electron 的错误弹窗，并且每个 tick 弹一次
   const data = normalizeContract({ functions: [
     { id: 'a', front: [null, 'x', 3], logic: [null], params: null, tag: 'x', branchText: [null, 1] },
     null,
@@ -90,7 +90,63 @@ test('normalizeContract never throws on null / non-object elements', () => {
 });
 
 test('normalizeContract makes duplicate function ids unique', () => {
-  // 功能 id 被 Vue 的 key 和图节点名引用：重复会让页签/节点互相覆盖
   const data = normalizeContract({ functions: [{ id: 'list' }, { id: 'list' }, { id: 'list_2' }, {}] });
   assert.deepEqual(data.functions.map(f => f.id), ['list', 'list_2', 'list_2_2', 'fn3']);
+});
+
+test('multi-stage prompt builders and extractors cover bizFlow, tasks, and implement', () => {
+  const bizPrompt = buildStagePrompt('bizFlow', { requirementName: '下单退款', notes: '支持部分退款' });
+  assert.match(bizPrompt, /下单退款/);
+  assert.match(bizPrompt, /支持部分退款/);
+  assert.match(bizPrompt, /"nodes"/);
+
+  const rawBiz = {
+    title: '退款流程',
+    actors: ['用户', null, '订单服务'],
+    nodes: [{ id: 's', label: '发起退款', type: 'start' }, { id: 's', label: '审核', type: 'weird' }],
+    edges: [{ from: 's', to: 's_2', label: '提交', kind: 'normal' }, { from: 'missing', to: 's', kind: 'loop' }]
+  };
+  const bizExtracted = extractStageJson('bizFlow', '```json\n' + JSON.stringify(rawBiz) + '\n```');
+  const bizNorm = normalizeStageContract('bizFlow', bizExtracted);
+  assert.equal(bizNorm.nodes[1].id, 's_2');
+  assert.equal(bizNorm.nodes[1].type, 'step');
+  assert.deepEqual(bizNorm.actors, ['用户', '订单服务']);
+  assert.equal(bizNorm.edges.length, 1, 'edges pointing to unknown nodes are dropped');
+
+  const tasksPrompt = buildStagePrompt('tasks', { bizFlow: bizNorm, apiFlow: CONTRACT });
+  assert.match(tasksPrompt, /退款流程/);
+  assert.match(tasksPrompt, /"tasks"/);
+  const rawTasks = { summary: '2个任务', tasks: [{ id: 'T1', title: '后端', files: ['a.java'], deps: [] }, null] };
+  const tasksNorm = normalizeStageContract('tasks', extractStageJson('tasks', JSON.stringify(rawTasks)));
+  assert.equal(tasksNorm.tasks.length, 2);
+  assert.equal(tasksNorm.tasks[1].id, 'T2');
+
+  const implPrompt = buildStagePrompt('implement', { tasks: tasksNorm, apiFlow: CONTRACT });
+  assert.match(implPrompt, /原生子代理/);
+  assert.match(implPrompt, /"results"/);
+  const implNorm = normalizeStageContract('implement', extractStageJson('implement', JSON.stringify({
+    summary: 'done',
+    results: [{ taskId: 'T1', status: 'done', filesChanged: ['a.java'], notes: 'ok' }, { status: 'unknown' }],
+    nextSteps: ['npm test']
+  })));
+  assert.equal(implNorm.results[1].status, 'done');
+  assert.deepEqual(implNorm.nextSteps, ['npm test']);
+
+  assert.throws(() => buildStagePrompt('discuss', {}), /不支持的工作流阶段/);
+});
+
+test('digest stage summarizes the discussion into a structured profile', () => {
+  const prompt = buildStagePrompt('digest', { notes: '【需求目标】下单可用券' });
+  assert.match(prompt, /需求画像/);
+  assert.match(prompt, /【需求目标】下单可用券/);
+  assert.match(prompt, /openQuestions/);
+
+  const norm = normalizeStageContract('digest', extractStageJson('digest',
+    '讨论要点如下\n```json\n{"goal":"下单","background":"","scope":"不含退款","constraints":"","acceptance":["可下单"],"openQuestions":["支持部分退款吗？"]}\n```'));
+  assert.equal(norm.goal, '下单');
+  assert.equal(norm.scope, '不含退款');
+  assert.deepEqual(norm.acceptance, ['可下单']);
+  assert.deepEqual(norm.openQuestions, ['支持部分退款吗？']);
+  assert.equal(normalizeStageContract('digest', { goal: ' ', acceptance: [], openQuestions: [] }), null,
+    'an entirely empty digest is not a result');
 });

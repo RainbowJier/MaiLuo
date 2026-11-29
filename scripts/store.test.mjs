@@ -1,8 +1,6 @@
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-// store.js 在模块顶层读取 window.api：先装一层假的 IPC，再动态 import。
-// 提示条的定时器长达数秒，unref 掉免得拖住测试进程退出（仅影响本测试进程）。
 const realSetTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (fn, ms, ...args) => {
   const t = realSetTimeout(fn, ms, ...args);
@@ -13,159 +11,389 @@ globalThis.setTimeout = (fn, ms, ...args) => {
 const calls = [];
 let onEvent = null;
 let saved = null;
+let analyzeReply;
+let injectReply;
 const api = {
   getConfig: async () => ({ root: 'D:/p', frontend: 'frontend', backend: 'backend' }),
   loadSessions: async () => ({ sessions: [], activeId: null }),
   loadLayouts: async () => ({}),
-  loadGroups: async () => ({}),
-  claudeCheck: async () => ({ ok: true, version: '1.0 (Claude Code)' }),
-  scanVue: async () => [
-    { rel: 'src/views/A.vue', dir: 'src/views', name: 'A.vue' },
-    { rel: 'src/views/B.vue', dir: 'src/views', name: 'B.vue' }
-  ],
+  claudeCheck: async () => ({ ok: true, version: 'test' }),
   detectProjects: async () => ({}),
   saveConfig: async () => true,
   saveSessions: async (data) => { saved = data; calls.push(['saveSessions']); return true; },
   saveLayouts: async () => true,
-  saveGroups: async () => true,
-  terminalStart: async (p) => { calls.push(['terminalStart', p]); return { ok: true, restarted: true }; },
-  terminalWrite: async (data) => { calls.push(['terminalWrite', data]); return { ok: true }; },
-  terminalResize: async () => ({ ok: true }),
-  terminalStop: async () => ({ ok: true }),
-  terminalAnalyze: async (p) => { calls.push(['terminalAnalyze', p]); return { ok: true }; },
-  terminalCancel: async () => { calls.push(['terminalCancel']); return { ok: true }; },
+  terminalStop: async () => { calls.push(['terminalStop']); return { ok: true }; },
+  terminalAnalyze: async (p) => {
+    // IPC must receive a cloneable payload, not a Vue Proxy.
+    structuredClone(p);
+    calls.push(['terminalAnalyze', p]);
+    return analyzeReply(p);
+  },
+  terminalInject: async (p) => { calls.push(['terminalInject', p]); return injectReply(p); },
+  terminalCancel: async (p) => { calls.push(['terminalCancel', p]); return { ok: true }; },
   onTerminalEvent: (cb) => { onEvent = cb; return () => {}; }
 };
 globalThis.window = { api };
+const {
+  S, initApp, createRequirement, switchSession, deleteRequirement, runStage, confirmAndAdvance,
+  cancelAnalysis, activeSession, submitGuideStep, composeRequirementNotes, resetWorkflow,
+  askFollowUp, ignoreFeedbackItem, restoreIgnoredFeedback,
+  appendQuestionAnswerToGuide, appendQuestionAnswersToGuide, openFeedback, closeFeedback
+} = await import('../src/store.js');
+const { GUIDE_STEPS } = await import('../src/session-key.js');
+await initApp();
 
-const { S, initApp, startAnalysis, cancelAnalysis, selectFile, activeSession } = await import('../src/store.js');
-
-const last = name => calls.filter(c => c[0] === name).at(-1);
+const last = name => calls.filter(c => c[0] === name).at(-1)?.[1];
+const count = name => calls.filter(c => c[0] === name).length;
 const sleep = ms => new Promise(r => realSetTimeout(r, ms));
-const terminalReady = () => { S.terminal.alive = true; S.terminal.error = ''; };
+const ready = () => { S.terminal.alive = true; S.terminal.error = ''; };
+const fresh = (name = '测试需求') => { createRequirement(name); ready(); return activeSession(); };
+const done = (p, data) => onEvent({ type: 'analysis', stage: p.stage, sessionId: p.sessionId, requestId: p.requestId, ok: true, data });
+const reply = (p, text) => onEvent({ type: 'discussion', sessionId: p.sessionId, requestId: p.requestId, ok: true, text });
+const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 
-test('the analysis prompt is injected only once this session terminal reported output', async () => {
-  await initApp();
-  assert.equal(typeof onEvent, 'function', 'initApp must subscribe to terminal events');
-  selectFile('src/views/A.vue');
-  const a = activeSession();
-  S.terminal.alive = false;
-  S.terminal.error = '';
-  const running = startAnalysis();
-  assert.equal(a.status, 'running');
-  await sleep(200);
-  assert.equal(last('terminalAnalyze'), undefined, 'must wait instead of pasting into a terminal that is not ready');
-  terminalReady();
-  await running;
-  assert.equal(last('terminalAnalyze')[1].sessionId, a.claudeId, 'the host is told which session must own the terminal');
-  assert.equal(last('terminalAnalyze')[1].entryRel, 'src/views/A.vue');
+beforeEach(() => {
+  cancelAnalysis();
+  S.sessions = []; S.activeId = null; S.analyzing = false; S.feedbackKey = null;
+  S.config.root = 'D:/p';
+  ready(); calls.length = 0; saved = null;
+  analyzeReply = injectReply = async () => ({ ok: true });
 });
 
-test('a terminal that fails to start marks only the initiating session as failed', async () => {
-  const a = activeSession();
-  a.status = 'idle';   // 上一条用例让宿主接受了分析；这里只关心终端起不来的分支
-  calls.length = 0;
+test('digest waits for readiness, carries request identity and cloneable saved artifacts', async () => {
+  const s = fresh();
+  s.guide.goal = '下单可用券';
+  s.stages.bizFlow.data = { title: '历史业务流程', nodes: [] };
   S.terminal.alive = false;
-  S.terminal.error = '未找到原生 Claude Code 程序';
-  await startAnalysis();
-  assert.equal(a.status, 'error');
-  assert.match(a.claudeError, /未找到原生 Claude Code/);
+  const running = runStage('digest');
+  assert.equal(s.status, 'running');
+  assert.ok(s.runningRequestId);
+  await sleep(120);
+  assert.equal(count('terminalAnalyze'), 0);
+  ready(); await running;
+  const p = last('terminalAnalyze');
+  assert.equal(p.stage, 'digest');
+  assert.equal(p.sessionId, s.claudeId);
+  assert.equal(p.requestId, s.runningRequestId);
+  assert.match(p.context.notes, /【需求目标】下单可用券/);
+  done(p, { goal: '下单', acceptance: [], openQuestions: [] });
+  assert.equal(s.profile.goal, '下单');
+  assert.equal(s.stage, 'discuss');
   assert.equal(S.analyzing, false);
-  assert.equal(last('terminalAnalyze'), undefined);
 });
 
-test('analysis results and failures are written back to the session that was analyzed, not to the active menu', async () => {
-  const a = activeSession();
-  terminalReady();
-  await startAnalysis();
-  assert.equal(a.status, 'running');
+test('disabled pipeline stages do not send or accept unsolicited results; old data is retained', async () => {
+  const s = fresh();
+  s.stages.bizFlow.data = { title: '历史产物' };
+  for (const stage of ['bizFlow', 'apiFlow', 'tasks', 'implement']) await runStage(stage);
+  assert.equal(s.stage, 'discuss');
+  assert.equal(count('terminalAnalyze'), 0);
+  onEvent({ type: 'analysis', stage: 'bizFlow', sessionId: s.claudeId, ok: true, data: { title: '未经请求' } });
+  assert.equal(s.stages.bizFlow.data.title, '历史产物');
+  await confirmAndAdvance('bizFlow');
+  assert.equal(s.stages.bizFlow.confirmed, true);
+  assert.equal(s.stage, 'discuss');
+});
+
+test('guide submission locks synchronously, stays on the step and renders the matching reply', async () => {
+  const s = fresh();
+  s.guide.goal = '支持优惠券叠加下单';
+  const first = submitGuideStep('goal');
+  const second = submitGuideStep('goal');
+  assert.equal(S.analyzing, true, 'busy must be set before the first await');
+  await Promise.all([first, second]);
+  assert.equal(count('terminalInject'), 1, 'double click must not send twice');
+  const p = last('terminalInject');
+  assert.equal(p.requestId, s.runningRequestId);
+  assert.match(p.text, /支持优惠券叠加下单/);
+  assert.match(p.text, /理解：/, 'the prompt must request the short three-line contract');
+  assert.match(p.text, /缺口：/);
+  assert.match(p.text, /追问：/);
+  assert.doesNotMatch(p.text, /专业补充建议/, 'the old open-ended analysis prompt must be gone');
+  assert.equal(s.guideStep, 0, 'sending must not jump away before the user reads the reply');
+  assert.equal(s.status, 'running', 'IPC acceptance is not model completion');
+  reply(p, '理解：下单支持叠加优惠券\n缺口：叠加规则未定\n追问：无');
+  assert.equal(s.replies.goal.text, '理解：下单支持叠加优惠券\n缺口：叠加规则未定\n追问：无');
+  assert.deepEqual(s.replies.goal.followUps, []);
+  assert.deepEqual(s.replies.goal.ignored, []);
+  assert.equal(s.runningRequestId, null);
+  assert.equal(S.analyzing, false);
+});
+
+test('follow-ups append to the step thread without replacing the main reply and stop at the cap', async () => {
+  const s = fresh();
+  s.guide.goal = '导出扫描仪配置';
+  await submitGuideStep('goal');
+  const main = last('terminalInject');
+  reply(main, '理解：导出扫描仪配置\n缺口：范围未定\n追问：确认导出对象');
+
+  assert.equal(await askFollowUp('goal', '范围未定'), true);
+  const q1 = last('terminalInject');
+  assert.match(q1.text, /追问/);
+  assert.match(q1.text, /范围未定/);
+  assert.match(q1.text, /导出扫描仪配置/);
+  reply(q1, '范围仅限当前租户');
+  assert.equal(s.replies.goal.text, '理解：导出扫描仪配置\n缺口：范围未定\n追问：确认导出对象');
+  assert.equal(s.replies.goal.followUps.length, 1);
+  assert.deepEqual(
+    { question: s.replies.goal.followUps[0].question, text: s.replies.goal.followUps[0].text },
+    { question: '范围未定', text: '范围仅限当前租户' }
+  );
+
+  await askFollowUp('goal', '确认导出对象');
+  reply(last('terminalInject'), '导出配置本身');
+  assert.equal(s.replies.goal.followUps.length, 2);
+  assert.equal(await askFollowUp('goal', '第三次追问'), false, 'third follow-up must be rejected');
+  assert.equal(count('terminalInject'), 3, 'rejected follow-up must not reach the terminal');
+
+  // Re-submitting the main answer replaces the thread: old follow-ups referred to the old reply.
+  s.guide.goal = '导出扫描仪配置（修订）';
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：修订后的需求');
+  assert.deepEqual(s.replies.goal.followUps, []);
+  assert.deepEqual(s.replies.goal.ignored, []);
+});
+
+test('main replies open the right drawer; follow-up replies do not force it open', async () => {
+  const s = fresh();
+  s.guide.goal = '导出扫描仪配置';
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：导出扫描仪配置\n缺口：无\n追问：无');
+  assert.equal(S.feedbackKey, 'goal', 'a main reply should open the drawer on its own step');
+
+  closeFeedback();
+  assert.equal(S.feedbackKey, null);
+  assert.equal(openFeedback('goal'), true, 'a step with a reply can be opened from its chip');
+  assert.equal(S.feedbackKey, 'goal');
+  assert.equal(openFeedback('missing'), false, 'a step without a reply cannot open the drawer');
+  assert.equal(S.feedbackKey, 'goal', 'invalid open must not change the current drawer');
+
+  closeFeedback();
+  await askFollowUp('goal', '范围呢');
+  reply(last('terminalInject'), '范围仅限当前租户');
+  assert.equal(S.feedbackKey, null, 'a follow-up reply must not reopen a drawer the user closed');
+
+  const b = fresh('另一个需求');
+  assert.equal(S.feedbackKey, null, 'creating a requirement closes the drawer');
+  switchSession(s.id);
+  assert.equal(openFeedback('goal'), true);
+  switchSession(b.id);
+  assert.equal(S.feedbackKey, null, 'switching requirements closes the drawer');
+});
+
+test('question + answer blocks append to the draft and keep the original answer', () => {
+  const s = fresh();
+  s.guide.goal = '原始回答';
+  assert.equal(appendQuestionAnswerToGuide('goal', '谁有导出权限', '仅管理员'), true);
+  assert.equal(s.guide.goal, '原始回答\n\n问题：谁有导出权限\n回答：仅管理员');
+  assert.equal(appendQuestionAnswerToGuide('goal', '谁有导出权限', '仅管理员'), false, 'duplicate Q/A must not append twice');
+  assert.equal(s.guide.goal, '原始回答\n\n问题：谁有导出权限\n回答：仅管理员');
+  assert.equal(appendQuestionAnswerToGuide('goal', '导出范围', '当前租户'), true);
+  assert.equal(appendQuestionAnswerToGuide('goal', '谁有导出权限', '管理员 + 审计'), true);
+  assert.equal(
+    s.guide.goal,
+    '原始回答\n\n问题：谁有导出权限\n回答：管理员 + 审计\n\n问题：导出范围\n回答：当前租户',
+    'overwriting an answered question replaces its answer and keeps other blocks'
+  );
+  assert.equal(appendQuestionAnswerToGuide('goal', '问题', '   '), false, 'an empty answer must be rejected');
+  assert.equal(appendQuestionAnswerToGuide('missing', '问题', '回答'), false, 'unknown step must be rejected');
+
+  s.guide.goal = '';
+  assert.equal(appendQuestionAnswerToGuide('goal', '问题', '回答'), true);
+  assert.equal(s.guide.goal, '问题：问题\n回答：回答', 'an empty draft starts with the Q/A block');
+});
+
+test('one-click append writes every drafted answer and overwrites recorded ones', () => {
+  const s = fresh();
+  s.guide.goal = '原始回答';
+  assert.equal(appendQuestionAnswersToGuide('goal', [
+    { question: 'A', answer: 'a' },
+    { question: 'B', answer: 'b' },
+  ]), 2);
+  assert.equal(s.guide.goal, '原始回答\n\n问题：A\n回答：a\n\n问题：B\n回答：b');
+  assert.equal(appendQuestionAnswersToGuide('goal', [
+    { question: 'A', answer: 'a2' },
+    { question: 'B', answer: 'b' },
+    { question: 'C', answer: '   ' },
+  ]), 1, 'unchanged or empty answers are skipped');
+  assert.equal(s.guide.goal, '原始回答\n\n问题：A\n回答：a2\n\n问题：B\n回答：b');
+  assert.equal(appendQuestionAnswersToGuide('goal', []), 0);
+  assert.equal(appendQuestionAnswersToGuide('missing', [{ question: 'A', answer: 'a' }]), 0);
+});
+
+test('feedback items can be ignored and restored', () => {
+  const s = fresh();
+  s.replies.goal = { text: '回复', answer: '原始回答', updatedAt: null, followUps: [], ignored: [] };
+  assert.equal(ignoreFeedbackItem('goal', '缺口A'), true);
+  assert.equal(ignoreFeedbackItem('goal', '缺口A'), true);
+  assert.deepEqual(s.replies.goal.ignored, ['缺口A']);
+  restoreIgnoredFeedback('goal');
+  assert.deepEqual(s.replies.goal.ignored, []);
+});
+
+test('empty answers are not submitted; a filled last answer is a discussion, not a digest', async () => {
+  const s = fresh();
+  assert.equal(await submitGuideStep('goal'), false);
+  assert.equal(count('terminalInject'), 0, 'an empty answer must not reach the terminal');
+  assert.equal(s.guideStep, 0);
+  s.guideStep = 6; s.guide.nonfunc = '导出不能越权';
+  await submitGuideStep('nonfunc');
+  assert.match(last('terminalInject').text, /导出不能越权/);
+  assert.equal(count('terminalAnalyze'), 0);
+  assert.equal(s.guideStep, 6);
+  assert.match(composeRequirementNotes(s), /【非功能约束】导出不能越权/);
+});
+
+for (const delay of [0, 130]) {
+  test(`cancel during terminal ${delay ? 'settling' : 'readiness'} prevents later injection`, async () => {
+    const s = fresh();
+    S.terminal.alive = delay > 0;
+    const running = runStage('digest');
+    await sleep(delay);
+    cancelAnalysis(); ready(); await running;
+    assert.equal(count('terminalAnalyze'), 0, 'canceled work must not send after readiness');
+    assert.equal(s.status, 'idle');
+    assert.equal(s.runningRequestId, null);
+  });
+}
+
+test('cancel then retry ignores obsolete IPC failure and late results', async () => {
+  const s = fresh(); s.guide.goal = '目标';
+  const old = deferred(); injectReply = () => old.promise;
+  const submitting = submitGuideStep('goal');
+  const p1 = last('terminalInject');
+  cancelAnalysis();
+  assert.deepEqual(last('terminalCancel'), { sessionId: s.claudeId, requestId: p1.requestId });
+  injectReply = async () => ({ ok: true });
+  await submitGuideStep('goal');
+  const p2 = last('terminalInject');
+  assert.notEqual(p2.requestId, p1.requestId);
+  old.resolve({ ok: false, error: '旧 IPC 错误' }); await submitting;
+  reply(p1, '过期回复');
+  assert.equal(s.runningRequestId, p2.requestId);
+  assert.equal(s.claudeError, '');
+  assert.equal(s.replies.goal, undefined);
+  reply(p2, '本次回复');
+  assert.equal(s.replies.goal.text, '本次回复');
+});
+
+test('unknown IDs and wrong result kinds cannot finish or mutate a pending request', async () => {
+  const s = fresh(); await runStage('digest'); const p = last('terminalAnalyze');
+  onEvent({ type: 'analysis', stage: 'digest', sessionId: 'unknown', requestId: p.requestId, ok: true, data: { goal: '污染' } });
+  done({ ...p, requestId: 'obsolete' }, { goal: '污染' });
+  done({ ...p, requestId: undefined }, { goal: '污染' });
+  reply(p, 'wrong event kind');
+  assert.equal(s.profile.goal, '');
   assert.equal(S.analyzing, true);
-
-  // 分析进行中切到另一个菜单：宿主会杀掉 PTY，并报告「发起分析的那个会话」被中止
-  selectFile('src/views/B.vue');
-  const b = activeSession();
-  assert.notEqual(b.id, a.id);
-  assert.equal(S.analyzing, false);
-  onEvent({ type: 'analysis', sessionId: a.claudeId, error: '终端已切换或关闭，本次分析中止' });
-
-  assert.equal(a.status, 'error');
-  assert.match(a.claudeError, /中止/);
-  assert.equal(b.status, 'idle', 'the newly selected menu must not inherit the failure');
-  assert.equal(b.claudeError, '');
-
-  // 切回原菜单：不能又变成「分析中」（那正是详情页卡死的来源）
-  selectFile('src/views/A.vue');
-  assert.equal(S.analyzing, false);
-  assert.equal(a.status, 'error');
-
-  // 迟到的成功结果仍然回到它自己的会话，哪怕用户已经切走
-  await startAnalysis();
-  selectFile('src/views/B.vue');
-  onEvent({ type: 'analysis', sessionId: a.claudeId, ok: true, data: { file: 'A.vue', functions: [{ id: 'x' }] } });
-  assert.equal(a.analyzed, true);
-  assert.equal(a.data.functions[0].id, 'x');
-  assert.equal(a.status, 'done');
-  assert.equal(b.analyzed, false);
-  assert.equal(b.status, 'idle');
+  done(p, { goal: '正确', acceptance: [], openQuestions: [] });
+  assert.equal(s.profile.goal, '正确');
 });
 
-test('cancel clears the running state, keeps an existing result, and lets the next analysis start', async () => {
-  const s = activeSession();   // 上一条用例结尾停在菜单 B
-  await startAnalysis();
-  assert.equal(s.status, 'running');
-  cancelAnalysis();
+for (const action of ['switch', 'create', 'delete', 'reset']) {
+  test(`${action} invalidates pending work and ignores its late reply`, async () => {
+    const s = fresh('A'); s.guide.goal = 'A 的草稿';
+    const b = fresh('B'); switchSession(s.id); ready();
+    await submitGuideStep('goal'); const p = last('terminalInject');
+    if (action === 'switch') switchSession(b.id);
+    if (action === 'create') createRequirement('C');
+    if (action === 'delete') deleteRequirement(s.id);
+    if (action === 'reset') resetWorkflow();
+    reply(p, '不应回填的迟到回复');
+    assert.equal(s.runningRequestId, null);
+    assert.equal(s.replies?.goal, undefined);
+    assert.equal(S.analyzing, false);
+    assert.equal(b.profile.goal, '');
+    if (action === 'reset') assert.equal(s.guide.goal, '', 'reset clears the discussion draft');
+    else assert.equal(s.guide.goal, 'A 的草稿', 'cancel/switch/create/delete must preserve the draft');
+  });
+}
+
+test('reset clears the whole requirement and starts a fresh Claude session', () => {
+  const s = fresh('完整清空');
+  const oldClaudeId = s.claudeId;
+  s.guide.goal = '目标'; s.guide.background = '背景'; s.guideStep = 4;
+  s.replies.goal = { text: '回复', answer: '目标', updatedAt: null };
+  s.profile.goal = '画像目标'; s.profile.acceptance = ['验收'];
+  s.openQuestions = ['未决问题']; s.notes = '备注';
+  s.stages.bizFlow = { data: { title: '流程' }, confirmed: true, updatedAt: 'x' };
+  s.status = 'done';
+
+  resetWorkflow();
+
+  assert.equal(s.stage, 'discuss');
+  assert.deepEqual(Object.keys(s.stages), ['bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.equal(s.stages.bizFlow.data, null);
+  assert.equal(s.stages.bizFlow.confirmed, false);
+  assert.equal(s.guide.goal, '');
+  assert.equal(s.guide.background, '');
+  assert.deepEqual(s.replies, {});
+  assert.equal(s.guideStep, 0);
+  assert.equal(s.profile.goal, '');
+  assert.deepEqual(s.profile.acceptance, []);
+  assert.deepEqual(s.openQuestions, []);
+  assert.equal(s.notes, '');
   assert.equal(s.status, 'idle');
-  assert.equal(S.analyzing, false);
-  assert.ok(last('terminalCancel'), 'the host must be told to drop the pending analysis');
-
-  // 已有结果时取消：结果保留，状态回到 done
-  s.analyzed = true; s.data = { functions: [{ id: 'keep' }] }; s.status = 'done';
-  await startAnalysis();
-  assert.equal(s.status, 'running');
-  cancelAnalysis();
-  assert.equal(s.status, 'done');
-  assert.equal(s.data.functions[0].id, 'keep');
+  assert.equal(s.runningRequestId, null);
+  assert.notEqual(s.claudeId, oldClaudeId, 'a fresh session prevents --resume from restoring the old transcript');
 });
 
-test('re-analysis keeps the previous result until a new one succeeds; failure does not wipe it', async () => {
-  const s = activeSession();
-  const oldData = { functions: [{ id: 'old' }] };
-  s.analyzed = true; s.data = oldData; s.status = 'done';
-  const shownBefore = s.data;   // 响应式代理：用「同一个对象」而不是与原始对象做引用比较
-  const revBefore = S.dataRev;
+test('switching during pending IPC must not advance the destination requirement', async () => {
+  const a = fresh('A'); a.guide.goal = 'A回答';
+  const b = fresh('B'); switchSession(a.id); ready();
+  const pending = deferred(); injectReply = () => pending.promise;
+  const submitting = submitGuideStep('goal');
+  switchSession(b.id); pending.resolve({ ok: true }); await submitting;
+  assert.equal(b.guideStep, 0);
+  assert.equal(a.guideStep, 0, 'canceled submission should not advance either session');
+});
 
-  await startAnalysis();
-  assert.equal(s.status, 'running');
-  assert.equal(s.analyzed, true, 'the previous result stays visible while Claude works');
-  assert.equal(s.data, shownBefore);
-
-  onEvent({ type: 'analysis', sessionId: s.claudeId, error: '未能从回复中解析出链路 JSON' });
+test('digest empty arrays clear stale items and failures are visible and retryable', async () => {
+  const s = fresh(); s.profile.acceptance = ['旧验收']; s.openQuestions = ['旧问题'];
+  await runStage('digest');
+  done(last('terminalAnalyze'), { goal: '新目标', acceptance: [], openQuestions: [] });
+  assert.deepEqual(s.profile.acceptance, []); assert.deepEqual(s.openQuestions, []);
+  analyzeReply = async () => { throw new Error('IPC 断开'); };
+  await runStage('digest');
   assert.equal(s.status, 'error');
+  assert.match(s.claudeError, /IPC 断开/);
   assert.equal(S.analyzing, false);
-  assert.equal(s.data, shownBefore, 'a failed re-run must not destroy the existing graph');
-  assert.equal(s.analyzed, true);
-  assert.equal(S.dataRev, revBefore, 'nothing changed: the graph must not be rebuilt');
-
-  const newData = { functions: [{ id: 'new' }] };
-  S.currentFn = 'old';
-  await startAnalysis();
-  onEvent({ type: 'analysis', sessionId: s.claudeId, ok: true, data: newData });
-  assert.deepEqual(s.data, newData);
-  assert.notEqual(s.data, shownBefore, 'the new result replaces the old object');
-  assert.equal(s.status, 'done');
-  assert.equal(S.currentFn, 'all', 'a new result resets the function tab');
-  assert.equal(S.dataRev, revBefore + 1, 'a new result must rebuild the graph even if the function count is unchanged');
+  analyzeReply = async () => ({ ok: true });
+  await runStage('digest');
+  const p = last('terminalAnalyze');
+  onEvent({ type: 'analysis', stage: 'digest', sessionId: s.claudeId, requestId: p.requestId, error: '提炼超时' });
+  assert.equal(s.status, 'error'); assert.equal(s.claudeError, '提炼超时');
 });
 
-test('persisted sessions never carry a running status and keep the last successful result', async () => {
-  const s = activeSession();
-  s.analyzed = true; s.data = { functions: [{ id: 'x' }] }; s.status = 'done';
-  await startAnalysis();
-  assert.equal(s.status, 'running');
-  await sleep(500);   // persistSessions 有 400ms 防抖
+test('rejected discussion IPC clears busy and preserves the draft for retry', async () => {
+  const s = fresh(); s.guide.goal = '草稿';
+  injectReply = async () => { throw new Error('发送失败'); };
+  assert.equal(await submitGuideStep('goal'), false);
+  assert.equal(s.guideStep, 0); assert.equal(s.guide.goal, '草稿');
+  assert.equal(s.status, 'error'); assert.equal(s.runningRequestId, null);
+  assert.equal(S.analyzing, false);
+});
+
+test('switch immediately saves the selected requirement and its completed reply before reload', async () => {
+  const a = fresh('A'); a.guide.goal = '保留 A 的草稿';
+  await submitGuideStep('goal'); reply(last('terminalInject'), '保留 A 的已完成回复');
+  const b = fresh('B');
+  saved = null;
+  switchSession(a.id);
+  assert.equal(saved?.activeId, a.id, 'switch must send its snapshot before a renderer reload can lose the debounce');
+  const row = saved.sessions.find(x => x.id === a.id);
+  assert.equal(row.replies.goal.text, '保留 A 的已完成回复');
+  assert.equal(row.guide.goal, '保留 A 的草稿');
+  assert.equal(saved.sessions.find(x => x.id === b.id).guide.goal, '');
+});
+
+test('persisted sessions keep replies/drafts but never keep a live operation token', async () => {
+  const s = fresh(); s.guide.goal = '保留草稿';
+  await submitGuideStep('goal'); reply(last('terminalInject'), '保留回复');
+  await runStage('digest');
+  await sleep(400);
   const row = saved.sessions.find(x => x.id === s.id);
-  assert.equal(row.status, 'done', 'a restart mid-analysis must not come back as "analyzing"');
-  assert.deepEqual(row.data, { functions: [{ id: 'x' }] });
-  assert.equal(row.claudeId, s.claudeId);
-  cancelAnalysis();
+  assert.equal(row.status, 'idle');
+  assert.ok(!row.runningRequestId, 'request tokens are transient, not resumable work');
+  assert.equal(row.replies.goal.text, '保留回复');
+  assert.equal(row.guide.goal, '保留草稿');
 });
