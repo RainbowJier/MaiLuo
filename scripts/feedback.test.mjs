@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseFeedback, feedbackSummary, pendingFeedbackItems, visibleFeedbackItems,
-  cleanFeedbackLine, locateDraftAnswer, rewriteDraftAnswer, MAX_FEEDBACK_ITEMS,
+  cleanFeedbackLine, locateDraftAnswer, rewriteDraftAnswer, parseNumberedAnswers,
+  mergeAutoFillRecords, MAX_FEEDBACK_ITEMS,
 } from '../src/feedback.js';
 
 test('structured replies split understanding, inline gaps and questions', () => {
@@ -109,6 +110,36 @@ test('ignored items are filtered by exact text', () => {
   assert.deepEqual(visibleFeedbackItems(items, ['B']), ['A', 'C']);
   assert.deepEqual(visibleFeedbackItems(items, []), items);
   assert.deepEqual(visibleFeedbackItems(items, ['B', 'B']), ['A', 'C']);
+});
+
+test('numbered AI answers map to questions and skip invalid entries', () => {
+  assert.deepEqual(parseNumberedAnswers([
+    '1. 当前租户',
+    '2、待补充',
+    '3) 文件名和大小',
+    '3. 重复答案',
+    '4. 越界',
+  ].join('\n'), ['导出范围', '脱敏规则', '导出内容']), [
+    { question: '导出范围', text: '当前租户' },
+    { question: '导出内容', text: '文件名和大小' },
+  ]);
+  assert.deepEqual(parseNumberedAnswers('1. 回答：当前租户', ['导出范围']), [
+    { question: '导出范围', text: '当前租户' },
+  ]);
+});
+
+test('auto-fill records prefer the newer value across old and new storage', () => {
+  const records = mergeAutoFillRecords({
+    followUps: [{ question: '范围', text: '旧值', updatedAt: '2026-01-01T00:00:00.000Z' }],
+    autoFills: [
+      { question: '范围', text: '新值', updatedAt: '2026-01-02T00:00:00.000Z' },
+      { question: '权限', text: '管理员' },
+    ],
+  });
+  assert.deepEqual(records.map(({ question, text }) => ({ question, text })), [
+    { question: '范围', text: '新值' },
+    { question: '权限', text: '管理员' },
+  ]);
 });
 
 test('cleanFeedbackLine strips inline markdown without touching ordinary punctuation', () => {

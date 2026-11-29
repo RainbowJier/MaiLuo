@@ -45,10 +45,11 @@
             <button class="btn-ghost" :disabled="!isDone(st.key) || isLastStep" @click.stop="nextStep">下一步 →</button>
             <button class="btn-primary" :disabled="!canRun || !isDone(st.key)"
                     title="把这条回答发给 Claude，确认理解并指出缺口" @click.stop="submitStep">问 AI</button>
+            <button class="btn-ghost" :disabled="!canAutoFill" :title="autoFillTitle" @click.stop="autoFillCurrent">
+              ✨ AI 自动填充{{ curPending.length ? ` (${curPending.length})` : '' }}
+            </button>
           </div>
         </template>
-        <p v-else-if="isDone(st.key)" class="iv-answer">{{ guide[st.key] }}</p>
-
         <p v-if="session.runningGuideKey === st.key && S.analyzing" class="iv-waiting" role="status">正在等待本问题的 AI 回复…</p>
 
         <button v-if="replyFor(st.key)" type="button" class="iv-feedback-chip"
@@ -97,10 +98,12 @@
 import { computed } from 'vue';
 import {
   S, activeSession, runStage, submitGuideStep, gotoGuideStep, nextGuideStep, persistSessions, cancelAnalysis,
-  openFeedback
+  openFeedback, askAutoFillAll, askGuideDraft
 } from '../store.js';
 import { GUIDE_STEPS, createEmptyGuide, createEmptyProfile } from '../session-key.js';
-import { parseFeedback, feedbackSummary } from '../feedback.js';
+import {
+  parseFeedback, feedbackSummary, pendingFeedbackItems, visibleFeedbackItems, mergeAutoFillRecords
+} from '../feedback.js';
 
 const session = computed(() => activeSession());
 const guide = computed(() => session.value?.guide || createEmptyGuide());
@@ -143,10 +146,33 @@ function nextStep() {
   if (st) nextGuideStep(st.key);
 }
 
+/* ---- AI 自动填充：与右侧抽屉「一键 AI 自动填充」同一条链路，入口前移到时间线 ---- */
+const curKey = computed(() => GUIDE_STEPS[curIdx.value]?.key || '');
+const curReply = computed(() => (curKey.value ? session.value?.replies?.[curKey.value] : null) || null);
+const curPending = computed(() => {
+  const reply = curReply.value;
+  if (!reply) return [];
+  return visibleFeedbackItems(pendingFeedbackItems(parseFeedback(reply.text || '')), reply.ignored);
+});
+/** batch：有待确认项走批量填充；draft：为空让 AI 起草、非空无待确认项让 AI 补充。 */
+const autoFillMode = computed(() => (curReply.value && curPending.value.length ? 'batch' : 'draft'));
+const canAutoFill = computed(() => canRun.value);
+const autoFillTitle = computed(() => {
+  if (autoFillMode.value === 'batch') return `让 AI 一次回答这 ${curPending.value.length} 条待确认项，并填入输入框`;
+  const draft = String(session.value?.guide?.[curKey.value] || '').trim();
+  return draft ? '没有待确认项：让 AI 结合讨论补充这一步的回答' : '草稿为空：让 AI 直接给出这一步的回答内容';
+});
+async function autoFillCurrent() {
+  if (!curKey.value) return;
+  if (autoFillMode.value === 'batch') await askAutoFillAll(curKey.value, curPending.value);
+  else await askGuideDraft(curKey.value);
+}
+
 /* ---- AI 回复入口：内容在右侧 FeedbackDrawer 中展示 ---- */
 function summaryFor(key) {
   const base = feedbackSummary(parseFeedback(replyFor(key)?.text || ''));
-  const rounds = replyFor(key)?.followUps?.length || 0;
-  return rounds ? `${base} · 已自动填充 ${rounds} 次` : base;
+  const reply = replyFor(key);
+  const rounds = mergeAutoFillRecords(reply).length;
+  return rounds ? `${base} · 已自动填充 ${rounds} 条` : base;
 }
 </script>

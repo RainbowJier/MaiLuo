@@ -158,6 +158,45 @@ function removeBlock(text, start, end) {
   return text.slice(0, start) + text.slice(end);
 }
 
+/** 把「1. 回答」编号列表按序号映射回问题；缺失、空值或「待补充」跳过。 */
+export function parseNumberedAnswers(text, questions) {
+  const list = (Array.isArray(questions) ? questions : []).map(q => String(q || '').trim()).filter(Boolean);
+  const out = [];
+  if (!list.length) return out;
+  const seen = new Set();
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d{1,2})\s*[.、)）]\s*(.+?)\s*$/);
+    if (!m) continue;
+    const idx = Number(m[1]) - 1;
+    if (idx < 0 || idx >= list.length || seen.has(idx)) continue;
+    let value = cleanFeedbackLine(m[2]).replace(/^(?:回答|答)\s*[:：]\s*/, '');
+    const question = list[idx];
+    if (value.startsWith(question)) {
+      const suffix = value.slice(question.length);
+      const answer = suffix.replace(/^\s*[:：,，;；—-]+\s*/, '');
+      if (answer !== suffix) value = answer;
+    }
+    if (!value || /^待补充[。.]?$/.test(value) || isNoise(value)) continue;
+    seen.add(idx);
+    out.push({ question, text: value });
+  }
+  return out;
+}
+
+/** 合并批量填充与单条填充记录；同一问题以时间更晚的一条为准。 */
+export function mergeAutoFillRecords(reply) {
+  const time = f => Date.parse(f?.updatedAt || '') || 0;
+  const map = new Map();
+  for (const f of [...(reply?.autoFills || []), ...(reply?.followUps || [])]) {
+    const question = String(f?.question || '').trim();
+    const text = String(f?.text || '').trim();
+    if (!question || !text) continue;
+    const prev = map.get(question);
+    if (!prev || time(f) >= time(prev)) map.set(question, { ...f, question, text });
+  }
+  return [...map.values()];
+}
+
 /**
  * 把草稿里某条问题的回答改写为新值。
  * 有问答块时覆盖第一块，并清掉旧版本重复追加留下的同题块；没有则返回 null 交给调用方追加。

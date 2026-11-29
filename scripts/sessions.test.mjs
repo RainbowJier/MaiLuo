@@ -43,7 +43,7 @@ test('reload preserves completed replies and drafts, but clears in-flight operat
   assert.equal(s.notes, '保留备注');
   assert.deepEqual(s.replies.goal, {
     text: '上次已完成的回复', answer: '上次提交的答案', updatedAt: '2026-11-28T02:00:00.000Z',
-    followUps: [], ignored: [],
+    followUps: [], autoFills: [], ignored: [],
   });
 });
 
@@ -57,7 +57,7 @@ test('reload ignores malformed or unknown reply entries without dropping valid r
     },
   }]);
   assert.deepEqual(res.sessions[0].replies, {
-    goal: { text: '有效回复', answer: '回答', updatedAt: null, followUps: [], ignored: [] },
+    goal: { text: '有效回复', answer: '回答', updatedAt: null, followUps: [], autoFills: [], ignored: [] },
   });
 });
 
@@ -96,4 +96,64 @@ test('canonicalizeSessions deduplicates by claudeId and keeps the richer workflo
   assert.equal(res.sessions[0].stage, 'discuss');
   assert.equal(res.activeId, 10, 'activeId remapped to surviving duplicate');
   assert.deepEqual(WORKFLOW_STAGES, ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
+});
+
+test('canonicalizeSessions migrates removed interview steps without losing historical context', () => {
+  const legacy = {
+    id: 1,
+    isRequirement: true,
+    name: '旧版需求',
+    guide: {
+      goal: '目标回答',
+      background: '历史背景',
+      roles: '历史角色回答',
+      flow: '主流程回答',
+      exceptions: '异常回答',
+      data: '数据回答',
+      nonfunc: '约束回答',
+    },
+    profile: { goal: '画像目标', background: '已有画像背景', scope: '范围', constraints: '约束', acceptance: ['验收'] },
+    replies: {
+      background: {
+        text: '背景 AI 回复',
+        followUps: [{ question: '背景追问', text: '背景补充' }],
+        autoFills: [{ question: '背景自动问', text: '背景自动答' }],
+      },
+      roles: { text: '角色 AI 回复', followUps: [], autoFills: [] },
+    },
+    notes: '已有备注',
+    guideStep: 2,
+  };
+
+  const migrated = canonicalizeSessions([legacy]).sessions[0];
+
+  assert.deepEqual(migrated.guide, {
+    goal: '目标回答', flow: '主流程回答', exceptions: '异常回答',
+    data: '数据回答', nonfunc: '约束回答',
+  });
+  assert.equal(migrated.profile.background, '已有画像背景\n\n访谈补充：历史背景');
+  assert.equal(migrated.guideStep, 1, 'legacy roles step should continue at the new flow step');
+  assert.match(migrated.notes, /已有备注/);
+  assert.match(migrated.notes, /【历史角色与职责回答】\n历史角色回答/);
+  assert.match(migrated.notes, /【历史业务背景的 AI 回复】\n背景 AI 回复/);
+  assert.match(migrated.notes, /问题：背景追问\n回答：背景补充/);
+  assert.match(migrated.notes, /问题：背景自动问\n回答：背景自动答/);
+  assert.match(migrated.notes, /【历史角色与职责的 AI 回复】\n角色 AI 回复/);
+
+  const reloaded = canonicalizeSessions([migrated]).sessions[0];
+  assert.equal(reloaded.notes, migrated.notes, 'migration must be idempotent after persistence');
+  assert.deepEqual(reloaded.guide, migrated.guide);
+});
+
+test('canonicalizeSessions maps every legacy guide index to the next current step', () => {
+  const expected = [0, 1, 1, 1, 2, 3, 4];
+  for (const [legacyIndex, currentIndex] of expected.entries()) {
+    const migrated = canonicalizeSessions([{
+      id: legacyIndex + 1,
+      isRequirement: true,
+      guide: { background: 'old background' },
+      guideStep: legacyIndex,
+    }]).sessions[0];
+    assert.equal(migrated.guideStep, currentIndex, `legacy guideStep ${legacyIndex} should map to ${currentIndex}`);
+  }
 });

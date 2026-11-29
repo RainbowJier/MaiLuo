@@ -6,12 +6,14 @@ import {
   STAGE_LABELS,
   GUIDE_STEPS,
   MAX_FOLLOW_UPS,
+  MAX_AUTO_FILLS,
+  upsertAutoFillRecords,
   createEmptyStages,
   createEmptyProfile,
   createEmptyGuide,
   canonicalizeSessions,
 } from './session-key.js';
-import { rewriteDraftAnswer } from './feedback.js';
+import { rewriteDraftAnswer, parseNumberedAnswers, mergeAutoFillRecords, locateDraftAnswer } from './feedback.js';
 
 const api = window.api;
 
@@ -118,7 +120,7 @@ export async function recoverTerminalRequest(sessionId, busy) {
     showToast('窗口重新连接，已取消上次未完成的请求；草稿已保留，请重新提交', 6000);
 }
 
-function beginRequest(s, stage, guideKey = null, followUp = null) {
+function beginRequest(s, stage, guideKey = null) {
   if (s.status === 'running') { showToast('当前需求已有任务正在执行中，可等待回复或取消'); return null; }
   if (!S.config.root) { S.configOpen = true; return null; }
   if (s.projectRoot && s.projectRoot !== S.config.root) {
@@ -126,7 +128,7 @@ function beginRequest(s, stage, guideKey = null, followUp = null) {
   }
   const op = {
     session: s, sessionId: ensureSessionUuid(s), requestId: crypto.randomUUID(),
-    root: S.config.root, stage, guideKey, followUp, accepted: false, sent: false
+    root: S.config.root, stage, guideKey, accepted: false, sent: false
   };
   pendingRequests.set(op.requestId, op);
   s.status = 'running'; s.runningStage = stage;
@@ -194,30 +196,41 @@ function wireEvents() {
       const text = String(event.text || '').trim();
       if (!text) { failRequest(op, '本轮讨论未收到文字回复，请重试'); return; }
       acceptRequest(op);
+      const fill = op.fill;
       if (op.guideKey) {
         s.replies ||= {};
         const now = new Date().toISOString();
-        if (op.followUp) {
-          // 追问不覆盖主回复，只追加到本步的轻量线程里（最多 MAX_FOLLOW_UPS 轮）。
-          const reply = s.replies[op.guideKey];
-          if (reply) {
-            reply.followUps = Array.isArray(reply.followUps) ? reply.followUps : [];
-            reply.followUps.push({ question: op.followUp, text, updatedAt: now });
-            if (reply.followUps.length > MAX_FOLLOW_UPS) {
-              reply.followUps = reply.followUps.slice(-MAX_FOLLOW_UPS);
-            }
-          }
-        } else {
-          // 重新提交同一问题时主回复被替换，旧的追问线程与忽略项一并作废。
+        const reply = s.replies[op.guideKey];
+        if (!fill) {
+          // 重新提交主回复时，上一轮的填充记录和忽略项一并清空。
           s.replies[op.guideKey] = {
-            text, answer: op.answer || '', updatedAt: now, followUps: [], ignored: [],
+            text, answer: op.answer || '', updatedAt: now, followUps: [], autoFills: [], ignored: [],
           };
+          if (active) S.feedbackKey = op.guideKey;
+        } else if (fill.kind === 'batch') {
+          const answers = reply ? parseNumberedAnswers(text, fill.questions) : [];
+          if (!answers.length) { failRequest(op, 'AI 没有返回可用的填充内容，请重试'); return; }
+          reply.autoFills = upsertAutoFillRecords(reply.autoFills, answers, now);
+        } else if (fill.kind === 'draft') {
+          // AI 代填草稿：与批量填充落稿格式一致（「问题：引导问题\n回答：内容」问答块），
+          // 已有同题块则覆盖回答。问答块进了草稿，「问 AI」即可直接使用这些内容。
+          // 回答压成单行：问答块以行定界，多行回答覆盖时会残留旧行。
+          const step = GUIDE_STEPS.find(x => x.key === op.guideKey);
+          const q = String(step?.question || op.guideKey).trim();
+          const oneLine = String(text || '').replace(/\s*\n+\s*/g, ' ').trim();
+          const cur = String(s.guide[op.guideKey] || '').trim();
+          const replaced = rewriteDraftAnswer(cur, q, oneLine);
+          s.guide[op.guideKey] = replaced
+            ? replaced.text
+            : (cur ? `${cur}\n\n问题：${q}\n回答：${oneLine}` : `问题：${q}\n回答：${oneLine}`);
+          persistSessions();
+        } else if (reply) {
+          const records = Array.isArray(reply.followUps) ? reply.followUps : [];
+          reply.followUps = [...records, { question: fill.question, text, updatedAt: now }].slice(-MAX_FOLLOW_UPS);
         }
-        // 主回复到达后自动把右侧抽屉拉到这一步；追问不强行重开用户已关闭的抽屉。
-        if (active && !op.followUp) S.feedbackKey = op.guideKey;
       }
       endRequest(op);
-      if (active) showToast(op.followUp ? '✓ AI 已自动填充到输入框' : '✓ AI 回复已回填到对应问题');
+      if (active) showToast(fill ? '✓ AI 已自动填充到输入框' : '✓ AI 回复已回填到对应问题');
       return;
     }
 
@@ -414,7 +427,11 @@ export async function confirmAndAdvance(stage) {
   s.stages[stage].confirmed = true;
   const nextMap = { bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
   const nextStage = nextMap[stage];
-  if (!nextStage || !ENABLED_STAGES.includes(nextStage)) { persistSessions(); return; }
+  if (!nextStage || !ENABLED_STAGES.includes(nextStage)) {
+    persistSessions();
+    showToast(`✓ ${STAGE_LABELS[stage] || stage}已确认${nextStage ? `；${STAGE_LABELS[nextStage]}暂未开放` : ''}`);
+    return;
+  }
   s.stage = nextStage;
   S.currentFn = 'all';
   persistSessions();
@@ -428,14 +445,14 @@ export async function confirmAndAdvance(stage) {
 /** 把引导访谈答案 + 画像 + 自由备注合成为附加给各阶段提示词的「需求上下文」 */
 export function composeRequirementNotes(s) {
   const parts = [];
-  const labels = { goal: '需求目标', background: '业务背景', roles: '角色与职责', flow: '主流程场景',
-    exceptions: '异常与边界', data: '数据与接口', nonfunc: '非功能约束' };
+  const labels = { goal: '需求目标', flow: '主流程场景', exceptions: '异常与边界', data: '数据与接口', nonfunc: '非功能约束' };
   const g = s.guide || {};
   const p = s.profile || {};
-  for (const k of ['goal', 'background', 'roles', 'flow', 'exceptions', 'data', 'nonfunc']) {
-    const v = String(g[k] || '').trim() || (k === 'goal' || k === 'background' ? String(p[k] || '').trim() : '');
+  for (const k of ['goal', 'flow', 'exceptions', 'data', 'nonfunc']) {
+    const v = String(g[k] || '').trim() || (k === 'goal' ? String(p[k] || '').trim() : '');
     if (v) parts.push(`【${labels[k]}】${v}`);
   }
+  if (String(p.background || '').trim()) parts.push(`【需求背景】${String(p.background).trim()}`);
   if (p.scope) parts.push(`【范围与排除项】${p.scope}`);
   if (p.constraints) parts.push(`【约束】${p.constraints}`);
   const acc = (p.acceptance || []).filter(Boolean);
@@ -529,12 +546,13 @@ export function resetWorkflow() {
 /* ---------------- 引导式需求访谈：MaiLuo 组织话术发给 agent ---------------- */
 
 /** 向当前终端提交讨论，并跟踪该请求自己的完成/失败/取消事件。 */
-export async function quickAsk(text, { guideKey = null, answer = '', followUp = null } = {}) {
+export async function quickAsk(text, { guideKey = null, answer = '', fill = null } = {}) {
   const s = activeSession();
   if (!s) return false;
-  const op = beginRequest(s, 'discuss', guideKey, followUp);
+  const op = beginRequest(s, 'discuss', guideKey);
   if (!op) return false;
   op.answer = answer;
+  op.fill = fill;
   try {
     if (!S.terminal.alive && !await waitForTerminal(op)) {
       if (ownsRequest(op)) failRequest(op, S.terminal.error || '原生 Claude Code 终端未能启动');
@@ -565,9 +583,18 @@ export async function submitGuideStep(key) {
   if (!step) return false;
   const answer = String(s.guide?.[key] || '').trim();
   if (!answer) return false;
+  // 「AI 自动填充」里还没追加进草稿的建议回答一并带给 AI：
+  // 用户漏点「追加」也不会让填充内容在「问 AI」时丢失。
+  const reply = s.replies?.[key];
+  const pendingFills = reply
+    ? mergeAutoFillRecords(reply).filter(f => locateDraftAnswer(answer, f.question)?.answer !== f.text)
+    : [];
+  const fillsBlock = pendingFills.length
+    ? `\n\n【AI 自动填充的建议回答】（尚未写入我的草稿，请一并参考）\n${pendingFills.map(f => `问题：${f.question}\n回答：${f.text}`).join('\n')}`
+    : '';
   const prompt = `【需求讨论 · ${step.title}】
 引导问题：${step.question}
-我的回答：${answer}
+我的回答：${answer}${fillsBlock}
 
 请严格按下面三行格式回复（不要 Markdown 标题、加粗、代码块、文件路径，不要空行，总长不超过 150 字）：
 理解：一句话复述我的需求，不超过 40 字
@@ -593,7 +620,49 @@ export async function askFollowUp(key, question) {
 你之前指出的这一点：${item}
 
 请只围绕这一点回答，最多两行、每行不超过 40 字；不要 Markdown 标题、加粗、代码块或文件路径，不要展开其它问题。`;
-  return quickAsk(prompt, { guideKey: key, answer, followUp: item });
+  return quickAsk(prompt, { guideKey: key, answer, fill: { kind: 'single', question: item } });
+}
+
+/** 按待确认项的顺序生成编号答案，只填入抽屉输入框，不写入回答草稿。 */
+export async function askAutoFillAll(key, questions) {
+  const s = activeSession();
+  if (!s) return false;
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  const reply = s.replies?.[key];
+  const items = [...new Set((Array.isArray(questions) ? questions : [])
+    .map(question => String(question || '').trim())
+    .filter(Boolean))].slice(0, MAX_AUTO_FILLS);
+  if (!step || !reply || !items.length) return false;
+  if (S.analyzing) return false;
+  const answer = String(s.guide?.[key] || reply.answer || '').trim();
+  const list = items.map((question, i) => `${i + 1}. ${question}`).join('\n');
+  const format = items.map((_, i) => `${i + 1}. 答案`).join('\n');
+  const prompt = `【需求讨论 · ${step.title} · 一键 AI 自动填充】
+我在这一步的回答：${answer || '（未填写）'}
+
+请按下面的问题顺序逐条给出简短、具体的建议答案。只输出编号列表，编号不可变，不要 Markdown 标题、解释或文件路径；无法判断时写「待补充」。
+${list}
+
+输出格式：
+${format}`;
+  return quickAsk(prompt, { guideKey: key, answer, fill: { kind: 'batch', questions: items } });
+}
+
+/** 草稿为空或没有待确认项时，让 AI 结合讨论上下文直接给出这一步的回答内容并写入草稿。 */
+export async function askGuideDraft(key) {
+  const s = activeSession();
+  if (!s) return false;
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  if (!step) return false;
+  if (S.analyzing) { showToast('正在等待当前 AI 请求完成'); return false; }
+  const answer = String(s.guide?.[key] || '').trim();
+  const context = composeRequirementNotes(s);
+  const prompt = `【需求讨论 · ${step.title} · AI 代填】
+引导问题：${step.question}
+我的草稿：${answer || '（空，请直接起草）'}${context ? `\n${context}` : ''}
+
+请只输出这一步的回答内容：一段话写完（不要换行）、简短具体；不要 Markdown 标题、加粗、代码块或文件路径，不要复述引导问题，总长不超过 120 字；无法判断处写「待确认」。`;
+  return quickAsk(prompt, { guideKey: key, answer, fill: { kind: 'draft' } });
 }
 
 /** 把「AI 问题 + 用户现场写的回答」成段追加进该步回答草稿。 */
@@ -687,6 +756,11 @@ export function gotoGuideStep(i) {
 export function openFeedback(key) {
   if (!activeSession()?.replies?.[key]) return false;
   if (!GUIDE_STEPS.some(x => x.key === key)) return false;
+  // 开合切换：同一条再点一次就收回
+  if (S.feedbackKey === key) {
+    S.feedbackKey = null;
+    return false;
+  }
   S.feedbackKey = key;
   return true;
 }

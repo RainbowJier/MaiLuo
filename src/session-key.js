@@ -6,7 +6,7 @@ export const WORKFLOW_STAGES = ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'imple
  * 当前开放的流水线阶段（UI 可进入/可执行）。
  * 引擎与数据模型仍保留全部五阶段，收口在这里即可整体放开。
  */
-export const ENABLED_STAGES = ['discuss'];
+export const ENABLED_STAGES = ['discuss', 'bizFlow'];
 
 export const STAGE_LABELS = {
   discuss:   '需求讨论',
@@ -53,10 +53,6 @@ export function normalizeProfile(raw) {
 export const GUIDE_STEPS = [
   { key: 'goal',       title: '需求目标',   question: '这个需求要解决什么问题？希望达成什么效果？',
     placeholder: '例如：支持用户下单时叠加使用优惠券，并在库存不足时给出替代建议' },
-  { key: 'background', title: '业务背景',   question: '为什么现在要做这个需求？业务背景或动机是什么？',
-    placeholder: '例如：大促临近，现有下单流程不支持优惠叠加，运营无法配置组合活动' },
-  { key: 'roles',      title: '角色与职责', question: '有哪些角色参与这个业务？各自负责或关注什么？',
-    placeholder: '例如：用户（下单）、运营（配置活动）、库存服务（扣减/回补）、风控（拦截异常单）' },
   { key: 'flow',       title: '主流程场景', question: '正常情况下，业务从头到尾怎么走？按步骤描述。',
     placeholder: '例如：选商品 → 领券 → 提交订单（自动选最优券组合）→ 扣库存 → 支付 → 生成订单' },
   { key: 'exceptions', title: '异常与边界', question: '哪些情况会失败或需要特殊处理？',
@@ -83,30 +79,95 @@ export function normalizeGuide(raw) {
 /** 每一步最多允许的追问轮数：追问只补充细节，不把一步变成无限对话。 */
 export const MAX_FOLLOW_UPS = 2;
 
+/** 一键 AI 自动填充一次最多处理的待确认项，同时也是持久化上限。 */
+export const MAX_AUTO_FILLS = 10;
+
+function normalizeFillRecords(rows, limit) {
+  return (Array.isArray(rows) ? rows : [])
+    .filter(f => f && typeof f === 'object' && typeof f.text === 'string' && f.text.trim())
+    .slice(-limit)
+    .map(f => ({
+      question: String(f.question || '').trim(),
+      text: f.text.trim(),
+      updatedAt: typeof f.updatedAt === 'string' ? f.updatedAt : null,
+    }));
+}
+
+/** 批量填充时原位替换同题的首条记录，新题追加；由调用方一次写回。 */
+export function upsertAutoFillRecords(records, answers, updatedAt) {
+  const next = Array.isArray(records) ? [...records] : [];
+  const indexes = new Map();
+  next.forEach(({ question }, index) => {
+    if (!indexes.has(question)) indexes.set(question, index);
+  });
+  for (const { question, text } of answers) {
+    const index = indexes.get(question) ?? next.length;
+    next[index] = { question, text, updatedAt };
+    indexes.set(question, index);
+  }
+  return next.slice(-MAX_AUTO_FILLS);
+}
+
 export function normalizeReplies(raw) {
   const replies = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return replies;
   for (const { key } of GUIDE_STEPS) {
     const reply = raw[key];
     if (!reply || typeof reply !== 'object' || typeof reply.text !== 'string' || !reply.text.trim()) continue;
-    const followUps = (Array.isArray(reply.followUps) ? reply.followUps : [])
-      .filter(f => f && typeof f === 'object' && typeof f.text === 'string' && f.text.trim())
-      .slice(-MAX_FOLLOW_UPS)
-      .map(f => ({
-        question: String(f.question || '').trim(),
-        text: f.text.trim(),
-        updatedAt: typeof f.updatedAt === 'string' ? f.updatedAt : null,
-      }));
     const ignored = [...new Set((Array.isArray(reply.ignored) ? reply.ignored : [])
       .map(x => String(x ?? '').trim()).filter(Boolean))];
     replies[key] = {
       text: reply.text.trim(), answer: String(reply.answer || ''),
       updatedAt: typeof reply.updatedAt === 'string' ? reply.updatedAt : null,
-      followUps,
+      followUps: normalizeFillRecords(reply.followUps, MAX_FOLLOW_UPS),
+      autoFills: normalizeFillRecords(reply.autoFills, MAX_AUTO_FILLS),
       ignored,
     };
   }
   return replies;
+}
+
+const LEGACY_GUIDE_KEYS = ['goal', 'background', 'roles', 'flow', 'exceptions', 'data', 'nonfunc'];
+
+function appendNote(notes, label, text) {
+  const entry = `【历史${label}】\n${text}`;
+  if (!text.trim() || notes.includes(entry)) return notes;
+  return notes ? `${notes}\n\n${entry}` : entry;
+}
+
+function migrateRemovedGuideSteps(raw) {
+  const source = raw.guide && typeof raw.guide === 'object' && !Array.isArray(raw.guide) ? raw.guide : {};
+  const removedStepsExist = Object.hasOwn(source, 'background') || Object.hasOwn(source, 'roles');
+  const guide = normalizeGuide(source);
+  const profile = normalizeProfile(raw.profile);
+  let notes = String(raw.notes || '');
+  let guideStep = normalizeGuideStep(raw.guideStep);
+
+  if (removedStepsExist) {
+    const background = String(source.background || '').trim();
+    const backgroundNote = `访谈补充：${background}`;
+    if (background && !profile.background.trim()) profile.background = background;
+    else if (background && !profile.background.includes(backgroundNote))
+      profile.background = `${profile.background.trim()}\n\n${backgroundNote}`;
+
+    const roles = String(source.roles || '').trim();
+    notes = appendNote(notes, '角色与职责回答', roles);
+
+    for (const [key, label] of [['background', '业务背景'], ['roles', '角色与职责']]) {
+      const reply = raw.replies?.[key];
+      if (typeof reply?.text === 'string') notes = appendNote(notes, `${label}的 AI 回复`, reply.text.trim());
+      for (const fill of [...(reply?.followUps || []), ...(reply?.autoFills || [])]) {
+        if (fill?.question && fill?.text)
+          notes = appendNote(notes, `${label}补充问答`, `问题：${fill.question}\n回答：${fill.text}`);
+      }
+    }
+
+    const legacyIndex = Math.max(0, Math.min(LEGACY_GUIDE_KEYS.length - 1, Number(raw.guideStep) || 0));
+    const nextKey = LEGACY_GUIDE_KEYS.slice(legacyIndex).find(key => GUIDE_STEPS.some(step => step.key === key));
+    guideStep = Math.max(0, GUIDE_STEPS.findIndex(step => step.key === (nextKey || GUIDE_STEPS.at(-1).key)));
+  }
+
+  return { guide, profile, notes, guideStep };
 }
 
 export function normalizeGuideStep(raw) {
@@ -167,11 +228,12 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
     const stage = ENABLED_STAGES.includes(raw.stage) ? raw.stage : 'discuss';
     const stages = normalizeStages(raw.stages);
     const key = raw.claudeId ? `cid:${raw.claudeId}` : `id:${raw.id}`;
+    const migratedDiscussion = migrateRemovedGuideSteps(raw);
     const session = {
       id: raw.id,
       isRequirement: true,
       name: String(raw.name || '未命名需求').trim() || '未命名需求',
-      notes: String(raw.notes || ''),
+      notes: migratedDiscussion.notes,
       projectRoot,
       frontend: String(raw.frontend || ''),
       backend: String(raw.backend || ''),
@@ -179,10 +241,10 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
       claudeError: String(raw.claudeError || ''),
       stage,
       stages,
-      profile: normalizeProfile(raw.profile),
-      guide: normalizeGuide(raw.guide),
+      profile: migratedDiscussion.profile,
+      guide: migratedDiscussion.guide,
       replies: normalizeReplies(raw.replies),
-      guideStep: normalizeGuideStep(raw.guideStep),
+      guideStep: migratedDiscussion.guideStep,
       openQuestions: (Array.isArray(raw.openQuestions) ? raw.openQuestions : []).map(String).filter(Boolean),
       status: raw.status === 'running' ? 'idle' : (raw.status || 'idle'),
       runningStage: null,

@@ -1,7 +1,7 @@
 <template>
   <aside class="sidebar" :class="{ closed: !S.sidebarOpen }">
     <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="#D97757" stroke-width="2.2" stroke-linecap="round">
+      <svg viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.2" stroke-linecap="round">
         <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
       </svg>
       <span class="logo-name serif">MaiLuo</span>

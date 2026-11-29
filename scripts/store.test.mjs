@@ -37,7 +37,7 @@ globalThis.window = { api };
 const {
   S, initApp, createRequirement, switchSession, deleteRequirement, runStage, confirmAndAdvance,
   cancelAnalysis, activeSession, submitGuideStep, composeRequirementNotes, resetWorkflow,
-  askFollowUp, ignoreFeedbackItem, restoreIgnoredFeedback,
+  askFollowUp, askAutoFillAll, askGuideDraft, ignoreFeedbackItem, restoreIgnoredFeedback,
   appendQuestionAnswerToGuide, appendQuestionAnswersToGuide, openFeedback, closeFeedback
 } = await import('../src/store.js');
 const { GUIDE_STEPS } = await import('../src/session-key.js');
@@ -84,15 +84,26 @@ test('digest waits for readiness, carries request identity and cloneable saved a
 
 test('disabled pipeline stages do not send or accept unsolicited results; old data is retained', async () => {
   const s = fresh();
-  s.stages.bizFlow.data = { title: '历史产物' };
-  for (const stage of ['bizFlow', 'apiFlow', 'tasks', 'implement']) await runStage(stage);
+  s.stages.apiFlow.data = { title: '历史产物' };
+  for (const stage of ['apiFlow', 'tasks', 'implement']) await runStage(stage);
   assert.equal(s.stage, 'discuss');
   assert.equal(count('terminalAnalyze'), 0);
-  onEvent({ type: 'analysis', stage: 'bizFlow', sessionId: s.claudeId, ok: true, data: { title: '未经请求' } });
-  assert.equal(s.stages.bizFlow.data.title, '历史产物');
+  onEvent({ type: 'analysis', stage: 'apiFlow', sessionId: s.claudeId, ok: true, data: { title: '未经请求' } });
+  assert.equal(s.stages.apiFlow.data.title, '历史产物');
+});
+
+test('bizFlow is enabled: it sends, lands its contract and confirms without advancing into closed stages', async () => {
+  const s = fresh();
+  await runStage('bizFlow');
+  const p = last('terminalAnalyze');
+  assert.equal(p.stage, 'bizFlow');
+  assert.equal(s.stage, 'bizFlow', 'starting the stage must land on the bizFlow tab');
+  done(p, { title: '下单主流程', nodes: [{ id: 'n1', type: 'start', label: '开始' }], edges: [] });
+  assert.equal(s.stages.bizFlow.data.title, '下单主流程');
+  assert.equal(s.stages.bizFlow.confirmed, false);
   await confirmAndAdvance('bizFlow');
   assert.equal(s.stages.bizFlow.confirmed, true);
-  assert.equal(s.stage, 'discuss');
+  assert.equal(s.stage, 'bizFlow', 'apiFlow is not open yet: confirm must not advance');
 });
 
 test('guide submission locks synchronously, stays on the step and renders the matching reply', async () => {
@@ -152,6 +163,83 @@ test('follow-ups append to the step thread without replacing the main reply and 
   reply(last('terminalInject'), '理解：修订后的需求');
   assert.deepEqual(s.replies.goal.followUps, []);
   assert.deepEqual(s.replies.goal.ignored, []);
+});
+
+test('batch AI auto-fill requests numbered answers and stores them without changing the draft', async () => {
+  const s = fresh();
+  s.guide.goal = '导出扫描仪配置';
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：导出配置\n缺口：范围未定；是否包含明细\n追问：无');
+  const originalDraft = s.guide.goal;
+
+  assert.equal(await askAutoFillAll('goal', ['范围未定', '是否包含明细', '范围未定']), true);
+  const request = last('terminalInject');
+  assert.match(request.text, /一键 AI 自动填充/);
+  assert.match(request.text, /1\. 范围未定\n2\. 是否包含明细/);
+  assert.match(request.text, /只输出编号列表/);
+  reply(request, '1. 当前租户\n2. 包含配置明细');
+
+  assert.deepEqual(s.replies.goal.autoFills.map(({ question, text }) => ({ question, text })), [
+    { question: '范围未定', text: '当前租户' },
+    { question: '是否包含明细', text: '包含配置明细' },
+  ]);
+  assert.equal(s.guide.goal, originalDraft, 'AI auto-fill must not write into the left draft');
+  assert.equal(s.replies.goal.text, '理解：导出配置\n缺口：范围未定；是否包含明细\n追问：无');
+});
+
+test('batch auto-fill rejects replies with no usable numbered answers', async () => {
+  const s = fresh();
+  s.replies.goal = { text: '理解：目标\n缺口：范围\n追问：无', answer: '', followUps: [], autoFills: [], ignored: [] };
+  await askAutoFillAll('goal', ['范围']);
+  reply(last('terminalInject'), '无法确定');
+  assert.deepEqual(s.replies.goal.autoFills, []);
+  assert.match(s.claudeError, /没有返回可用的填充内容/);
+  assert.equal(S.analyzing, false);
+});
+
+test('draft auto-fill writes the same Q&A block format as batch fill, replacing an existing block', async () => {
+  const s = fresh();
+  const q = GUIDE_STEPS.find(x => x.key === 'goal').question;
+  assert.equal(await askGuideDraft('goal'), true);
+  const request = last('terminalInject');
+  assert.match(request.text, /AI 代填/);
+  assert.match(request.text, /请直接起草/);
+  reply(request, '目标：导出扫描仪配置为 JSON，待确认：导出范围');
+  assert.equal(s.guide.goal, `问题：${q}\n回答：目标：导出扫描仪配置为 JSON，待确认：导出范围`);
+  assert.equal(s.replies?.goal, undefined, 'a drafted answer must not create a reply record');
+
+  // 已有同题问答块：覆盖回答而不是追加重复块。
+  await askGuideDraft('goal');
+  reply(last('terminalInject'), '目标：导出配置为 YAML');
+  assert.equal(s.guide.goal, `问题：${q}\n回答：目标：导出配置为 YAML`);
+
+  // 已有手写草稿（无问答块）：追加一个新问答块。
+  s.guide.goal = '已有手写草稿';
+  await askGuideDraft('goal');
+  reply(last('terminalInject'), '补充：支持批量导出');
+  assert.equal(s.guide.goal, `已有手写草稿\n\n问题：${q}\n回答：补充：支持批量导出`);
+  assert.equal(S.analyzing, false);
+});
+
+test('submitting a step carries un-appended auto-fill suggestions into the prompt', async () => {
+  const s = fresh();
+  s.guide.goal = '导出扫描仪配置';
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：导出\n缺口：范围未定\n追问：无');
+
+  // 批量填充后不点「追加」，重新「问 AI」：填充内容必须随 prompt 一起带上。
+  await askAutoFillAll('goal', ['范围未定']);
+  reply(last('terminalInject'), '1. 当前租户');
+  await submitGuideStep('goal');
+  const prompt = last('terminalInject').text;
+  assert.match(prompt, /【AI 自动填充的建议回答】/);
+  assert.match(prompt, /问题：范围未定\n回答：当前租户/);
+
+  // 已追加进草稿的回答不再重复携带。
+  appendQuestionAnswerToGuide('goal', '范围未定', '当前租户');
+  cancelAnalysis(); // 结束上一次挂起的「问 AI」请求，否则新提交会被 running 守卫拦下
+  await submitGuideStep('goal');
+  assert.doesNotMatch(last('terminalInject').text, /【AI 自动填充的建议回答】/);
 });
 
 test('main replies open the right drawer; follow-up replies do not force it open', async () => {
@@ -236,11 +324,11 @@ test('empty answers are not submitted; a filled last answer is a discussion, not
   assert.equal(await submitGuideStep('goal'), false);
   assert.equal(count('terminalInject'), 0, 'an empty answer must not reach the terminal');
   assert.equal(s.guideStep, 0);
-  s.guideStep = 6; s.guide.nonfunc = '导出不能越权';
+  s.guideStep = 4; s.guide.nonfunc = '导出不能越权';
   await submitGuideStep('nonfunc');
   assert.match(last('terminalInject').text, /导出不能越权/);
   assert.equal(count('terminalAnalyze'), 0);
-  assert.equal(s.guideStep, 6);
+  assert.equal(s.guideStep, 4);
   assert.match(composeRequirementNotes(s), /【非功能约束】导出不能越权/);
 });
 
@@ -311,7 +399,7 @@ for (const action of ['switch', 'create', 'delete', 'reset']) {
 test('reset clears the whole requirement and starts a fresh Claude session', () => {
   const s = fresh('完整清空');
   const oldClaudeId = s.claudeId;
-  s.guide.goal = '目标'; s.guide.background = '背景'; s.guideStep = 4;
+  s.guide.goal = '目标'; s.guide.flow = '流程'; s.guideStep = 2;
   s.replies.goal = { text: '回复', answer: '目标', updatedAt: null };
   s.profile.goal = '画像目标'; s.profile.acceptance = ['验收'];
   s.openQuestions = ['未决问题']; s.notes = '备注';
@@ -325,7 +413,9 @@ test('reset clears the whole requirement and starts a fresh Claude session', () 
   assert.equal(s.stages.bizFlow.data, null);
   assert.equal(s.stages.bizFlow.confirmed, false);
   assert.equal(s.guide.goal, '');
-  assert.equal(s.guide.background, '');
+  assert.equal(s.guide.flow, '');
+  assert.equal(Object.hasOwn(s.guide, 'background'), false);
+  assert.equal(Object.hasOwn(s.guide, 'roles'), false);
   assert.deepEqual(s.replies, {});
   assert.equal(s.guideStep, 0);
   assert.equal(s.profile.goal, '');

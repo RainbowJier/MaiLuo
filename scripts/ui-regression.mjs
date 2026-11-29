@@ -359,7 +359,7 @@ async function waitTerminalReady(timeoutMs = 9000) {
 }
 
 /* ---------------- session seeding ---------------- */
-const GUIDE_KEYS = ['goal', 'background', 'roles', 'flow', 'exceptions', 'data', 'nonfunc'];
+const GUIDE_KEYS = ['goal', 'flow', 'exceptions', 'data', 'nonfunc'];
 function emptyStages() {
   return {
     bizFlow: { data: null, confirmed: false, updatedAt: null },
@@ -537,6 +537,62 @@ async function waitFeedback(text, timeoutMs = 6000) {
     })()`);
     return found || null;
   }, `.feedback-drawer containing ${JSON.stringify(text)}`, timeoutMs);
+}
+
+async function captureDrawerMotion(action, record, label, opening) {
+  // 触发动作前开始逐帧采样，避免 RPC 往返后动画已经结束而漏检。
+  await evalJs(`(() => {
+    const probe = window.__drawerMotionProbe = {
+      frames: [], done: false,
+      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+    };
+    const start = performance.now();
+    function sample(now) {
+      const el = document.querySelector('.feedback-drawer');
+      const style = el && getComputedStyle(el);
+      const scroll = document.querySelector('.discuss-scroll');
+      probe.frames.push({
+        time: now - start,
+        present: !!el,
+        x: style ? new DOMMatrixReadOnly(style.transform).m41 : null,
+        width: el?.getBoundingClientRect().width || 0,
+        opacity: style ? Number(style.opacity) : null,
+        duration: style?.transitionDuration || '',
+        padding: scroll ? parseFloat(getComputedStyle(scroll).paddingRight) : 0,
+      });
+      if (now - start < 900) requestAnimationFrame(sample);
+      else probe.done = true;
+    }
+    requestAnimationFrame(sample);
+    return true;
+  })()`);
+  await action();
+  const probe = await waitFor(() => evalJs(`window.__drawerMotionProbe?.done ? window.__drawerMotionProbe : null`),
+    `${label} frame capture`, 5000);
+  writeJson(path.join(TEST_DIR, `${slugify(currentTest.name)}-${slugify(label)}-motion.json`), probe);
+  const visible = probe.frames.filter(f => f.present);
+  const width = visible[0]?.width || 0;
+  const moving = visible.filter(f => f.x > width * 0.02 && f.x < width * 0.98);
+  const positions = new Set(moving.map(f => Math.round(f.x)));
+  const travel = visible.length ? Math.max(...visible.map(f => f.x)) - Math.min(...visible.map(f => f.x)) : 0;
+  const middleDuration = moving.length ? moving.at(-1).time - moving[0].time : 0;
+  const paddingTravel = Math.max(...probe.frames.map(f => f.padding)) - Math.min(...probe.frames.map(f => f.padding));
+  const last = probe.frames.at(-1);
+  const details = {
+    reducedMotion: probe.reducedMotion, frames: probe.frames.length,
+    intermediatePositions: positions.size, travel, width, middleDuration, paddingTravel,
+    finalPresent: last.present, finalX: last.x,
+  };
+  record.notes.push(`${label}: ${JSON.stringify(details)}`);
+  assert(width > 0 && travel > width * 0.75, `${label}: drawer must travel across its width, not flash into place`, details);
+  assert(positions.size >= 6 && middleDuration >= 150, `${label}: drawer must have multiple continuous intermediate frames`, details);
+  assert(visible.every(f => f.opacity === 1), `${label}: drawer must slide without an opacity flash`, details);
+  assert(paddingTravel > width * 0.75, `${label}: content must make room continuously with the drawer`, details);
+  assert(opening ? last.present && Math.abs(last.x) < 1 : !last.present,
+    `${label}: drawer must reach its final open/closed state`, details);
+  const wrongDirection = visible.slice(1).some((frame, i) =>
+    opening ? frame.x > visible[i].x + 2 : frame.x < visible[i].x - 2);
+  assert(!wrongDirection, `${label}: drawer movement must not jump backwards`, details);
 }
 
 /* ------------------------------------------------------------------ */
@@ -718,7 +774,7 @@ async function testDraftProgressLabel(record) {
   await sleep(180);
   const after = await readProgress();
   record.notes.push(`progress before=${JSON.stringify(before)} after=${JSON.stringify(after)}`);
-  assert(/1\s*\/\s*7/.test(after.num), 'draft input should count as 1 / 7 without submitting', { before, after });
+  assert(/1\s*\/\s*5/.test(after.num), 'draft input should count as 1 / 5 without submitting', { before, after });
   assert(after.label.includes('已填写'), 'progress label should be "已填写" and reflect draft fields', { before, after });
   const persisted = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '草稿目标：先填但不提交', 'draft persisted');
   assert(persisted.sessions[0].guideStep === 0, 'typing a draft must not advance the guide step', persisted.sessions[0]);
@@ -728,27 +784,61 @@ async function testDraftProgressLabel(record) {
 async function testOutOfOrderStep(record) {
   await resetScenario([makeSession(1, '乱序引导')]);
   await typeCurrent('第一问回答');
-  await clickCardByTitle('角色与职责');
-  await waitFor(async () => (await activeTitle()).includes('角色与职责'), 'jump to roles step');
-  await typeCurrent('第三问回答');
+  await clickCardByTitle('主流程场景');
+  await waitFor(async () => (await activeTitle()).includes('主流程场景'), 'jump to flow step');
+  const switchedCards = await evalJs(`(() => {
+    const cards = [...document.querySelectorAll('.iv-list > .iv-card')];
+    const first = cards[0];
+    const second = cards[1];
+    return {
+      first: { active: first?.classList.contains('active'), input: !!first?.querySelector('.iv-input'), answer: !!first?.querySelector('.iv-answer') },
+      second: { active: second?.classList.contains('active'), input: !!second?.querySelector('.iv-input') },
+    };
+  })()`);
+  assert(JSON.stringify(switchedCards) === JSON.stringify({
+    first: { active: false, input: false, answer: false },
+    second: { active: true, input: true },
+  }), 'switching to the second step must collapse the first step', switchedCards);
+  await typeCurrent('第二问回答');
   const before = (await pendingRequests('inject')).length;
   await clickSubmit();
   const req = await waitNewPending('inject', before);
   const prompt = String(req.payload?.text || '');
-  assert(prompt.includes('第三问回答'), 'injected prompt did not include the roles answer', { prompt });
-  assert(prompt.includes('角色与职责'), 'injected prompt did not identify the roles step', { prompt });
-  await completeDiscussion(req, '已收到角色与职责的回答');
+  assert(prompt.includes('第二问回答'), 'injected prompt did not include the flow answer', { prompt });
+  assert(prompt.includes('主流程场景'), 'injected prompt did not identify the flow step', { prompt });
+  await completeDiscussion(req, '已收到主流程场景的回答');
   await sleep(350);
   const persisted = await readMockSessions();
   const s = persisted.sessions.find((x) => x.id === 1);
-  assert(s.guide.goal === '第一问回答' && s.guide.roles === '第三问回答', 'guide answers were not persisted', s.guide);
-  assert(s.guideStep === 2, 'submitting must keep the current step until the user clicks 下一步', { guideStep: s.guideStep });
+  assert(s.guide.goal === '第一问回答' && s.guide.flow === '第二问回答', 'guide answers were not persisted', s.guide);
+  assert(s.guideStep === 1, 'submitting must keep the current step until the user clicks 下一步', { guideStep: s.guideStep });
   record.notes.push(`guideStep after out-of-order submit: ${s.guideStep}`);
   await clickNext();
-  await waitFor(async () => (await activeTitle()).includes('主流程场景'), 'manual 下一步 moves to the next step');
-  const advanced = await waitPersisted((data) => data.sessions?.find((x) => x.id === 1)?.guideStep === 3, 'manual 下一步 advances');
-  assert(advanced.sessions.find((x) => x.id === 1).guideStep === 3, '下一步 should move to the next unfinished step', advanced);
+  await waitFor(async () => (await activeTitle()).includes('异常与边界'), 'manual 下一步 moves to the next step');
+  const advanced = await waitPersisted((data) => data.sessions?.find((x) => x.id === 1)?.guideStep === 2, 'manual 下一步 advances');
+  assert(advanced.sessions.find((x) => x.id === 1).guideStep === 2, '下一步 should move to the next unfinished step', advanced);
   await shot('05-out-of-order');
+}
+
+async function testFeedbackDrawerMotion(record) {
+  await resetScenario([makeSession(1, '抽屉连续滑动')]);
+  await typeCurrent('验证 AI 回复抽屉连续滑入和滑出');
+  try {
+    for (const preference of ['reduce', 'no-preference']) {
+      const reduced = await rpc.call('motion-preference', { value: preference });
+      assert(reduced === (preference === 'reduce'), 'fixture must apply the requested motion preference', { preference, reduced });
+      const before = (await pendingRequests('inject')).length;
+      await clickSubmit();
+      const req = await waitNewPending('inject', before);
+      await captureDrawerMotion(() => completeDiscussion(req, '理解：验证抽屉连续滑动。\n缺口：无\n追问：无'),
+        record, `${preference}-ai-open`, true);
+      await captureDrawerMotion(() => click('.feedback-drawer .fd-close'), record, `${preference}-close`, false);
+      await captureDrawerMotion(() => click('.iv-feedback-chip'), record, `${preference}-reopen`, true);
+      await captureDrawerMotion(() => click('.feedback-drawer .fd-close'), record, `${preference}-close-again`, false);
+    }
+  } finally {
+    await rpc.call('motion-preference', { value: null });
+  }
 }
 
 async function testFeedbackDrawer(record) {
@@ -885,6 +975,44 @@ async function testFeedbackDrawer(record) {
   const goalReply = replied.sessions[0].replies.goal;
   assert(goalReply.text.includes('导出成 Excel'), 'follow-up must not replace the main reply', goalReply);
   assert(goalReply.followUps[0].text === '范围仅限当前租户', 'persisted follow-up text mismatch', goalReply.followUps);
+
+  // 一键 AI 自动填充：按待确认项编号请求，并只回填输入框，不改写左侧草稿。
+  const draftBeforeBatch = await evalJs(`document.querySelector('.iv-card.active textarea')?.value || ''`);
+  const beforeBatch = (await pendingRequests('inject')).length;
+  await click('.feedback-drawer .fd-ai-all');
+  const batch = await waitNewPending('inject', beforeBatch);
+  const batchPrompt = String(batch.payload?.text || '');
+  assert(batchPrompt.includes('一键 AI 自动填充'), 'batch prompt marker missing', batch);
+  assert(batchPrompt.includes('1. 导出范围未定') && batchPrompt.includes('4. 导出的是配置本身还是扫描文件清单？'),
+    'batch prompt should enumerate visible pending items in order', batch);
+  await completeDiscussion(batch, [
+    '1. 当前租户',
+    '2. 密码仅展示末四位',
+    '3. 包含文件名和大小',
+    '4. 只导出配置本身',
+  ].join('\n'));
+  const batchInputs = await waitFor(async () => evalJs(`(() => {
+    const inputs = [...document.querySelectorAll('.feedback-drawer .iv-answer-input')];
+    return inputs.length === 4 && inputs.every((input) => input.value)
+      ? inputs.map((input) => input.value) : null;
+  })()`), 'batch answers fill each matching input');
+  assert(batchInputs.join('\u0000') === ['当前租户', '密码仅展示末四位', '包含文件名和大小', '只导出配置本身'].join('\u0000'),
+    'batch answers should fill each matching input in question order', batchInputs);
+  assert((await evalJs(`document.querySelector('.iv-card.active textarea')?.value || ''`)) === draftBeforeBatch,
+    'batch AI answers must not write into the left draft automatically');
+  const batchPersisted = await waitPersisted((data) => data.sessions?.[0]?.replies?.goal?.autoFills?.length === 4,
+    'batch auto-fill records persisted');
+  assert(batchPersisted.sessions[0].guide.goal === draftBeforeBatch, 'persisted draft must stay unchanged before confirmation');
+
+  await click('.feedback-drawer .fd-apply-all');
+  const batchApplied = await waitPersisted((data) => {
+    const goal = data.sessions?.[0]?.guide?.goal || '';
+    return goal.includes('问题：导出范围未定\n回答：当前租户')
+      && goal.includes('问题：密码与租户信息需脱敏\n回答：密码仅展示末四位')
+      && goal.includes('问题：是否包含扫描文件列表。\n回答：包含文件名和大小')
+      && goal.includes('问题：导出的是配置本身还是扫描文件清单？\n回答：只导出配置本身');
+  }, 'confirmed batch answers appended to the draft');
+  assert(batchApplied.sessions[0].replies.goal.text === goalReply.text, 'batch auto-fill must preserve the main reply');
 
   // 关闭抽屉后卡片入口仍在；点入口可以重新拉出。
   await click('.feedback-drawer .fd-close');
@@ -1222,26 +1350,26 @@ async function testPersistenceReloadDrafts(record) {
 async function testKeyboardNavigation(record) {
   await resetScenario([makeSession(1, '键盘导航')]);
   const info = await evalJs(`(() => {
-    const card = [...document.querySelectorAll('.iv-card.pending')].find((el) => (el.innerText || el.textContent || '').includes('业务背景'))
-      || [...document.querySelectorAll('.iv-card')].find((el) => (el.innerText || el.textContent || '').includes('业务背景') && !el.classList.contains('active'));
+    const card = [...document.querySelectorAll('.iv-card.pending')].find((el) => (el.innerText || el.textContent || '').includes('主流程场景'))
+      || [...document.querySelectorAll('.iv-card')].find((el) => (el.innerText || el.textContent || '').includes('主流程场景') && !el.classList.contains('active'));
     if (!card) return null;
     return {
       tag: card.tagName, tabIndex: card.tabIndex, role: card.getAttribute('role'),
       text: (card.innerText || card.textContent || '').trim().slice(0, 120)
     };
   })()`);
-  assert(info, 'could not find the 业务背景 guide card');
+  assert(info, 'could not find the 主流程场景 guide card');
   assert(info.tabIndex >= 0 || info.tag === 'BUTTON' || info.role === 'button', 'guide navigation cards should be keyboard focusable', info);
   const focused = await evalJs(`(() => {
-    const card = [...document.querySelectorAll('.iv-card.pending')].find((el) => (el.innerText || el.textContent || '').includes('业务背景'))
-      || [...document.querySelectorAll('.iv-card')].find((el) => (el.innerText || el.textContent || '').includes('业务背景') && !el.classList.contains('active'));
+    const card = [...document.querySelectorAll('.iv-card.pending')].find((el) => (el.innerText || el.textContent || '').includes('主流程场景'))
+      || [...document.querySelectorAll('.iv-card')].find((el) => (el.innerText || el.textContent || '').includes('主流程场景') && !el.classList.contains('active'));
     if (!card) return false;
     card.focus();
     return document.activeElement === card;
   })()`);
   assert(focused, 'guide card could not receive keyboard focus', { info });
   await key('Enter');
-  await waitFor(async () => (await activeTitle()).includes('业务背景'), 'Enter on guide card changes the active step', 4000);
+  await waitFor(async () => (await activeTitle()).includes('主流程场景'), 'Enter on guide card changes the active step', 4000);
   record.notes.push(`card=${JSON.stringify(info)}`);
   await shot('17-keyboard-navigation');
 }
@@ -1341,6 +1469,7 @@ const tests = [
   ['02-requirement-crud', testRequirementCrud],
   ['03-draft-progress-label', testDraftProgressLabel],
   ['04-out-of-order-step', testOutOfOrderStep],
+  ['05-feedback-drawer-motion', testFeedbackDrawerMotion],
   ['05-feedback-drawer', testFeedbackDrawer],
   ['05-empty-step-stays', testEmptyStepStays],
   ['06-final-step-discussion-and-digest', testFinalStepDiscussionAndDigest],

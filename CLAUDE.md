@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**MaiLuo** (脉络) is an Electron desktop workbench driven by the local `claude` CLI. **Only 需求讨论 (`discuss`) is currently enabled** (`ENABLED_STAGES = ['discuss']`). Its UI is a seven-question timeline with per-question AI replies, a collapsible requirement sidebar, and a resizable bottom native-terminal drawer. The remaining workflow stages and existing artifacts stay in the engine/data model but must not be re-enabled without an explicit request.
+**MaiLuo** (脉络) is an Electron desktop workbench driven by the local `claude` CLI. **需求讨论 (`discuss`) and 业务流程 (`bizFlow`) are currently enabled** (`ENABLED_STAGES = ['discuss', 'bizFlow']`). Its UI is a five-question timeline with per-question AI replies, a stage stepper/tab bar (需求讨论 | 业务流程), a collapsible requirement sidebar, and a resizable bottom native-terminal drawer. The remaining workflow stages (`apiFlow`, `tasks`, `implement`) and existing artifacts stay in the engine/data model but must not be re-enabled without an explicit request.
 
 The full retained workflow is:
 

@@ -449,6 +449,16 @@ async function handle(cmd) {
       emitTerminal(event);
       return event;
     }
+    case 'motion-preference': {
+      const value = cmd.value ?? null;
+      if (![null, 'reduce', 'no-preference'].includes(value)) throw new Error(`invalid motion preference: ${value}`);
+      const debuggerApi = win.webContents.debugger;
+      if (!debuggerApi.isAttached()) debuggerApi.attach('1.3');
+      await debuggerApi.sendCommand('Emulation.setEmulatedMedia', {
+        features: value ? [{ name: 'prefers-reduced-motion', value }] : [],
+      });
+      return win.webContents.executeJavaScript(`matchMedia('(prefers-reduced-motion: reduce)').matches`);
+    }
     case 'resize-window': {
       const width = Number(cmd.width || 1280);
       const height = Number(cmd.height || 860);

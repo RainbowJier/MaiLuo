@@ -3,7 +3,7 @@
 export const NODE_STYLE = {
   vue:  { bg: '#FFFFFF', border: '#D97757', bw: 2.5, label: '#C15F3C' },
   api:  { bg: '#C99B7A' },
-  http: { bg: '#83827D' },
+  http: { bg: '#5F7D58' },
   check:{ bg: '#B08034' },
   logic:{ bg: '#D97757' },
   data: { bg: '#5A6E8C' },
@@ -70,7 +70,7 @@ export function chartOption(nodes, links) {
     tooltip: {
       trigger: 'item', backgroundColor: '#FFFFFF', borderColor: '#E3E0D6',
       textStyle: { color: '#1F1E1D', fontSize: 12 },
-      extraCssText: 'box-shadow: 0 2px 8px rgba(60,50,30,0.1); border-radius: 8px; white-space: pre-wrap;',
+      extraCssText: 'box-shadow: 0 8px 20px rgba(60,50,30,0.12); border-radius: 7px; white-space: pre-wrap;',
       formatter: p => p.dataType === 'edge'
         ? `${escapeHtml(p.data.source)} → ${escapeHtml(p.data.target)}<br/><b>${escapeHtml(p.data.value)}</b>`
         : `<b>${escapeHtml(p.name)}</b>` + (p.data.tip ? `<br/><span style="color:#83827D">${p.data.tip}</span>` : '')

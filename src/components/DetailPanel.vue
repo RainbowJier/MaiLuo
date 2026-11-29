@@ -101,7 +101,7 @@
           <div class="gate-bar">
             <div class="gate-info">
               <span class="gate-badge" :class="session.stages.bizFlow.confirmed ? 'confirmed' : 'pending'">
-                {{ session.stages.bizFlow.confirmed ? '✓ 需求已确认' : '待确认业务流程' }}
+                {{ session.stages.bizFlow.confirmed ? '✓ 业务流程已确认' : '待确认业务流程' }}
               </span>
               <span class="gate-summary">{{ bizFlow.summary || bizFlow.title }}</span>
             </div>
@@ -109,7 +109,7 @@
               <button class="btn-ghost" :disabled="S.analyzing" @click="backToDiscussion">💬 返回讨论</button>
               <button class="btn-ghost" :disabled="S.analyzing" @click="runStage('bizFlow')">↻ 重新生成</button>
               <button class="btn-primary" :disabled="S.analyzing" @click="confirmAndAdvance('bizFlow')">
-                ✓ 确认需求，生成接口流程图 →
+                ✓ 确认业务流程
               </button>
             </div>
           </div>

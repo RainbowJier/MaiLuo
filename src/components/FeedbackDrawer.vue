@@ -1,5 +1,5 @@
 <template>
-  <aside v-if="reply" class="feedback-drawer" role="dialog" aria-label="AI 回复">
+  <aside class="feedback-drawer" role="dialog" aria-label="AI 回复">
     <header class="fd-head">
       <div class="fd-head-text">
         <span class="fd-kicker">AI 回复</span>
@@ -55,9 +55,9 @@
            :class="{ 'is-heading': line.heading }">{{ line.text }}</p>
       </template>
 
-      <div v-if="(reply.followUps || []).length" class="iv-thread">
+      <div v-if="fillRecords.length" class="iv-thread">
         <span class="iv-points-title">AI 自动填充记录</span>
-        <div v-for="(f, i) in reply.followUps" :key="i" class="iv-thread-item">
+        <div v-for="(f, i) in fillRecords" :key="`${f.question}-${i}`" class="iv-thread-item">
           <p class="iv-thread-q">问：{{ f.question }}</p>
           <p class="iv-thread-a">{{ f.text }}</p>
         </div>
@@ -69,9 +69,14 @@
     </div>
 
     <footer class="fd-foot">
-      <span class="fd-hint">在问题下写回答，逐条或一键追加到左侧草稿</span>
+      <span class="fd-hint">AI 结果先填入输入框，确认后再追加到草稿</span>
       <button v-if="ignoredCount" type="button" class="iv-restore" @click="restoreIgnored()">
         恢复已忽略的 {{ ignoredCount }} 条
+      </button>
+      <button type="button" class="fd-ai-all" :disabled="!canAutoFillAll"
+              :title="canAutoFillAll ? '让 AI 一次回答全部待确认项，并填入输入框' : autoFillAllTitle"
+              @click="autoFillAll">
+        一键 AI 自动填充{{ pending.length ? ` (${pending.length})` : '' }}
       </button>
       <button type="button" class="fd-apply-all" :disabled="!pendingAnswers.length"
               :title="pendingAnswers.length ? '把写好的回答一次写入左侧草稿' : '先在问题下写回答'"
@@ -85,12 +90,13 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
-  S, activeSession, closeFeedback, askFollowUp, appendQuestionAnswerToGuide,
+  S, activeSession, closeFeedback, askFollowUp, askAutoFillAll, appendQuestionAnswerToGuide,
   appendQuestionAnswersToGuide, ignoreFeedbackItem, restoreIgnoredFeedback
 } from '../store.js';
 import { GUIDE_STEPS, MAX_FOLLOW_UPS } from '../session-key.js';
 import {
-  parseFeedback, feedbackSummary, pendingFeedbackItems, visibleFeedbackItems, locateDraftAnswer
+  parseFeedback, feedbackSummary, pendingFeedbackItems, visibleFeedbackItems, locateDraftAnswer,
+  mergeAutoFillRecords
 } from '../feedback.js';
 
 const props = defineProps({ stepKey: { type: String, required: true } });
@@ -122,11 +128,17 @@ const legacyLines = computed(() => parsed.value.lines.filter(l => l.text));
 const ignoredCount = computed(() => (Array.isArray(reply.value?.ignored) ? reply.value.ignored.length : 0));
 const stale = computed(() =>
   !!reply.value && reply.value.answer !== String(session.value?.guide?.[activeKey.value] || '').trim());
+const fillRecords = computed(() => mergeAutoFillRecords(reply.value));
 const canFollowUp = computed(() => !S.analyzing && (reply.value?.followUps?.length || 0) < MAX_FOLLOW_UPS);
+const canAutoFillAll = computed(() => !S.analyzing && pending.value.length > 0);
+const autoFillAllTitle = computed(() => {
+  if (S.analyzing) return '正在等待当前 AI 请求完成';
+  return pending.value.length ? '让 AI 一次回答全部待确认项，并填入输入框' : '没有待确认项';
+});
 const summary = computed(() => {
   const base = feedbackSummary(parsed.value);
-  const rounds = reply.value?.followUps?.length || 0;
-  return rounds ? `${base} · 已自动填充 ${rounds} 次` : base;
+  const rounds = fillRecords.value.length;
+  return rounds ? `${base} · 已自动填充 ${rounds} 条` : base;
 });
 
 const bodyEl = ref(null);
@@ -153,9 +165,9 @@ watch([activeKey, recorded], seedDrafts, { immediate: true });
 
 /** 追问回复回来后自动填进对应问题的输入框，回车即可追加或覆盖。 */
 watch(
-  () => [activeKey.value, (reply.value?.followUps || []).map(f => `${f.question}\u0000${f.text}`).join('\u0001')],
+  () => [activeKey.value, fillRecords.value.map(f => `${f.question}\u0000${f.text}`).join('\u0001')],
   () => {
-    for (const f of reply.value?.followUps || []) {
+    for (const f of fillRecords.value) {
       const text = String(f.text || '').replace(/\s*\n+\s*/g, ' ').trim();
       if (!text || !pending.value.includes(f.question)) continue;
       drafts[f.question] = text;
@@ -185,6 +197,7 @@ function applyAll() {
 }
 
 function followUp(item) { askFollowUp(activeKey.value, item); }
+function autoFillAll() { askAutoFillAll(activeKey.value, pending.value); }
 function ignoreItem(item) { ignoreFeedbackItem(activeKey.value, item); }
 function restoreIgnored() { restoreIgnoredFeedback(activeKey.value); }
 
