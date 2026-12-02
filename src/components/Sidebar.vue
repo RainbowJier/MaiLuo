@@ -92,7 +92,8 @@ function dotClass(s) {
   if (s.status === 'running') return 'running';
   if (s.status === 'error') return 'error';
   if (s.stages?.implement?.data) return 'done';
-  if (s.stages?.bizFlow?.data || s.stages?.apiFlow?.data || s.stages?.tasks?.data) return 'progress';
+  // v1.0 只开放需求讨论；历史阶段产物仍在槽位里，有产物就显示进度点
+  if (Object.values(s.stages || {}).some(st => st?.data)) return 'progress';
   return '';
 }
 
@@ -127,7 +128,7 @@ function commitRename(id) {
 function onDelete(s) {
   if (s.id === S.activeId && S.analyzing) {
     if (!window.confirm(`需求「${s.name}」正在执行中，确定删除吗？`)) return;
-  } else if ((s.stages?.bizFlow?.data || s.stages?.apiFlow?.data || s.stages?.tasks?.data || s.stages?.implement?.data)
+  } else if (Object.values(s.stages || {}).some(st => st?.data)
     && !window.confirm(`确定删除需求「${s.name}」及其所有阶段产物吗？`)) {
     return;
   }

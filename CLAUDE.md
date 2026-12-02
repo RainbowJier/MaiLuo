@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**MaiLuo** (脉络) is an Electron desktop workbench driven by the local `claude` CLI. **需求讨论 (`discuss`) and 业务流程 (`bizFlow`) are currently enabled** (`ENABLED_STAGES = ['discuss', 'bizFlow']`). Its UI is a five-question timeline with per-question AI replies, a stage stepper/tab bar (需求讨论 | 业务流程), a collapsible requirement sidebar, and a resizable bottom native-terminal drawer. The remaining workflow stages (`apiFlow`, `tasks`, `implement`) and existing artifacts stay in the engine/data model but must not be re-enabled without an explicit request.
+**MaiLuo** (脉络) is an Electron desktop workbench driven by the local `claude` CLI. **Only 需求讨论 (`discuss`) is currently enabled** (v1.0 scope: `ENABLED_STAGES = ['discuss']`). Its UI is a five-question timeline with per-question AI replies, a collapsible requirement sidebar, and a resizable bottom native-terminal drawer; the stage stepper/tab bar stays hidden while a single stage is open. The remaining workflow stages (`bizFlow`, `apiFlow`, `tasks`, `implement`) and existing artifacts stay in the engine/data model but must not be re-enabled without an explicit request.
 
 The full retained workflow is:
 
-1. **需求讨论 (`discuss`)** — Guided requirement questions plus free-form discussion in the embedded native Claude Code terminal
-2. **业务流程 (`bizFlow`)** — Read-only extraction of end-to-end business nodes/edges + layered ECharts graph + Actor confirmation gate (supports looping back to discussion)
+1. **需求讨论 (`discuss`)** — Guided requirement questions plus free-form discussion in the embedded native Claude Code terminal (the only stage exposed in the v1.0 UI)
+2. **业务流程 (`bizFlow`)** — Read-only extraction of end-to-end business nodes/edges + layered ECharts graph + Actor confirmation gate (supports looping back to discussion). Engine/data model retained; UI branch removed in v1.0
 3. **接口节点流程图 (`apiFlow`)** — Read-only design/trace of per-API frontend→backend chains (`functions` contract) + ECharts graph + confirmation gate
 4. **拆分任务 (`tasks`)** — Read-only decomposition into parallelizable tasks with non-overlapping `files`, `deps`, and `accept` criteria
 5. **功能实现 (`implement`)** — Route A orchestration inside the main TUI session using native subagents (`Agent`) in parallel, returning an implementation summary contract
@@ -49,7 +49,7 @@ The UI runner uses the real built renderer/preload in a separate Electron fixtur
 2. **Native Terminal**: `terminal-host.mjs` spawns the native `claude` executable in a PTY (`node-pty`/ConPTY) with `--dangerously-skip-permissions`, rendered in `xterm.js` (`ClaudeTerminal.vue`).
 3. **Stage Trigger & Side-channel Extraction**: Clicking a stage action injects a bracketed-paste prompt with a unique marker into the TUI, tails `~/.claude/projects/<munged-cwd>/<session-id>.jsonl`, waits for `end_turn` after the marker, and extracts/normalizes the stage JSON via `analyzer.mjs` (`extractStageJson` / `normalizeStageContract`).
 4. **Timeouts**: Design stages (`bizFlow`, `apiFlow`, `tasks`) use a 15-minute timeout; `implement` uses a 60-minute timeout.
-5. **Rendering**: `DetailPanel.vue` renders the 5-step workflow stepper, confirmation gates, ECharts graphs (`ChainGraph.vue` + `chain.js` BFS layered layout for `bizFlow` and lane/chain layout for `apiFlow`), task cards, and implementation summaries.
+5. **Rendering**: `DetailPanel.vue` renders the workflow stepper (only when more than one stage is enabled), confirmation gates, ECharts graphs (`ChainGraph.vue` + `chain.js` lane/chain layout for `apiFlow`), task cards, and implementation summaries. The `bizFlow` template branch was removed for v1.0; its builder (`buildBizFlowGraph`) and CSS remain for a future re-enable.
 
 ### Directory Structure
 

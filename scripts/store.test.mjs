@@ -92,18 +92,19 @@ test('disabled pipeline stages do not send or accept unsolicited results; old da
   assert.equal(s.stages.apiFlow.data.title, '历史产物');
 });
 
-test('bizFlow is enabled: it sends, lands its contract and confirms without advancing into closed stages', async () => {
+test('bizFlow is closed in v1.0: it neither sends nor lands, unsolicited results are dropped and old data is retained', async () => {
   const s = fresh();
   await runStage('bizFlow');
-  const p = last('terminalAnalyze');
-  assert.equal(p.stage, 'bizFlow');
-  assert.equal(s.stage, 'bizFlow', 'starting the stage must land on the bizFlow tab');
-  done(p, { title: '下单主流程', nodes: [{ id: 'n1', type: 'start', label: '开始' }], edges: [] });
-  assert.equal(s.stages.bizFlow.data.title, '下单主流程');
+  assert.equal(count('terminalAnalyze'), 0, 'closed stage must not send');
+  assert.equal(s.stage, 'discuss', 'closed stage must not become the active tab');
+  onEvent({ type: 'analysis', stage: 'bizFlow', sessionId: s.claudeId, ok: true, data: { title: '未经请求', nodes: [], edges: [] } });
+  assert.equal(s.stages.bizFlow.data, null);
   assert.equal(s.stages.bizFlow.confirmed, false);
+  // 历史产物仍保留，不会被载入归一丢弃
+  s.stages.bizFlow = { data: { title: '历史流程' }, confirmed: true, updatedAt: 'x' };
   await confirmAndAdvance('bizFlow');
-  assert.equal(s.stages.bizFlow.confirmed, true);
-  assert.equal(s.stage, 'bizFlow', 'apiFlow is not open yet: confirm must not advance');
+  assert.equal(s.stage, 'discuss', 'confirm must not move the tab to a closed stage');
+  assert.equal(s.stages.bizFlow.data.title, '历史流程');
 });
 
 test('guide submission locks synchronously, stays on the step and renders the matching reply', async () => {

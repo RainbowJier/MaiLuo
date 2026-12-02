@@ -7,7 +7,7 @@
         </svg>
       </button>
       <div class="detail-title">
-        <h1>{{ title }}</h1>
+        <h1 :key="title" class="title-fade">{{ title }}</h1>
         <span class="detail-path">{{ subtitlePath }}</span>
       </div>
       <div class="detail-actions">
@@ -59,7 +59,7 @@
         </template>
         <template v-else>
           <p>从左侧选择一个需求，或新建一个需求开始引导式讨论</p>
-          <p class="hint">按 7 步引导把需求聊清楚 · AI 自动沉淀结构化画像</p>
+          <p class="hint">按 {{ GUIDE_STEPS.length }} 步引导把需求聊清楚 · AI 自动沉淀结构化画像</p>
           <button class="btn-primary" @click="createRequirement()">+ 新建需求</button>
         </template>
       </div>
@@ -74,91 +74,7 @@
         </Transition>
       </template>
 
-      <!-- 阶段 2：业务流程 -->
-      <template v-else-if="stage === 'bizFlow'">
-        <div v-if="!bizFlow" class="pending-hero">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-            <rect x="3" y="4" width="6" height="5" rx="1"/><rect x="15" y="4" width="6" height="5" rx="1"/><rect x="9" y="15" width="6" height="5" rx="1"/>
-            <path d="M9 6.5h6M6 9v3.5h6V15M18 9v3.5h-6"/>
-          </svg>
-          <template v-if="S.analyzing">
-            <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在根据讨论整理业务流程（只读模式），实时输出见右侧终端</p>
-            <button class="btn-ghost" @click="cancelAnalysis">取消生成</button>
-          </template>
-          <template v-else>
-            <span class="file-badge">{{ session.name }}</span>
-            <p>结合需求讨论内容与当前项目源码，梳理端到端业务流程图</p>
-            <div class="hero-btns">
-              <button class="btn-ghost" @click="backToDiscussion">← 返回讨论</button>
-              <button class="btn-primary" :disabled="!canRun" @click="runStage('bizFlow')">生成业务流程</button>
-            </div>
-          </template>
-          <p v-if="session.claudeError" class="status-line" style="color:var(--red)">{{ session.claudeError }}</p>
-        </div>
-
-        <template v-else>
-          <div class="gate-bar">
-            <div class="gate-info">
-              <span class="gate-badge" :class="session.stages.bizFlow.confirmed ? 'confirmed' : 'pending'">
-                {{ session.stages.bizFlow.confirmed ? '✓ 业务流程已确认' : '待确认业务流程' }}
-              </span>
-              <span class="gate-summary">{{ bizFlow.summary || bizFlow.title }}</span>
-            </div>
-            <div class="gate-actions">
-              <button class="btn-ghost" :disabled="S.analyzing" @click="backToDiscussion">💬 返回讨论</button>
-              <button class="btn-ghost" :disabled="S.analyzing" @click="runStage('bizFlow')">↻ 重新生成</button>
-              <button class="btn-primary" :disabled="S.analyzing" @click="confirmAndAdvance('bizFlow')">
-                ✓ 确认业务流程
-              </button>
-            </div>
-          </div>
-
-          <section class="result-section" style="position:relative">
-            <div class="section-header">
-              <h2>
-                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
-                  <circle cx="4" cy="10" r="2.2"/><circle cx="10" cy="6" r="2.2"/><circle cx="16" cy="10" r="2.2"/><circle cx="10" cy="14" r="2.2"/>
-                </svg>
-                {{ bizFlow.title }} <span class="sub">{{ bizFlow.nodes.length }} 个节点 · {{ bizFlow.edges.length }} 条流转</span>
-              </h2>
-              <div class="section-actions">
-                <button class="btn-icon-small" title="恢复默认布局" :disabled="!(S.layoutDirty || S.layoutHasSaved)" @click="$refs.graph.resetLayout()">
-                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 6.5A5.5 5.5 0 1 0 14 10"/><path d="M14 3.5v3h-3"/></svg>
-                </button>
-                <button class="btn-icon-small" title="保存当前布局" :disabled="!S.layoutDirty" @click="$refs.graph.saveLayout()">
-                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 2.5h8l2.5 2.5v8.5H3z"/><path d="M5.5 2.5V6h5V2.5"/><path d="M5.5 13.5V9.5h5v4"/></svg>
-                </button>
-              </div>
-            </div>
-            <div class="graph-legend">
-              <span class="legend-item"><span class="legend-dot" style="background:#5F7D58"></span>开始</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#D97757"></span>业务步骤</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#B08034"></span>条件分支</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#5A6E8C"></span>结束 / 回环讨论</span>
-              <span v-for="actor in bizFlow.actors" :key="actor" class="actor-chip">{{ actor }}</span>
-            </div>
-            <ChainGraph ref="graph" mode="bizFlow" :key="graphKey" />
-          </section>
-
-          <section class="result-section">
-            <div class="section-header">
-              <h2>流程节点说明</h2>
-            </div>
-            <div class="biz-nodes-grid">
-              <div v-for="n in bizFlow.nodes" :key="n.id" class="biz-node-card">
-                <div class="biz-node-top">
-                  <span class="biz-type" :class="n.type">{{ bizTypeLabel(n.type) }}</span>
-                  <strong>{{ n.label }}</strong>
-                  <span v-if="n.actor" class="biz-actor">{{ n.actor }}</span>
-                </div>
-                <p v-if="n.desc" class="biz-node-desc">{{ n.desc }}</p>
-              </div>
-            </div>
-          </section>
-        </template>
-      </template>
-
+      <!-- 阶段 2：业务流程（v1.0 未开放：ENABLED_STAGES 不含 bizFlow，该分支已移除；历史数据仍保留在 stages 槽位） -->
       <!-- 阶段 3：接口节点流程图 -->
       <template v-else-if="stage === 'apiFlow'">
         <div v-if="!apiFlow" class="pending-hero">
@@ -388,7 +304,7 @@ import {
   createRequirement, setStage, backToDiscussion, confirmAndAdvance,
   runStage, cancelAnalysis, resetWorkflow, selectFn, persistSessions
 } from '../store.js';
-import { STAGE_LABELS, ENABLED_STAGES } from '../session-key.js';
+import { STAGE_LABELS, ENABLED_STAGES, GUIDE_STEPS } from '../session-key.js';
 import InterviewTimeline from './InterviewTimeline.vue';
 import FeedbackDrawer from './FeedbackDrawer.vue';
 import ChainGraph from './ChainGraph.vue';
@@ -401,7 +317,7 @@ const ALL_STEPS = [
   { key: 'tasks',     label: '拆分任务' },
   { key: 'implement', label: '功能实现' },
 ];
-/** 只渲染已开放的阶段；当前仅「需求讨论」 */
+/** 只渲染已开放的阶段；v1.0 仅「需求讨论」，未开放的阶段在 UI 中不出现 */
 const STEPS = ALL_STEPS.filter(s => ENABLED_STAGES.includes(s.key));
 
 const graph = ref(null);
@@ -432,9 +348,9 @@ const canRun = computed(() =>
   (!session.value.projectRoot || session.value.projectRoot === S.config.root)
 );
 
+/** 头部主按钮：v1.0 只开放需求讨论，不再提供「生成业务流程」入口 */
 const primaryLabel = computed(() => {
   if (S.analyzing) return '取消执行';
-  if (stage.value === 'discuss') return '生成业务流程 →';
   if (stage.value === 'bizFlow') return bizFlow.value ? '重新生成流程' : '生成业务流程';
   if (stage.value === 'apiFlow') return apiFlow.value ? '重新生成接口' : '生成接口流程图';
   if (stage.value === 'tasks') return tasksData.value ? '重新拆分任务' : '拆分任务';
@@ -442,20 +358,16 @@ const primaryLabel = computed(() => {
 });
 
 function runPrimary() {
-  const target = stage.value === 'discuss' ? 'bizFlow' : stage.value;
-  return runStage(target);
+  return runStage(stage.value);
 }
 
+/** 讨论阶段本身没有可触发生成的产物；只有进入过其它已开放阶段且拿到产物才算完成 */
 function isStepDone(key) {
   const s = session.value;
   if (!s) return false;
-  if (key === 'discuss') return !!(s.stages?.bizFlow?.data || s.stage !== 'discuss');
+  if (key === 'discuss') return ENABLED_STAGES.some(k => k !== 'discuss' && s.stages?.[k]?.data);
   if (key === 'implement') return !!s.stages?.implement?.data;
   return !!s.stages?.[key]?.confirmed;
-}
-
-function bizTypeLabel(type) {
-  return { start: '开始', step: '步骤', decision: '判断', end: '结束' }[type] || '步骤';
 }
 
 function implStatusLabel(st) {
@@ -468,7 +380,7 @@ const visibleFunctions = computed(() =>
 const graphKey = computed(() => `${S.activeId}|${stage.value}|${S.currentFn}|${S.dataRev}`);
 
 function onReset() {
-  if (window.confirm('确定清空当前需求的全部内容吗？\n\n将清除：7 步回答、AI 回复、需求画像、未决问题、自由备注和所有阶段产物，并开启一个全新的 Claude 会话。此操作不可撤销。')) {
+  if (window.confirm(`确定清空当前需求的全部内容吗？\n\n将清除：${GUIDE_STEPS.length} 步回答、AI 回复、需求画像、未决问题、自由备注和所有阶段产物，并开启一个全新的 Claude 会话。此操作不可撤销。`)) {
     resetWorkflow();
   }
 }

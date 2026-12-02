@@ -4,9 +4,9 @@ export const WORKFLOW_STAGES = ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'imple
 
 /**
  * 当前开放的流水线阶段（UI 可进入/可执行）。
- * 引擎与数据模型仍保留全部五阶段，收口在这里即可整体放开。
+ * v1.0 只聚焦「需求讨论」；引擎与数据模型仍保留全部五阶段，收口在这里即可整体放开。
  */
-export const ENABLED_STAGES = ['discuss', 'bizFlow'];
+export const ENABLED_STAGES = ['discuss'];
 
 export const STAGE_LABELS = {
   discuss:   '需求讨论',
