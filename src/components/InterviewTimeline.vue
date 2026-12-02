@@ -19,6 +19,7 @@
 
     <div class="iv-list">
       <section v-for="(st, i) in GUIDE_STEPS" :key="st.key" class="iv-card"
+               :style="{ 'animation-delay': `${Math.min(i, 6) * 40}ms` }"
                :class="{ active: i === curIdx, done: i !== curIdx && isDone(st.key), pending: i !== curIdx && !isDone(st.key), 'has-feedback': !!replyFor(st.key) }"
                :role="i === curIdx ? undefined : 'button'"
                :tabindex="i === curIdx ? undefined : 0"
