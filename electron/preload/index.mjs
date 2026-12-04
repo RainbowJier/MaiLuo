@@ -29,7 +29,12 @@ const api = {
   windowMinimize: () => ipcRenderer.invoke('window:minimize'),
   windowMaximize: () => ipcRenderer.invoke('window:maximize'),
   windowClose: () => ipcRenderer.invoke('window:close'),
-  windowIsMaximized: () => ipcRenderer.invoke('window:isMaximized')
+  windowIsMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+  onWindowState: (cb) => {
+    const listener = (_e, state) => cb(state);
+    ipcRenderer.on('window:state', listener);
+    return () => ipcRenderer.removeListener('window:state', listener);
+  }
 };
 
 contextBridge.exposeInMainWorld('api', api);

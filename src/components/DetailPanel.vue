@@ -48,17 +48,19 @@
 
     <div class="detail-body"
          :class="{ 'discuss-body': session && stage === 'discuss', 'drawer-open': feedbackOpen }">
-      <!-- 未配置项目 / 未选中需求 -->
-      <div v-if="!session" class="pending-hero">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-          <path d="M4 6h16M4 12h10M4 18h13"/>
-        </svg>
+      <!-- 未配置项目 / 未选中需求（FR-12：空状态插画，与 ui-demo EMPTY_STATES 一致） -->
+      <div v-if="!session" class="pending-hero" :class="S.config.root ? 'empty-no-session' : 'empty-no-project'">
+        <div class="empty-illustration" aria-hidden="true">
+          <span class="shape s1"></span><span class="shape s2"></span><span class="shape s3"></span>
+        </div>
         <template v-if="!S.config.root">
-          <p>请先配置项目根目录（点击左上角项目卡片）</p>
+          <p class="empty-title">未配置项目</p>
+          <p class="empty-desc">点击左上角项目卡片，配置项目根路径后即可开始需求讨论。</p>
           <button class="btn-primary" @click="S.configOpen = true">配置项目</button>
         </template>
         <template v-else>
-          <p>从左侧选择一个需求，或新建一个需求开始引导式讨论</p>
+          <p class="empty-title">暂无需求</p>
+          <p class="empty-desc">点击右上角「+」新建需求，开始引导式需求讨论。</p>
           <p class="hint">按 {{ GUIDE_STEPS.length }} 步引导把需求聊清楚 · AI 自动沉淀结构化画像</p>
           <button class="btn-primary" @click="createRequirement()">+ 新建需求</button>
         </template>

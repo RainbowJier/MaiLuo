@@ -82,14 +82,11 @@ function createWindow() {
     height,
     minWidth: 980,
     minHeight: 640,
-    titleBarStyle: 'hidden',
-    titleBarOverlay: {
-      color: '#FAF9F5',
-      symbolColor: '#1F1E1D',
-      height: 32
-    },
-    backgroundColor: '#FAF9F5',
+    // 标题与窗口按钮由页面一起绘制，参与同一张主题动画快照。
+    // 无边框窗口仍保留系统拖拽、缩放和窗口操作。
+    frame: false,
     title: 'MaiLuo',
+    backgroundColor: '#FAF9F5',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.mjs'),
       contextIsolation: true,
@@ -98,6 +95,11 @@ function createWindow() {
     }
   });
   const wc = win.webContents;
+  const sendWindowState = () => {
+    if (!wc.isDestroyed()) wc.send('window:state', { maximized: win.isMaximized() });
+  };
+  win.on('maximize', sendWindowState);
+  win.on('unmaximize', sendWindowState);
   wc.on('console-message', (_e, level, message, line, sourceId) =>
     debugLog(`console(${level}) ${message} @ ${sourceId}:${line}`));
   wc.on('preload-error', (_e, p, err) => debugLog(`preload-error ${p}: ${err?.stack || err}`));

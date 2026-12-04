@@ -690,7 +690,13 @@ async function testBootTerminalAndLayout(record) {
   assert(boot.collapsed && boot.height <= 45, 'terminal drawer must start collapsed', boot);
   await shot('01a-terminal-collapsed');
   await click('.td-head');
-  await sleep(150);
+  // 终端抽屉展开动画 420ms：等高度稳定在 300px 再量布局（旧版 sleep(150) 会量到动画中途）。
+  await waitFor(async () => evalJs(`(() => {
+    const el = document.querySelector('.terminal-drawer');
+    if (!el) return null;
+    const h = el.getBoundingClientRect().height;
+    return Math.abs(h - 300) < 2 ? { h } : null;
+  })()`), 'terminal drawer expands to 300px', 4000);
 
   const layout = await evalJs(`(() => {
     const rect = (sel) => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -739,18 +745,18 @@ async function testRequirementCrud(record) {
   await key('Enter');
   await waitFor(async () => (await names()).length === 2, 'two requirement rows');
 
-  await dblclick('.req-item.active .req-name');
+  await dblclick('.req-card.active .req-name');
   await waitFor(async () => evalJs(`!!document.querySelector('.g-rename')`), 'rename input via double click');
   await selectAll();
   await typeText('回归-需求B-改');
   await key('Enter');
   await waitFor(async () => (await names()).includes('回归-需求B-改'), 'renamed requirement B');
 
-  await click('.req-item', { text: '回归-需求A' });
+  await click('.req-card', { text: '回归-需求A' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('回归-需求A'), 'select requirement A');
-  await click('.req-item', { text: '回归-需求B-改' });
+  await click('.req-card', { text: '回归-需求B-改' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('回归-需求B-改'), 'select requirement B');
-  await click('.req-item.active button[title="删除需求"]');
+  await click('.req-card.active button[title="删除需求"]');
   await waitFor(async () => (await names()).length === 1, 'delete requirement B');
   const persisted = await waitPersisted((data) => data.sessions?.length === 1, 'persisted single requirement');
   assert(persisted.sessions[0].name === '回归-需求A', 'unexpected persisted requirement name', persisted.sessions[0]);
@@ -827,6 +833,8 @@ async function testFeedbackDrawerMotion(record) {
     for (const preference of ['reduce', 'no-preference']) {
       const reduced = await rpc.call('motion-preference', { value: preference });
       assert(reduced === (preference === 'reduce'), 'fixture must apply the requested motion preference', { preference, reduced });
+      // 主题切换的 View Transition 会捕获全局动画；等它完全结束再驱动抽屉，避免遮罩抢占过渡帧。
+      if (preference === 'reduce') await sleep(300);
       const before = (await pendingRequests('inject')).length;
       await clickSubmit();
       const req = await waitNewPending('inject', before);
@@ -1121,7 +1129,7 @@ async function testStaleCrossSessionDiscussion(record) {
   await clickSubmit();
   const canceled = await waitNewPending('inject', 0);
   assert(canceled.sessionId === a.claudeId, 'discussion request was not bound to session A', { canceled });
-  await click('.req-item', { text: '会话B' });
+  await click('.req-card', { text: '会话B' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('会话B'), 'switch to session B');
   const cancellation = (await getState()).calls.find((c) => c.channel === 'terminal:cancel' && c.payload.requestId === canceled.requestId);
   assert(cancellation, 'switching must cancel the exact pending request');
@@ -1136,7 +1144,7 @@ async function testStaleCrossSessionDiscussion(record) {
   const sb = persistedB.sessions.find((x) => x.id === 2);
   assert(String(sb.guide?.goal || '') === '' && !sb.replies?.goal, 'session A result must not mutate B', sb);
 
-  await click('.req-item', { text: '会话A' });
+  await click('.req-card', { text: '会话A' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('会话A'), 'switch back to session A');
   await click('.iv-feedback-chip');
   await waitFeedback('仅A可见的已完成回复');
@@ -1158,7 +1166,7 @@ async function testStaleCrossSessionAnalysis(record) {
   await clickDigest();
   const req = await waitNewPending('analyze', 0);
   assert(req.sessionId === a.claudeId && req.stage === 'digest', 'digest analysis should be bound to session A', { req });
-  await click('.req-item', { text: '分析会话B' });
+  await click('.req-card', { text: '分析会话B' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('分析会话B'), 'switch to analysis session B');
   await rpc.call('event', { event: {
     type: 'analysis', stage: 'digest', sessionId: a.claudeId, requestId: req.requestId,
@@ -1166,7 +1174,7 @@ async function testStaleCrossSessionAnalysis(record) {
   } });
   await sleep(450);
   assert(!(await bodyText()).includes('已取消的A端目标'), 'stale analysis result must not render in B');
-  await click('.req-item', { text: '分析会话A' });
+  await click('.req-card', { text: '分析会话A' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('分析会话A'), 'switch back to analysis A');
   assert(!(await bodyText()).includes('已取消的A端目标'), 'canceled analysis must not mutate its original session either');
   await waitFor(() => digestEnabled(), 'digest is retryable');
@@ -1208,14 +1216,252 @@ async function testDigestEmptyArraysClear(record) {
   await shot('11-digest-clears-arrays');
 }
 
+async function testThemeGradient(record) {
+  await resetScenario([makeSession(1, '主题渐变')]);
+  assert(await evalJs(`typeof document.startViewTransition === 'function'`),
+    'Electron must support theme view transitions');
+  try {
+    // 本机开启减少动态效果；两种偏好都应保留用户明确要求的主题铺开效果。
+    for (const preference of ['no-preference', 'reduce']) {
+      await rpc.call('motion-preference', { value: preference });
+      for (const mode of ['dark', 'light']) {
+        await evalJs(`(() => {
+          const probe = window.__themeMotionProbe = { frames: [], ticks: 0, gaps: [], done: false };
+          const start = performance.now();
+          let lastTick = -1;
+          function sample(now) {
+            probe.ticks++;
+            const t = now - start;
+            if (lastTick >= 0 && t - lastTick > 80) probe.gaps.push({ from: lastTick, to: t });
+            lastTick = t;
+            const animation = document.getAnimations().find(a => a.animationName === 'themeReveal');
+            if (animation) {
+              const style = getComputedStyle(document.documentElement, '::view-transition-new(root)');
+              probe.frames.push({ time: t, found: true, progress: animation.effect.getComputedTiming().progress,
+                maskPosition: style.maskPosition, maskImage: style.maskImage, duration: style.animationDuration });
+            }
+            if (t < 1200) requestAnimationFrame(sample);
+            else probe.done = true;
+          }
+          requestAnimationFrame(sample);
+          return true;
+        })()`);
+        await click('.theme-toggle');
+        const probe = await waitFor(() => evalJs(`window.__themeMotionProbe?.done ? window.__themeMotionProbe : null`),
+          `${preference}-${mode} theme capture`, 5000);
+        const state = await evalJs(`(() => ({
+          mode: document.documentElement.dataset.theme, saved: localStorage.getItem('mailuo.theme'),
+          transitioning: document.documentElement.classList.contains('theme-transition'),
+          background: getComputedStyle(document.querySelector('.app-shell')).backgroundImage,
+          sidebar: getComputedStyle(document.querySelector('.sidebar')).backgroundColor,
+          panel: getComputedStyle(document.querySelector('.detail-panel')).backgroundColor
+        }))()`);
+        const controls = await evalJs(`(() => {
+          const el = document.querySelector('.window-controls');
+          return el ? { color: getComputedStyle(el).color,
+            buttons: el.querySelectorAll('button').length,
+            background: getComputedStyle(el.closest('.title-bar')).backgroundColor } : null;
+        })()`);
+        writeJson(path.join(TEST_DIR, `theme-${preference}-${mode}.json`), { ...probe, state, controls });
+        const moving = probe.frames.filter(f => f.progress > 0.02 && f.progress < 0.98);
+        const positions = new Set(moving.map(f => f.maskPosition));
+        assert(positions.size >= 10 && moving.at(-1).time - moving[0].time >= 300,
+          `${preference}-${mode}: theme must reveal gradually, not flash`,
+          { frames: probe.frames, ticks: probe.ticks, gaps: probe.gaps });
+        assert(controls?.buttons === 3 && (mode === 'dark'
+          ? controls.background === 'rgb(26, 25, 23)' && controls.color === 'rgb(241, 238, 230)'
+          : controls.background === 'rgb(250, 249, 245)' && controls.color === 'rgb(31, 30, 29)'),
+          `${preference}-${mode}: window control buttons must follow the theme color`, controls);
+        const first = probe.frames[0].maskPosition.split(' ').map(parseFloat);
+        const last = probe.frames.at(-1).maskPosition.split(' ').map(parseFloat);
+        assert(first[0] > last[0] + 80 && last[1] > first[1] + 80,
+          `${preference}-${mode}: mask must travel from bottom left toward top right`, { first, last });
+        assert(state.mode === mode && state.saved === mode && !state.transitioning,
+          'theme must finish, persist, and release its transition state', state);
+        if (mode === 'dark') {
+          assert(state.background.includes('to right top') && state.sidebar === 'rgba(0, 0, 0, 0)'
+            && state.panel === 'rgba(0, 0, 0, 0)', 'dark gradient must show through the whole workspace', state);
+          await shot(`theme-${preference}-dark`);
+        }
+        record.notes.push(`${preference}-${mode}: ${positions.size} intermediate mask positions`);
+      }
+    }
+    await rpc.call('reload', {}, 30000);
+    await waitRenderer();
+    assert(await evalJs(`document.documentElement.dataset.theme === 'light'
+      && !document.documentElement.classList.contains('theme-transition')`),
+      'startup must restore the saved theme without replaying the transition');
+  } finally {
+    await rpc.call('motion-preference', { value: null });
+  }
+}
+
+async function testTitlebarThemeMotion(record) {
+  await evalJs(`localStorage.setItem('mailuo.theme', 'light')`);
+  await resetScenario([makeSession(1, '标题栏主题动画')]);
+  const light = [250, 249, 245];
+  const dark = [26, 25, 23];
+  const distance = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  try {
+    for (const preference of ['no-preference', 'reduce']) {
+      await rpc.call('motion-preference', { value: preference });
+      for (const mode of ['dark', 'light']) {
+        // 冻结真实 toggleTheme 创建的动画，捕捉同一张快照的起点、中途、终点。
+        await evalJs(`(() => {
+          const original = document.startViewTransition.bind(document);
+          window.__restoreViewTransition = () => { document.startViewTransition = original; };
+          window.__titlebarReady = false;
+          document.startViewTransition = (...args) => {
+            const transition = original(...args);
+            transition.ready.then(() => {
+              const animation = document.getAnimations().find(a => a.animationName === 'themeReveal');
+              animation.pause();
+              animation.currentTime = 0;
+              window.__titlebarReady = true;
+            });
+            return transition;
+          };
+          return true;
+        })()`);
+        await click('.theme-toggle');
+        await waitFor(() => evalJs(`window.__titlebarReady`), 'titlebar theme snapshot ready');
+        const frames = await rpc.call('theme-titlebar-frames', { label: `${preference}-${mode}` });
+        writeJson(path.join(TEST_DIR, `titlebar-${preference}-${mode}.json`), frames);
+        const from = mode === 'dark' ? light : dark;
+        const to = mode === 'dark' ? dark : light;
+        assert(distance(frames[0].rgb, from) < 5,
+          `${preference}-${mode}: buttons must retain the old theme at animation start`, frames);
+        assert(distance(frames.at(-1).rgb, to) < 5,
+          `${preference}-${mode}: buttons must reach the new theme with the page`, frames);
+        assert(frames.slice(1, -1).some(f => distance(f.rgb, from) > 8 && distance(f.rgb, to) > 8),
+          `${preference}-${mode}: buttons must be revealed through intermediate colors`, frames);
+        await waitFor(() => evalJs(`!document.documentElement.classList.contains('theme-transition')`), 'titlebar animation finishes');
+        await evalJs(`window.__restoreViewTransition()`);
+        record.notes.push(`${preference}-${mode}: titlebar pixels ${frames.map(f => `${f.progress}:${f.rgb.join(',')}`).join(' / ')}`);
+      }
+    }
+  } finally {
+    await evalJs(`(() => {
+      window.__restoreViewTransition?.();
+      document.getAnimations().find(a => a.animationName === 'themeReveal')?.finish();
+      return true;
+    })()`);
+    await rpc.call('motion-preference', { value: null });
+  }
+}
+
+async function testWindowControls(record) {
+  await resetScenario([makeSession(1, '窗口按钮')]);
+  const layout = await evalJs(`(() => {
+    const title = document.querySelector('.title-bar');
+    const buttons = [...title.querySelectorAll('.window-control')];
+    return { title: title.innerText, drag: getComputedStyle(title).webkitAppRegion,
+      controls: buttons.map(el => ({ label: el.getAttribute('aria-label'),
+        drag: getComputedStyle(el).webkitAppRegion, height: el.getBoundingClientRect().height })) };
+  })()`);
+  assert(layout.title.includes('MaiLuo') && layout.drag === 'drag' && layout.controls.length === 3
+    && layout.controls.every(b => b.drag === 'no-drag' && b.height === 32),
+    'title stays visible and draggable; controls stay clickable', layout);
+  try {
+    await click('.window-control[aria-label="最大化"]');
+    await waitFor(async () => (await rpc.call('window-state')).maximized
+      && await evalJs(`!!document.querySelector('.window-control[aria-label="还原"]')`), 'maximize and restore icon');
+    await rpc.call('reload');
+    await waitRenderer();
+    await waitFor(() => evalJs(`!!document.querySelector('.window-control[aria-label="还原"]')`), 'reload restores maximized state');
+    await click('.window-control[aria-label="还原"]');
+    await waitFor(async () => !(await rpc.call('window-state')).maximized
+      && await evalJs(`!!document.querySelector('.window-control[aria-label="最大化"]')`), 'restore and maximize icon');
+    await click('.window-control[aria-label="最大化"]');
+    await waitFor(async () => (await rpc.call('window-state')).maximized, 'maximize again');
+    await rpc.call('restore-window');
+    await waitFor(() => evalJs(`!!document.querySelector('.window-control[aria-label="最大化"]')`), 'system restore updates icon');
+    await click('.window-control[aria-label="最小化"]');
+    await waitFor(async () => (await rpc.call('window-state')).minimized, 'minimize actual fixture window');
+  } finally {
+    await rpc.call('restore-window');
+  }
+  await click('.window-control[aria-label="关闭"]');
+  const state = await getState();
+  assert(state.calls.some(c => c.channel === 'window:close'), 'close button reaches main through preload IPC');
+  record.notes.push('Real minimize/maximize/restore and state events passed; close IPC recorded without ending fixture.');
+  await shot('titlebar-window-controls');
+}
+
+async function testTerminalDrawerMotion(record) {
+  await resetScenario([makeSession(1, '终端开合动效')]);
+  const originalPreference = await evalJs(`matchMedia('(prefers-reduced-motion: reduce)').matches`);
+  const captures = [];
+  try {
+    for (const preference of ['no-preference', 'reduce']) {
+      await rpc.call('motion-preference', { value: preference });
+      for (const opening of [true, false]) {
+        const label = `${preference}-${opening ? 'expand' : 'collapse'}`;
+        await evalJs(`(() => {
+          const drawer = document.querySelector('.terminal-drawer');
+          const terminal = document.querySelector('.xterm');
+          const probe = window.__terminalMotionProbe = { frames: [], done: false,
+            reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches };
+          const start = performance.now();
+          function sample(now) {
+            const style = getComputedStyle(drawer);
+            const rect = drawer.getBoundingClientRect();
+            const screen = document.querySelector('.xterm-screen')?.getBoundingClientRect();
+            probe.frames.push({ time: now - start, height: rect.height, top: rect.top,
+              bottom: rect.bottom, duration: style.transitionDuration,
+              terminalSame: terminal === document.querySelector('.xterm'),
+              screenHeight: screen?.height || 0 });
+            if (now - start < 900) requestAnimationFrame(sample);
+            else probe.done = true;
+          }
+          requestAnimationFrame(sample);
+          return true;
+        })()`);
+        // Exercise both controls: header expands; toolbar collapses.
+        await click(opening ? '.td-head' : '.detail-actions .btn-icon[title="终端抽屉"]');
+        const probe = await waitFor(() => evalJs(`window.__terminalMotionProbe?.done ? window.__terminalMotionProbe : null`),
+          `${label} terminal frame capture`, 5000);
+        writeJson(path.join(TEST_DIR, `${slugify(currentTest.name)}-${label}-motion.json`), probe);
+        const middle = probe.frames.filter(f => f.height > 45 && f.height < 295);
+        const details = { label, originalPreference, reducedMotion: probe.reducedMotion,
+          frames: probe.frames.length, duration: probe.frames.at(-1).duration,
+          intermediateHeights: new Set(middle.map(f => Math.round(f.height))).size,
+          middleDuration: middle.length ? middle.at(-1).time - middle[0].time : 0,
+          minHeight: Math.min(...probe.frames.map(f => f.height)),
+          maxHeight: Math.max(...probe.frames.map(f => f.height)),
+          finalHeight: probe.frames.at(-1).height };
+        captures.push({ details, frames: probe.frames, opening });
+        record.notes.push(`terminal motion ${JSON.stringify(details)}`);
+      }
+    }
+  } finally {
+    await rpc.call('motion-preference', { value: null });
+  }
+  for (const { details, frames, opening } of captures) {
+    assert(details.intermediateHeights >= 6 && details.middleDuration >= 150,
+      `${details.label}: terminal must slide through multiple heights, not flash`, details);
+    assert(Math.abs(details.finalHeight - (opening ? 300 : 40)) < 2,
+      `${details.label}: terminal must reach its intended height`, details);
+    assert(details.minHeight >= 39 && details.maxHeight <= 301,
+      `${details.label}: height motion must not overshoot`, details);
+    assert(frames.every(f => f.terminalSame && f.screenHeight > 80),
+      `${details.label}: terminal must remain mounted and usable throughout motion`, details);
+    assert(Math.max(...frames.map(f => f.screenHeight)) - Math.min(...frames.map(f => f.screenHeight)) < 2,
+      `${details.label}: terminal content must keep its size throughout motion`, details);
+    assert(Math.max(...frames.map(f => f.bottom)) - Math.min(...frames.map(f => f.bottom)) < 2,
+      `${details.label}: terminal bottom must remain anchored`, details);
+  }
+}
+
 async function testDrawerDragCollapseResize(record) {
   await resetScenario([makeSession(1, '抽屉布局')]);
   const initialCollapsed = await evalJs(`document.querySelector('.terminal-drawer').classList.contains('collapsed')`);
   assert(initialCollapsed, 'drawer should default to collapsed');
 
-  // 先展开，再验证拖动与手动折叠。
+  // 等待实际高度就位，再验证拖动与手动折叠。
   await click('.td-head');
-  await sleep(200);
+  await waitFor(() => evalJs(`Math.abs(document.querySelector('.terminal-drawer').getBoundingClientRect().height - 300) < 1`),
+    'terminal expansion settles');
   const before = await evalJs(`(() => {
     const rect = (sel) => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { width: Math.round(r.width), height: Math.round(r.height), top: Math.round(r.top) }; };
     return { drawer: rect('.terminal-drawer'), body: rect('.td-body'), xterm: rect('.xterm-screen') };
@@ -1228,7 +1474,8 @@ async function testDrawerDragCollapseResize(record) {
   assert(dragged.height > before.drawer.height + 40, 'dragging the resize bar up should increase the drawer height', { before, dragged });
 
   await click('.td-head');
-  await sleep(400);
+  await waitFor(() => evalJs(`Math.abs(document.querySelector('.terminal-drawer').getBoundingClientRect().height - 40) < 1`),
+    'terminal collapse settles');
   const collapsed = await evalJs(`(() => {
     const drawer = document.querySelector('.terminal-drawer');
     const d = drawer.getBoundingClientRect();
@@ -1244,8 +1491,8 @@ async function testDrawerDragCollapseResize(record) {
     };
   })()`);
   assert(collapsed.collapsed, 'drawer did not enter the collapsed state', collapsed);
-  assert(collapsed.drawerHeight <= 45, 'collapsed drawer should be ~38px tall', collapsed);
-  assert(collapsed.bodyHeight >= 200, 'collapsed drawer must keep the terminal body laid out (min-height 260)', collapsed);
+  assert(collapsed.drawerHeight <= 45, 'collapsed drawer should be ~40px tall', collapsed);
+  assert(collapsed.bodyHeight >= 200, 'collapsed drawer must keep the terminal body laid out at its target height', collapsed);
   assert(collapsed.xterm && collapsed.xterm.width > 200 && collapsed.xterm.height > 80, 'xterm must keep a real size while collapsed', collapsed);
   const resizeState1 = await getState();
   const resizes1 = resizeState1.calls.filter((c) => c.channel === 'terminal:resize');
@@ -1477,6 +1724,10 @@ const tests = [
   ['08-stale-cross-session-discussion', testStaleCrossSessionDiscussion],
   ['09-stale-cross-session-analysis', testStaleCrossSessionAnalysis],
   ['10-digest-empty-arrays-clear', testDigestEmptyArraysClear],
+  ['11-theme-gradient', testThemeGradient],
+  ['11-titlebar-theme-motion', testTitlebarThemeMotion],
+  ['11-titlebar-window-controls', testWindowControls],
+  ['11-terminal-drawer-motion', testTerminalDrawerMotion],
   ['11-drawer-drag-collapse-resize', testDrawerDragCollapseResize],
   ['12-sidebar-physical-collapse', testSidebarPhysicalCollapse],
   ['13-persistence-reload-drafts', testPersistenceReloadDrafts],

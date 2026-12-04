@@ -17,6 +17,11 @@
       <span v-if="stale" class="iv-feedback-stale">草稿已修改</span>
       <span v-if="ignoredCount" class="fd-ignored">已忽略 {{ ignoredCount }} 条</span>
     </div>
+    <!-- 确认进度（对齐 UI 图 FR-15）：已追加到草稿的待确认项占比 -->
+    <div v-if="pendingTotal" class="fd-progress">
+      <div class="fd-progress-track"><div class="fd-progress-fill" :style="{ width: progressPct + '%' }"></div></div>
+      <span class="fd-progress-label">已确认 {{ confirmedCount }} / {{ pendingTotal }}</span>
+    </div>
 
     <div ref="bodyEl" class="fd-body">
       <template v-if="parsed.structured">
@@ -63,9 +68,10 @@
         </div>
       </div>
 
-      <p v-if="S.analyzing && session.runningGuideKey === activeKey" class="iv-waiting" role="status">
-        正在等待这一步的 AI 回复…
-      </p>
+      <div v-if="S.analyzing && session.runningGuideKey === activeKey" class="sk-card iv-skeleton" role="status" aria-label="正在等待这一步的 AI 回复">
+        <div class="sk-line w95"></div><div class="sk-line w75"></div><div class="sk-line w55"></div>
+        <span class="sk-caption">Claude 正在思考…</span>
+      </div>
     </div>
 
     <footer class="fd-foot">
@@ -125,6 +131,10 @@ const canSend = item => {
   return !!value && value !== recordedAnswer(item);
 };
 const legacyLines = computed(() => parsed.value.lines.filter(l => l.text));
+/** 确认进度：分母 = 当前可见待确认项 + 已在草稿中找到答案的项；分子 = 已找到答案的项。仅用于 UI 展示。 */
+const confirmedCount = computed(() => Object.keys(recorded.value).length);
+const pendingTotal = computed(() => pending.value.length);
+const progressPct = computed(() => pendingTotal.value ? Math.round(confirmedCount.value / pendingTotal.value * 100) : 0);
 const ignoredCount = computed(() => (Array.isArray(reply.value?.ignored) ? reply.value.ignored.length : 0));
 const stale = computed(() =>
   !!reply.value && reply.value.answer !== String(session.value?.guide?.[activeKey.value] || '').trim());

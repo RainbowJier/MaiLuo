@@ -240,10 +240,15 @@ ipcMain.handle('terminal:cancel', async (_e, payload = {}) => {
   return { ok: true };
 });
 
-ipcMain.handle('window:minimize', async () => true);
-ipcMain.handle('window:maximize', async () => true);
-ipcMain.handle('window:close', async () => true);
-ipcMain.handle('window:isMaximized', async () => false);
+// 实际操作隔离测试窗口；关闭只记录请求，避免结束整个回归进程。
+ipcMain.handle('window:minimize', () => { record('window:minimize', {}); win.minimize(); return true; });
+ipcMain.handle('window:maximize', () => {
+  record('window:maximize', {});
+  win.isMaximized() ? win.unmaximize() : win.maximize();
+  return true;
+});
+ipcMain.handle('window:close', () => { record('window:close', {}); return true; });
+ipcMain.handle('window:isMaximized', () => win.isMaximized());
 
 /* ------------------------------------------------------------------ */
 /* Native interaction helpers                                          */
@@ -493,6 +498,49 @@ async function handle(cmd) {
       await loaded;
       return true;
     }
+    case 'window-state':
+      return { maximized: win.isMaximized(), minimized: win.isMinimized(), bounds: win.getBounds() };
+    case 'restore-window':
+      win.restore();
+      win.show();
+      win.focus();
+      return true;
+    case 'theme-titlebar-frames': {
+      // 暂停同一个根快照动画取样，直接验证按钮区域的合成像素而非只看最终 CSS 色值。
+      const points = [0, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.8, 1];
+      const captures = [];
+      for (const progress of points) {
+        await win.webContents.executeJavaScript(`(() => {
+          const animation = document.getAnimations().find(a => a.animationName === 'themeReveal');
+          if (!animation) throw new Error('themeReveal animation missing');
+          animation.pause();
+          animation.currentTime = animation.effect.getTiming().duration * ${progress};
+          return true;
+        })()`);
+        await sleep(50);
+        const image = await win.webContents.capturePage();
+        const size = image.getSize();
+        const viewport = win.getContentBounds();
+        const rect = await win.webContents.executeJavaScript(`(() => {
+          const r = document.querySelector('.window-controls').getBoundingClientRect();
+          return { left: r.left, top: r.top, width: r.width, height: r.height };
+        })()`);
+        const x = Math.round((rect.left + 6) * size.width / viewport.width);
+        const y = Math.round((rect.top + 6) * size.height / viewport.height);
+        const bitmap = image.getBitmap();
+        const offset = (y * size.width + x) * 4;
+        const rgb = [bitmap[offset + 2], bitmap[offset + 1], bitmap[offset]];
+        const label = String(cmd.label || 'theme').replace(/[^a-z0-9-]/gi, '-');
+        const file = path.join(SHOT_DIR, `${label}-titlebar-${Math.round(progress * 100)}.png`);
+        fs.writeFileSync(file, image.toPNG());
+        captures.push({ progress, rgb, file });
+      }
+      await win.webContents.executeJavaScript(`(() => {
+        document.getAnimations().find(a => a.animationName === 'themeReveal')?.finish();
+        return true;
+      })()`);
+      return captures;
+    }
     case 'reset': {
       clearTimeout(autoDataTimer);
       terminal = null;
@@ -595,8 +643,7 @@ async function createWindow() {
     minHeight: 640,
     show: false,
     title: 'MaiLuo UI Regression',
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#FAF9F5', symbolColor: '#1F1E1D', height: 32 },
+    frame: false,
     backgroundColor: '#FAF9F5',
     webPreferences: {
       preload,
@@ -609,6 +656,11 @@ async function createWindow() {
   });
   win.setMenu(null);
   const wc = win.webContents;
+  const sendWindowState = () => {
+    if (!wc.isDestroyed()) wc.send('window:state', { maximized: win.isMaximized() });
+  };
+  win.on('maximize', sendWindowState);
+  win.on('unmaximize', sendWindowState);
   wc.on('console-message', (_e, level, message, line, sourceId) => log(`console(${level}) ${message} @ ${sourceId}:${line}`));
   wc.on('preload-error', (_e, p, err) => log(`preload-error ${p}: ${err?.stack || err}`));
   wc.on('did-fail-load', (_e, code, desc, url) => log(`did-fail-load ${code} ${desc} ${url}`));

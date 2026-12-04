@@ -15,7 +15,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { S, activeSession, setTerminalState, recoverTerminalRequest } from '../store.js';
+import { S, activeSession, setTerminalState, recoverTerminalRequest, setContextUsage } from '../store.js';
 
 const hostEl = ref(null);
 const alive = ref(false);
@@ -59,6 +59,7 @@ async function start(s = session()) {
     await recoverTerminalRequest(s.claudeId, result.busy);
     if (seq !== startSeq || !term) return;
     alive.value = true;
+    setContextUsage(result.usage || null);   // 续聊历史会话时立即恢复用量显示
     // 复用的 PTY 不一定再输出启动消息，不能依赖下一次 data 才恢复可发送状态。
     if (result.restarted === false) setTerminalState({ alive: true, error: '' });
   } catch (e) {

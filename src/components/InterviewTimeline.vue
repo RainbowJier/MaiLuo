@@ -20,7 +20,7 @@
     <div class="iv-list">
       <section v-for="(st, i) in GUIDE_STEPS" :key="st.key" class="iv-card"
                :style="{ 'animation-delay': `${Math.min(i, 6) * 40}ms` }"
-               :class="{ active: i === curIdx, done: i !== curIdx && isDone(st.key), pending: i !== curIdx && !isDone(st.key), 'has-feedback': !!replyFor(st.key) }"
+               :class="[{ active: i === curIdx, done: i !== curIdx && isDone(st.key), pending: i !== curIdx && !isDone(st.key), 'has-feedback': !!replyFor(st.key) }, 'state-' + cardState(st.key, i)]"
                :role="i === curIdx ? undefined : 'button'"
                :tabindex="i === curIdx ? undefined : 0"
                :aria-label="i === curIdx ? undefined : `编辑${st.title}`"
@@ -33,48 +33,54 @@
           <span v-if="i === curIdx" class="iv-flag cur-flag">当前</span>
           <span v-else-if="isDone(st.key)" class="iv-edit">已填写 · 点击修改</span>
           <span v-else class="iv-pending-q">{{ st.question }}</span>
+          <span class="iv-state-pill" :class="'state-' + cardState(st.key, i)">{{ stateLabel(st.key, i) }}</span>
         </header>
 
         <template v-if="i === curIdx">
           <p class="iv-question">{{ st.question }}</p>
           <textarea v-model="guide[st.key]" class="iv-input" rows="5" :aria-label="st.title"
                     :placeholder="st.placeholder" @input="persistSessions()"></textarea>
-          <p class="iv-hint">草稿自动保存。点「问 AI」让 Claude 确认理解并指出缺口；等待期间可以继续填写。</p>
+          <p class="iv-hint">草稿自动保存。点「AI 提问」让 Claude 确认理解并指出缺口；等待期间可以继续填写。</p>
           <div class="iv-actions">
             <button class="btn-ghost" :disabled="curIdx === 0" @click.stop="gotoGuideStep(curIdx - 1)">← 上一步</button>
             <span class="iv-actions-spacer"></span>
             <button class="btn-ghost" :disabled="!isDone(st.key) || isLastStep" @click.stop="nextStep">下一步 →</button>
-            <button class="btn-primary" :disabled="!canRun || !isDone(st.key)"
-                    title="把这条回答发给 Claude，确认理解并指出缺口" @click.stop="submitStep">问 AI</button>
+            <button class="btn-primary btn-ask-ai" :disabled="!canRun || !isDone(st.key)"
+                    title="把这条回答发给 Claude，确认理解并指出缺口" @click.stop="submitStep">✦ AI 提问</button>
             <button class="btn-ghost" :disabled="!canAutoFill" :title="autoFillTitle" @click.stop="autoFillCurrent">
               ✨ AI 自动填充{{ curPending.length ? ` (${curPending.length})` : '' }}
             </button>
           </div>
         </template>
-        <p v-if="session.runningGuideKey === st.key && S.analyzing" class="iv-waiting" role="status">正在等待本问题的 AI 回复…</p>
+        <div v-if="session.runningGuideKey === st.key && S.analyzing" class="sk-card iv-skeleton" role="status" aria-label="正在等待本问题的 AI 回复">
+          <div class="sk-line w95"></div><div class="sk-line w80"></div><div class="sk-line w60"></div>
+          <span class="sk-caption">Claude 正在阅读这条回答并准备追问…</span>
+        </div>
 
-        <button v-if="replyFor(st.key)" type="button" class="iv-feedback-chip"
+        <footer v-if="replyFor(st.key)" class="iv-card-foot">
+          <button type="button" class="iv-feedback-chip"
                 :class="{ active: S.feedbackKey === st.key }"
                 :title="`在右侧查看「${st.title}」的 AI 回复`"
                 @click.stop="openFeedback(st.key)">
-          <span class="iv-feedback-label">AI 回复</span>
-          <span class="iv-feedback-meta">{{ summaryFor(st.key) }}</span>
-          <span v-if="replyIsStale(st.key)" class="iv-feedback-stale">草稿已修改</span>
-          <span class="iv-feedback-open">{{ S.feedbackKey === st.key ? '查看中' : '查看 →' }}</span>
-        </button>
+            <span class="iv-feedback-label">AI 回复</span>
+            <span class="iv-feedback-meta">{{ summaryFor(st.key) }}</span>
+            <span v-if="replyIsStale(st.key)" class="iv-feedback-stale">草稿已修改</span>
+            <span class="iv-feedback-open">{{ S.feedbackKey === st.key ? '查看中' : '查看 →' }}</span>
+          </button>
+        </footer>
       </section>
     </div>
 
-    <section v-if="hasProfile" class="iv-card profile">
-      <header class="iv-card-head">
+    <section v-if="hasProfile" class="iv-card profile" :class="{ in: profileRevealed }">
+      <header class="iv-card-head profile-head">
         <span class="iv-badge ai">AI</span>
         <strong class="iv-title">需求画像</strong>
-        <span class="iv-flag">AI 提炼 · 可随讨论更新</span>
+        <span class="iv-flag profile-flag">AI 提炼 · 可随讨论更新</span>
       </header>
       <dl class="iv-profile">
-        <template v-for="row in profileRows" :key="row.k">
+        <div v-for="row in profileRows" :key="row.k">
           <dt>{{ row.k }}</dt><dd>{{ row.v }}</dd>
-        </template>
+        </div>
       </dl>
       <div v-if="profile.acceptance.length" class="iv-sub">
         <span class="iv-sub-title">验收标准</span>
@@ -96,7 +102,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   S, activeSession, runStage, submitGuideStep, gotoGuideStep, nextGuideStep, persistSessions, cancelAnalysis,
   openFeedback, askAutoFillAll, askGuideDraft
@@ -112,6 +118,8 @@ const curIdx = computed(() => Math.max(0, Math.min(GUIDE_STEPS.length - 1, Numbe
 const isLastStep = computed(() => curIdx.value === GUIDE_STEPS.length - 1);
 const answeredCount = computed(() => GUIDE_STEPS.filter(st => isDone(st.key)).length);
 const openQuestions = computed(() => session.value?.openQuestions || []);
+/* 画像卡片进场动效（FR-16）：首次出现时以弹性缩放呈现 */
+const profileRevealed = ref(false);
 const busyLabel = computed(() => {
   if (session.value?.runningStage === 'digest') return '正在提炼画像…';
   const step = GUIDE_STEPS.find(st => st.key === session.value?.runningGuideKey);
@@ -122,6 +130,7 @@ const hasProfile = computed(() => {
   const p = profile.value;
   return !!(p.goal || p.background || p.scope || p.constraints || p.acceptance.length || openQuestions.value.length);
 });
+watch(hasProfile, (val) => { if (val) profileRevealed.value = true; }, { immediate: true });
 const profileRows = computed(() => {
   const p = profile.value;
   return [
@@ -135,6 +144,20 @@ const canRun = computed(() => {
 });
 function isDone(key) { return !!String(guide.value[key] || '').trim(); }
 function replyFor(key) { return session.value?.replies?.[key]; }
+/** 四态卡片状态（对齐 UI 图）：填写中 > 待确认反馈 > 已完成 > 未开始 */
+function cardState(key, i) {
+  if (i === curIdx.value) return 'filling';
+  const reply = replyFor(key);
+  if (reply) {
+    const pending = visibleFeedbackItems(pendingFeedbackItems(parseFeedback(reply.text || '')), reply.ignored);
+    if (pending.length) return 'feedback';
+  }
+  return isDone(key) ? 'done' : 'notstarted';
+}
+function stateLabel(key, i) {
+  const s = cardState(key, i);
+  return s === 'filling' ? '填写中' : s === 'feedback' ? '待确认' : s === 'done' ? '已完成' : '未开始';
+}
 function replyIsStale(key) { return replyFor(key)?.answer !== String(guide.value[key] || '').trim(); }
 function navigateCard(event, i) {
   if (i === curIdx.value || event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return;

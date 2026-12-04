@@ -38,6 +38,7 @@ export const S = reactive({
   terminalHeight: 300,      // 终端抽屉高度（px）
   terminalFocusNonce: 0,
   terminal: { alive: false, error: '' },
+  contextUsage: null,       // 当前终端会话的上下文用量（token）：{ contextTokens, inputTokens, cacheReadTokens, cacheCreationTokens, outputTokens, model, sessionId }
   layouts: {},              // "<claudeId>|bizFlow" 或 "<claudeId>|apiFlow|<fn>" -> { nodeName: {x,y} }
   layoutDirty: false,
   layoutHasSaved: false,
@@ -52,6 +53,9 @@ export const currentFunctions = () => currentApiFlow()?.functions || [];
 export const currentTasks = () => activeSession()?.stages?.tasks?.data || null;
 export const currentImplement = () => activeSession()?.stages?.implement?.data || null;
 export const setTerminalState = (state) => { Object.assign(S.terminal, state); };
+
+/** 终端切到另一个会话时，用量条跟随重置（新会话的回填值由 terminal:usage 事件带过来）。 */
+export function setContextUsage(usage) { S.contextUsage = usage || null; }
 
 export const stats = computed(() => {
   const fns = currentFunctions();
@@ -186,6 +190,11 @@ function wireEvents() {
     const op = pendingRequests.get(event.requestId);
     if (!s || !ownsRequest(op) || op.session !== s) return;
     const active = s.id === S.activeId;
+    if (event.type === 'usage') {
+      // 用量只跟随终端正在跑的会话，与请求跟踪无关；切换需求后迟到的旧事件不覆盖新会话的用量。
+      if (activeSession()?.claudeId === event.sessionId) S.contextUsage = event.usage || null;
+      return;
+    }
     if (event.type === 'hint') { if (active) showToast(event.text, 9000); return; }
     if (event.type !== (op.stage === 'discuss' ? 'discussion' : 'analysis')) return;
     if (event.type === 'analysis' && event.stage !== op.stage) return;

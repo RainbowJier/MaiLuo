@@ -1,0 +1,222 @@
+<!--
+  MaiLuo v1.1 UI 升级 · 方案 C：卡片化圆润风（静态设计演示稿）
+  ============================================================
+  仅供视觉/交互方向评审使用，纯前端 HTML+CSS+原生 JS，无需构建工具，可直接双击在浏览器打开。
+  不修改 v1.0 任何已有文件；本文件与同目录 ui-demo.css / ui-demo.js 均为新建文件。
+
+  设计取向（方案 C）：
+    - 全面加大圆角：控件 14px / 面板 18px / 卡片 20px（对应 v1.0 的 8/10/12px 三级令牌直接放大）。
+    - 阴影更柔和但更有层次：soft / panel / float 三级多层投影，营造“漂浮卡片”感，弱化硬边框。
+    - 每个功能区块都用独立卡片包裹，卡片间留出明显间距（12~16px），弱化 v1.0 偏“工具软件”的描边风格。
+    - 浅色 / 深色两套设计令牌，深色模式下卡片用略浮起的深灰卡片 + 柔和阴影延续“卡片感”。
+
+  与 REQUIREMENTS.md（v1.1）FR 对照：
+    FR-1 /FR-3   → ui-demo.css :root 设计令牌（颜色/圆角/阴影/动效）+ 卡片/输入框/弹窗统一样式
+    FR-2         → ui-demo.css 按钮体系 .btn-primary/.btn-ghost/.btn-secondary/.btn-icon/.btn-icon-small
+    FR-4 /FR-5   → 顶部演示控制条「浅色/深色」主题开关（.theme-toggle），ui-demo.js 用 localStorage 持久化
+    FR-6         → 深色模式下的终端面板示例（.term-preview），配色随主题令牌切换
+    FR-7 /FR-8   → 「骨架屏演示」按钮触发 .skeleton 系列占位块，圆角与真实内容一致
+    FR-9~FR-11   → 顶部演示控制条 4 个 Toast 按钮 + 右下角堆叠展示（.toast-stack）
+    FR-12 /FR-13 → 「空状态演示」下拉切换 3 种空状态插画（圆润几何图形拼接，.empty-illustration）
+    FR-14        → 需求讨论时间线 .iv-card 四态样式（未开始/填写中/已完成/有待确认反馈）
+    FR-15        → AI 回复抽屉 .feedback-drawer 展开/收起弹性缓动 + 进度提示 + 按钮即时反馈态
+    FR-16        → 画像提炼结果卡片 .profile-card 进场弹性缩放动效
+    FR-17        → 本稿只做展示/交互层演示，不涉及真实业务数据与接口调用（数据均为前端内置静态样例）
+
+  不确定细节的默认取值（专业判断，均已在对应代码处加注释）：
+    - 主题切换入口放在顶部演示控制条（真实产品可按 REQUIREMENTS.md 开放问题 1 挪到侧边栏底部），因为
+      这是独立演示稿，没有真实侧边栏「最终位置」语境，顶部更易被评审者立刻看到效果。
+    - 空状态插画采用「扩展现有线性图标风格」路线（圆润几何图形组合），而非定制矢量插画，
+      对应 REQUIREMENTS.md 开放问题 2 的较低成本选项，便于后续迭代替换。
+    - 骨架屏在 AI 回复等待场景中搭配阶段性文案（如“正在理解草稿…”“正在生成结构化回复…”），
+      呼应开放问题 3，用于降低等待焦虑，也便于在演示稿里直观看到骨架屏节奏。
+-->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MaiLuo v1.1 · 方案 C：卡片化圆润风</title>
+<link rel="stylesheet" href="ui-demo.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ============ 演示控制条（非真实产品 UI，仅用于本演示稿集中触发各交互点）============ -->
+  <header class="demo-bar">
+    <div class="demo-bar-title">
+      <span class="demo-dot"></span> 方案 C · 卡片化圆润风 —— 交互演示控制条
+    </div>
+    <div class="demo-bar-controls">
+      <div class="theme-toggle" id="themeToggle" role="button" tabindex="0" aria-label="切换浅色/深色主题" title="切换浅色/深色主题（FR-4/FR-5，偏好本地持久化）">
+        <span class="tt-icon tt-sun">☀</span>
+        <span class="tt-track"><span class="tt-knob"></span></span>
+        <span class="tt-icon tt-moon">☾</span>
+      </div>
+      <button class="btn-ghost demo-btn" id="skeletonDemoBtn" title="模拟需求列表/时间线/AI 回复的骨架屏加载过程（FR-7/FR-8）">⏳ 骨架屏演示</button>
+      <div class="toast-demo-group" role="group" aria-label="Toast 演示">
+        <button class="btn-secondary demo-btn" data-toast="success">✓ 成功</button>
+        <button class="btn-secondary demo-btn" data-toast="error">✕ 错误</button>
+        <button class="btn-secondary demo-btn" data-toast="warning">! 警告</button>
+        <button class="btn-secondary demo-btn" data-toast="info">i 信息</button>
+      </div>
+      <label class="empty-select-wrap">
+        <span>空状态演示</span>
+        <select id="emptySelect" class="empty-select">
+          <option value="">（不显示）</option>
+          <option value="no-project">未配置项目</option>
+          <option value="no-session">暂无需求</option>
+          <option value="no-selection">未选择需求</option>
+        </select>
+      </label>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <!-- ============ 侧边栏 ============ -->
+    <aside class="sidebar">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.2" stroke-linecap="round">
+          <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
+        </svg>
+        <span class="logo-name">MaiLuo</span>
+        <span class="logo-badge">方案 C</span>
+      </div>
+
+      <div class="project-card" id="projectCard" title="点击配置项目">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M2.5 5.5c0-.6.4-1 1-1h4l1.5 2h7.5c.6 0 1 .4 1 1v7c0 .6-.4 1-1 1h-13c-.6 0-1-.4-1-1v-9z"/>
+        </svg>
+        <div class="project-text">
+          <p class="project-name">my-app</p>
+          <p class="project-path">D:\Projects\my-app</p>
+        </div>
+      </div>
+
+      <div class="groups-head">
+        <span class="groups-title">需求工作流</span>
+        <button class="g-btn" id="newReqBtn" title="新建需求">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        </button>
+      </div>
+
+      <nav class="nav groups" id="navGroups"><!-- 由 ui-demo.js renderSidebar() 渲染 .req-card 列表 --></nav>
+
+      <div class="sidebar-footer">
+        <div class="user-info">
+          <div class="avatar">M</div>
+          <div>
+            <p class="user-name">MaiLuo Studio</p>
+            <p class="user-status">Claude Code 已连接</p>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ============ 主区域 ============ -->
+    <main class="main-stack">
+      <div class="detail-header">
+        <div class="detail-title">
+          <h1 id="detailTitle">下单叠加优惠券</h1>
+          <p class="detail-path" id="detailPath">D:\Projects\my-app · 需求讨论</p>
+        </div>
+        <div class="detail-actions">
+          <button class="btn-icon" id="termToggleBtn" title="终端抽屉（FR-6：底部常驻，可展开/收起/拖拽调高）">
+            <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M5.5 8l2.5 2.5L5.5 13M10 13.5h4.5"/>
+            </svg>
+          </button>
+          <button class="btn-ghost" id="digestBtn">✨ AI 提炼画像</button>
+        </div>
+      </div>
+
+      <div class="detail-body">
+        <div class="timeline-pane" id="timelinePane">
+
+          <!-- 空状态容器：由 emptySelect 控制显示，默认隐藏（FR-12/FR-13） -->
+          <div class="empty-state-stage" id="emptyStage" hidden></div>
+
+          <!-- 骨架屏容器：骨架演示按钮触发时显示，覆盖在真实内容上方（FR-7/FR-8） -->
+          <div class="skeleton-stage" id="skeletonStage" hidden>
+            <div class="sk-card"><div class="sk-line w60"></div><div class="sk-line w90"></div><div class="sk-line w40"></div></div>
+            <div class="sk-card"><div class="sk-line w70"></div><div class="sk-line w85"></div></div>
+            <div class="sk-card"><div class="sk-line w50"></div><div class="sk-line w95"></div><div class="sk-line w60"></div></div>
+            <p class="sk-caption" id="skeletonCaption">正在理解草稿…</p>
+          </div>
+
+          <!-- 时间线进度条 -->
+          <div class="iv-bar" id="ivBar">
+            <span class="iv-bar-label">已填写</span>
+            <span class="iv-blocks" id="ivBlocks" aria-label="各步骤填写情况"></span>
+            <span class="iv-bar-num" id="ivBarNum">0 / 5</span>
+          </div>
+
+          <!-- 时间线卡片堆叠：由 ui-demo.js renderTimeline() 渲染，四态样式见 ui-demo.css .iv-card.* -->
+          <div class="iv-list" id="ivList"></div>
+
+          <!-- 画像提炼结果卡片：默认隐藏，点击「AI 提炼画像」后带弹性进场动效出现（FR-16） -->
+          <section class="profile-card" id="profileCard" hidden>
+            <header class="profile-head">
+              <span class="profile-flag">✨ AI 已产出结构化画像</span>
+              <h2>需求画像</h2>
+            </header>
+            <div class="profile-grid" id="profileGrid"></div>
+          </section>
+
+        </div>
+
+        <!-- ============ AI 回复抽屉：大圆角浮层卡片，展开/收起弹性缓动（FR-15） ============ -->
+        <aside class="feedback-drawer" id="feedbackDrawer" role="dialog" aria-label="AI 回复" aria-hidden="true">
+          <header class="fd-head">
+            <div class="fd-head-text">
+              <span class="fd-kicker">AI 回复</span>
+              <strong class="fd-title" id="fdTitle">需求讨论</strong>
+            </div>
+            <button type="button" class="fd-close" id="fdClose" title="关闭 (Esc)">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
+          </header>
+
+          <div class="fd-progress" id="fdProgress">
+            <div class="fd-progress-track"><div class="fd-progress-fill" id="fdProgressFill"></div></div>
+            <span class="fd-progress-label" id="fdProgressLabel">已确认 0 / 0</span>
+          </div>
+
+          <div class="fd-body" id="fdBody"></div>
+
+          <footer class="fd-foot">
+            <button type="button" class="btn-ghost fd-ai-all" id="fdAiAll">一键 AI 自动填充</button>
+            <button type="button" class="btn-primary fd-apply-all" id="fdApplyAll">一键追加</button>
+          </footer>
+        </aside>
+      </div>
+
+      <!-- ============ 终端抽屉：底部常驻，可展开/收起/拖拽调高（FR-6） ============ -->
+      <section class="terminal-drawer" id="terminalDrawer">
+        <div class="td-resize" id="tdResize" title="拖动调整高度"></div>
+        <header class="td-head" id="tdHead">
+          <span class="td-chevron open" id="tdChevron">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 2.5L8 6l-4 3.5"/></svg>
+          </span>
+          <span class="status-dot done"></span>
+          <span class="td-title">下单叠加优惠券</span>
+          <span class="td-status">已连接</span>
+          <span class="td-spacer"></span>
+          <span class="td-tip">Claude Code 原生会话</span>
+        </header>
+        <div class="td-body">
+          <div class="term-body">
+            <p><span class="term-prompt">❯</span> claude code --resume 需求讨论</p>
+            <p class="term-dim"># 深色模式下终端背景沿用 --terminal-bg 令牌，与卡片层次协调，不出现浅色残留色块（FR-6）</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============ Toast 堆叠容器（FR-9/FR-10/FR-11）============ -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+</div>
+<script src="ui-demo.js" defer></script>
+</body>
+</html>

@@ -1,12 +1,5 @@
 <template>
   <aside class="sidebar" :class="{ closed: !S.sidebarOpen }">
-    <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.2" stroke-linecap="round">
-        <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
-      </svg>
-      <span class="logo-name serif">MaiLuo</span>
-    </div>
-
     <div class="project-card" title="点击配置项目" @click="S.configOpen = true">
       <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
         <path d="M2.5 5.5c0-.6.4-1 1-1h4l1.5 2h7.5c.6 0 1 .4 1 1v7c0 .6-.4 1-1 1h-13c-.6 0-1-.4-1-1v-9z"/>
@@ -16,8 +9,6 @@
         <p class="project-path">{{ S.config.root || '未配置项目' }}</p>
       </div>
     </div>
-
-    <div class="sidebar-divider"></div>
 
     <div class="groups-head">
       <span class="groups-title">需求工作流</span>
@@ -31,25 +22,25 @@
       <div v-else-if="!S.sessions.length" class="empty-hint">暂无需求<br/>点击右上 + 新建需求<br/>开始引导式需求讨论</div>
       <template v-else>
         <div v-for="s in S.sessions" :key="s.id"
-             class="req-item"
+             class="req-card"
              :class="{ active: s.id === S.activeId }"
              @click="onSelect(s)">
-          <span class="req-dot" :class="dotClass(s)" :title="stageLabel(s)"></span>
-          <div class="req-main">
+          <div class="req-card-top">
+            <span class="req-dot" :class="dotClass(s)" :title="stageLabel(s)"></span>
             <input v-if="renaming === s.id" :ref="setRenameInput" v-model="renameText" class="g-rename"
                    @click.stop @keydown.enter="commitRename(s.id)" @keydown.esc="renaming = null"
                    @blur="commitRename(s.id)" />
             <span v-else class="req-name" :title="s.name" @dblclick.stop="beginRename(s)">{{ s.name }}</span>
-            <span class="req-stage">{{ stageLabel(s) }}</span>
+            <span class="req-actions" @click.stop>
+              <button class="g-btn" title="重命名" @click="beginRename(s)">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.3 2.7l2 2-8 8-2.9.9.9-2.9 8-8z"/></svg>
+              </button>
+              <button class="g-btn danger" title="删除需求" @click="onDelete(s)">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              </button>
+            </span>
           </div>
-          <span class="req-actions" @click.stop>
-            <button class="g-btn" title="重命名" @click="beginRename(s)">
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.3 2.7l2 2-8 8-2.9.9.9-2.9 8-8z"/></svg>
-            </button>
-            <button class="g-btn danger" title="删除需求" @click="onDelete(s)">
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-            </button>
-          </span>
+          <span class="req-stage">{{ stageLabel(s) }}</span>
         </div>
       </template>
     </nav>
@@ -64,6 +55,10 @@
           </p>
         </div>
       </div>
+      <div class="theme-toggle" title="切换主题" @click="toggleTheme">
+        <span class="tt-icon">{{ themeState.mode === 'dark' ? '🌙' : '☀️' }}</span>
+        <span class="tt-track"><span class="tt-knob"></span></span>
+      </div>
     </div>
   </aside>
 </template>
@@ -72,6 +67,7 @@
 import { ref, computed, nextTick } from 'vue';
 import { S, createRequirement, renameRequirement, deleteRequirement, switchSession } from '../store.js';
 import { STAGE_LABELS } from '../session-key.js';
+import { themeState, toggleTheme } from '../theme.js';
 
 const projectName = computed(() =>
   S.config.root ? S.config.root.split(/[\\/]/).filter(Boolean).pop() : '未配置');

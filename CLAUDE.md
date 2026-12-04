@@ -78,6 +78,7 @@ src/
     FeedbackDrawer.vue     Right-side slide-out drawer: parsed AI reply (理解/缺口/追问) + per-item actions
     AgentTerminal.vue Bottom terminal drawer (drag top edge to resize, click header to collapse)
     ClaudeTerminal.vue xterm.js embed of the native claude TUI
+    ContextUsageBar.vue  Rectangular context-usage bar in the terminal header (80px fill bar, green/amber/red tiers, hover shows token details; follows the active session)
     ChainGraph.vue    ECharts graph (`bizFlow` & `apiFlow`) with drag & saved layouts
     ChainCard.vue     Collapsible API chain cards
     ConfigModal.vue   Project root / frontend / backend editor

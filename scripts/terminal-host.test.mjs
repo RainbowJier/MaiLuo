@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createTerminalHost, claudeSessionFile, mungeProjectDir } from '../electron/main/terminal-host.mjs';
+import { createTerminalHost, claudeSessionFile, mungeProjectDir, extractUsage } from '../electron/main/terminal-host.mjs';
 
 // 不调用真实 CLI 或付费模型：PTY 与会话日志均为本地夹具。
 // deferredKill 模拟真实 node-pty：kill() 之后退出事件是异步到达的。
@@ -68,6 +68,8 @@ const OTHER = '99999999-8888-7777-6666-555555555555';
 const userLine = content => JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n';
 const assistantLine = (content, stop = 'end_turn') =>
   JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: stop, content } }) + '\n';
+const assistantUsageLine = (content, usage, stop = 'end_turn') =>
+  JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: stop, content, usage } }) + '\n';
 const textBlock = t => ({ type: 'text', text: t });
 const CONTRACT = '{"file":"Order.vue","functions":[{"id":"list","name":"查询","method":"get","url":"/api/list"}]}';
 const contractText = '```json\n' + CONTRACT + '\n```';
@@ -420,6 +422,59 @@ test('inject tracks its own plain-text reply and rejects overlapping prompts', a
     assert.deepEqual(result, { type: 'discussion', stage: 'discuss', sessionId: UUID, requestId, ok: true, text: '业务背景是什么？' });
     assert.equal(host.snapshot().analyzing, false);
     assert.equal(analysisEvents(events).length, 0, 'plain replies must not be parsed as JSON');
+  });
+});
+
+test('extractUsage sums input, cache read and cache creation into context tokens', () => {
+  assert.equal(extractUsage(undefined), null);
+  assert.equal(extractUsage({ role: 'assistant' }), null, 'old logs without usage must not break the tracker');
+  const usage = extractUsage({ role: 'assistant', model: 'claude-x',
+    usage: { input_tokens: 23462, cache_read_input_tokens: 704, cache_creation_input_tokens: 512, output_tokens: 2652 } });
+  assert.equal(usage.contextTokens, 23462 + 704 + 512, 'context = input + cache read + cache creation');
+  assert.equal(usage.outputTokens, 2652);
+  assert.equal(usage.model, 'claude-x');
+});
+
+test('context usage follows the live session: backfill on resume, updates on manual turns, resets on switch', async () => {
+  await withRig({}, async ({ host, events, file, f, flush, pump }) => {
+    const usageEvents = () => events.filter(e => e.type === 'usage');
+    // 会话从未回复过：无回填事件
+    await host.start({ root: f.root, sessionId: UUID });
+    flush();
+    assert.equal(usageEvents().length, 0, 'a fresh session must not invent usage');
+    // 手动对话（无在途请求）也要更新用量
+    const first = { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 50 };
+    appendFileSync(file, userLine('手动问题') + assistantUsageLine([textBlock('手动回复')], first));
+    flush();
+    let ev = usageEvents()[0];
+    assert.ok(ev, 'a manual turn must still update usage');
+    assert.equal(ev.sessionId, UUID);
+    assert.equal(ev.usage.contextTokens, 1000);
+    // 相同用量不重复发
+    const before = usageEvents().length;
+    appendFileSync(file, assistantUsageLine([textBlock('重复用量')], first));
+    flush();
+    assert.equal(usageEvents().length, before, 'unchanged usage must not re-emit');
+    // 更大的用量推高进度条
+    const second = { input_tokens: 5000, cache_read_input_tokens: 15000, cache_creation_input_tokens: 2000, output_tokens: 300 };
+    appendFileSync(file, assistantUsageLine([textBlock('第二回复')], second));
+    flush();
+    ev = usageEvents().at(-1);
+    assert.equal(ev.usage.contextTokens, 22000);
+    // 切换会话：旧会话迟到的用量不得跟过来；新会话从日志回填最后一条
+    const otherUsage = { input_tokens: 123, cache_read_input_tokens: 456, cache_creation_input_tokens: 0, output_tokens: 7 };
+    await host.start({ root: f.root, sessionId: OTHER });
+    appendFileSync(file, assistantUsageLine([textBlock('旧会话迟到用量')], { input_tokens: 999999, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 }));
+    flush();
+    assert.equal(usageEvents().at(-1).sessionId, UUID, 'a late line still belongs to the session that produced it');
+    appendFileSync(claudeSessionFile(f.root, OTHER, { env: f.env, home: f.home }), assistantUsageLine([textBlock('新会话历史')], otherUsage));
+    pump(1000);   // 新会话的回填在 start() 时读日志，需要在 append 后重启会话才触发
+    await host.start({ root: f.root, sessionId: UUID });
+    await host.start({ root: f.root, sessionId: OTHER });
+    ev = usageEvents().at(-1);
+    assert.equal(ev.sessionId, OTHER);
+    assert.equal(ev.usage.contextTokens, 579, 'the resumed session must backfill its last usage from the log tail');
+    assert.equal(host.snapshot().usage?.contextTokens, 579);
   });
 });
 

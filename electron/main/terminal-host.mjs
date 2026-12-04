@@ -59,6 +59,23 @@ const SETTLE_IDLE_MS = 1500;               // 见到含文本的 end_turn 后，
 const NO_TEXT_GRACE_MS = 30_000;           // 只见到不含文本的 end_turn 行时，再等多久才判定失败
 const SILENT_HINT_MS = 20_000;             // 注入后日志多久仍零增长时提示用户
 
+/** 从 assistant 记录里提取上下文用量；没有 usage 的旧版日志返回 null。 */
+export function extractUsage(message) {
+  const u = message?.usage;
+  if (!u || typeof u.input_tokens !== 'number') return null;
+  const contextTokens = u.input_tokens
+    + (u.cache_read_input_tokens || 0)
+    + (u.cache_creation_input_tokens || 0);
+  return {
+    contextTokens,
+    inputTokens: u.input_tokens,
+    cacheReadTokens: u.cache_read_input_tokens || 0,
+    cacheCreationTokens: u.cache_creation_input_tokens || 0,
+    outputTokens: u.output_tokens || 0,
+    model: message.model || ''
+  };
+}
+
 /**
  * 原生终端宿主：PTY 里跑本机 claude TUI（交互全原生），会话 jsonl 作为
  * 机器可读侧信道：跟踪普通讨论的完成状态，以及结构化阶段产物的提取。
@@ -69,6 +86,40 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
   const emit = event => notify(event);
 
   function fileSize(file) { try { return fs.statSync(file).size; } catch { return 0; } }
+
+  /** 把最新用量推给渲染层（只在变化时发）；usage 不属于任何请求跟踪，仅跟随当前 PTY 会话。 */
+  function emitUsage(entry) {
+    const usage = extractUsage(entry?.message);
+    if (!usage || !term || usage.contextTokens === term.usage?.contextTokens) return;
+    term.usage = { ...usage, sessionId: term.sessionId };
+    emit({ type: 'usage', sessionId: term.sessionId, usage: term.usage });
+  }
+
+  /** 启动/续聊已有会话时，从日志尾部回填最后一条用量，渲染层不用等下一轮回复。 */
+  function scanUsage(file) {
+    let stat;
+    try { stat = fs.statSync(file); } catch { return null; }
+    const TAIL = 256 * 1024;
+    const start = Math.max(0, stat.size - TAIL);
+    let data;
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const buffer = Buffer.alloc(stat.size - start);
+        const read = fs.readSync(fd, buffer, 0, buffer.length, start);
+        data = buffer.subarray(0, read).toString('utf8');
+      } finally { fs.closeSync(fd); }
+    } catch { return null; }
+    let found = null;
+    for (const line of data.split('\n')) {
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (entry.type !== 'assistant') continue;
+      const usage = extractUsage(entry.message);
+      if (usage) found = usage;   // 越靠后的行越新，遍历完留下最后一条
+    }
+    return found;
+  }
 
   function stop(sendExit = true) {
     if (!term) return;
@@ -108,7 +159,9 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
       return { ok: false, error: e?.message || '无法启动原生终端' };
     }
     term = { pty, root, sessionId, file, byteOffset: fileSize(file), pending: '', decoder: new StringDecoder('utf8'),
-      lastChange: now(), analysis: null };
+      lastChange: now(), analysis: null, usage: null };
+    term.usage = scanUsage(file);   // 续聊历史会话时立即恢复用量显示
+    if (term.usage) emit({ type: 'usage', sessionId, usage: term.usage });
     // 切换会话后旧 PTY 可能还有尾包输出：不能转发给新会话的终端，也不能让它把新终端标成 alive
     pty.onData(chunk => { if (term && term.pty === pty) emit({ type: 'data', sessionId, chunk }); });
     pty.onExit(({ exitCode } = {}) => {
@@ -126,9 +179,12 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
   /** 喂一行会话日志给正在等待的分析任务。 */
   function feedLine(line) {
     const a = term?.analysis;
-    if (!line.trim() || !a || a.done) return;
+    if (!line.trim()) return;
     let entry;
     try { entry = JSON.parse(line); } catch { return; }
+    // 用量跟踪独立于请求分析：手动对话（没有在途请求）也更新进度条。
+    if (entry.type === 'assistant') emitUsage(entry);
+    if (!a || a.done) return;
     const message = entry.message;
     if (entry.type === 'user') {
       // 以本次注入的提示词为界：点击分析时若 TUI 正在输出上一轮，那一轮的收尾行不算数。
@@ -311,7 +367,8 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     analyze, cancel, inject, tick,
     snapshot: () => term ? {
       root: term.root, sessionId: term.sessionId, alive: true,
-      analyzing: !!(term.analysis && !term.analysis.done), stage: term.analysis?.stage || null
+      analyzing: !!(term.analysis && !term.analysis.done), stage: term.analysis?.stage || null,
+      usage: term.usage
     } : null,
     dispose: () => stop(false)
   };

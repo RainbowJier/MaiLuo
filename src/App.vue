@@ -1,5 +1,6 @@
 <template>
   <div class="app-shell">
+    <TitleBar />
     <Sidebar />
     <div class="main-stack">
       <DetailPanel />
@@ -7,16 +8,18 @@
     </div>
   </div>
   <ConfigModal />
-  <div class="global-toast" :class="{ hide: !S.toast }">{{ S.toast }}</div>
+  <ToastStack />
 </template>
 
 <script setup>
 import { onMounted } from 'vue';
+import TitleBar from './components/TitleBar.vue';
 import Sidebar from './components/Sidebar.vue';
 import DetailPanel from './components/DetailPanel.vue';
 import AgentTerminal from './components/AgentTerminal.vue';
 import ConfigModal from './components/ConfigModal.vue';
-import { S, initApp } from './store.js';
+import ToastStack from './components/ToastStack.vue';
+import { initApp } from './store.js';
 
 onMounted(() => initApp());
 </script>

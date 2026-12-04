@@ -1,6 +1,6 @@
 <template>
   <section class="terminal-drawer" :class="{ collapsed: !S.terminalOpen, resizing: resizing }"
-           :style="S.terminalOpen ? { height: S.terminalHeight + 'px' } : null">
+           :style="{ height: S.terminalOpen ? S.terminalHeight + 'px' : '40px', '--terminal-content-height': Math.max(1, S.terminalHeight - 41) + 'px' }">
     <div v-if="S.terminalOpen" class="td-resize" title="拖动调整高度" @mousedown="startResize"></div>
     <header class="td-head" @click="toggle">
       <span class="td-chevron" :class="{ open: S.terminalOpen }">
@@ -9,6 +9,7 @@
       <span class="status-dot" :class="statusClass"></span>
       <span class="td-title">{{ activeSession()?.name || '未选择需求' }}</span>
       <span class="td-status">{{ statusText }}</span>
+      <ContextUsageBar />
       <span class="td-spacer"></span>
       <span class="td-tip">Claude Code 原生会话</span>
     </header>
@@ -19,10 +20,11 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
-import { S, activeSession, currentStage } from '../store.js';
+import { computed, ref, watch } from 'vue';
+import { S, activeSession, currentStage, setContextUsage } from '../store.js';
 import { STAGE_LABELS } from '../session-key.js';
 import ClaudeTerminal from './ClaudeTerminal.vue';
+import ContextUsageBar from './ContextUsageBar.vue';
 
 const statusText = computed(() => {
   if (S.analyzing) return `${STAGE_LABELS[activeSession()?.runningStage || currentStage()] || '执行'}中`;
@@ -35,6 +37,9 @@ const statusClass = computed(() => S.analyzing ? 'running' : S.terminal.error ? 
 const resizing = ref(false);
 
 function toggle() { S.terminalOpen = !S.terminalOpen; }
+
+/** 终端切换会话（或重开）时，用量条立即重置；新会话的回填值由 terminal:usage 事件带来。 */
+watch(() => [S.activeId, activeSession()?.claudeId], () => setContextUsage(null));
 
 /** 上边缘拖动调节高度（保持终端可见：至少 160px） */
 function startResize(ev) {
