@@ -2,7 +2,8 @@
   <div class="app-shell">
     <TitleBar />
     <Sidebar />
-    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen && S.activeId != null }">
+    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen && S.activeId != null }"
+         :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 40) + 'px' }">
       <DetailPanel />
       <AgentTerminal v-if="S.activeId != null" />
     </div>

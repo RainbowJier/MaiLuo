@@ -118,10 +118,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 .app-shell { display: flex; flex: 1; min-height: 0; padding-top: 32px; overflow: hidden; background: var(--bg-main); transition: background-color var(--dur-base) var(--ease-out); }
 .main-stack { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .main-stack.terminal-open > .terminal-drawer { position: absolute; left: 0; right: 0; bottom: 0; z-index: 20; }
-.main-stack.terminal-open .detail-panel,
-.main-stack.terminal-open .detail-panel * { scrollbar-width: none; }
-.main-stack.terminal-open .detail-panel::-webkit-scrollbar,
-.main-stack.terminal-open .detail-panel *::-webkit-scrollbar { width: 0; height: 0; display: none; }
+/* 终端展开为浮层时给详情滚动区预留抽屉高度（--terminal-h 由 App.vue 绑定，拖动调高实时跟随）：
+   内容不再被抽屉盖住，滚动条保持可见可拖。 */
+.main-stack.terminal-open .detail-body { padding-bottom: calc(var(--terminal-h, 40px) + 18px); }
 
 /* ============ 按钮体系 ============ */
 .btn-primary, .btn-ghost, .btn-secondary, .btn-icon, .btn-icon-small, .g-btn, .modal-close, .fd-close {
