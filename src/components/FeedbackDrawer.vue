@@ -17,7 +17,7 @@
       <span v-if="stale" class="iv-feedback-stale">草稿已修改</span>
       <span v-if="ignoredCount" class="fd-ignored">已忽略 {{ ignoredCount }} 条</span>
     </div>
-    <!-- 确认进度（对齐 UI 图 FR-15）：已追加到草稿的待确认项占比 -->
+    <!-- 确认进度：已追加到草稿的待确认项占比 -->
     <div v-if="pendingTotal" class="fd-progress">
       <div class="fd-progress-track"><div class="fd-progress-fill" :style="{ width: progressPct + '%' }"></div></div>
       <span class="fd-progress-label">已确认 {{ confirmedCount }} / {{ pendingTotal }}</span>

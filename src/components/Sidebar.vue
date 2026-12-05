@@ -61,6 +61,33 @@
       </div>
     </div>
   </aside>
+
+  <!-- 新建需求弹窗：先命名再创建，不再自动生成「需求 N」后进入行内改名 -->
+  <div v-if="S.createOpen" class="modal-overlay" @click.self="cancelCreate">
+    <div class="modal modal-create">
+      <div class="modal-header">
+        <h2>
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M10 4v12M4 10h12"/>
+          </svg>
+          新建需求
+        </h2>
+        <button class="modal-close" title="取消 (Esc)" @click="cancelCreate">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="config-group">
+          <label>需求名称</label>
+          <input ref="createInput" v-model="newName" type="text" placeholder="例如：下单叠加优惠券"
+                 maxlength="60" @keydown.enter.prevent="confirmCreate" @keydown.esc.prevent="cancelCreate" />
+          <p class="create-hint">创建后自动进入引导式需求讨论；名称可随时在列表里重命名。</p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-ghost" @click="cancelCreate">取消</button>
+        <button class="btn-primary" style="padding:9px 22px" @click="confirmCreate">创建需求</button>
+      </div>
+    </div>
+  </div>
 </template>
 
 <script setup>
@@ -98,10 +125,24 @@ function confirmSwitchIfBusy(targetId) {
   return window.confirm('当前需求正在执行阶段任务，切换会中止正在运行的终端进程。确认切换吗？');
 }
 
+/* 新建需求：弹窗让用户先命名，确认后才创建（空名称沿用「需求 N」默认） */
+const newName = ref('');
+const createInput = ref(null);
+
 function onCreate() {
   if (!confirmSwitchIfBusy(-1)) return;
-  const s = createRequirement();
-  if (s) beginRename(s);
+  newName.value = '';
+  S.createOpen = true;
+  nextTick(() => createInput.value?.focus());
+}
+
+function cancelCreate() {
+  S.createOpen = false;
+}
+
+function confirmCreate() {
+  createRequirement(newName.value);
+  S.createOpen = false;
 }
 
 function onSelect(s) {

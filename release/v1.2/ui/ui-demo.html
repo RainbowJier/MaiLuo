@@ -1,0 +1,440 @@
+<!--
+  MaiLuo v1.2 · 第二个 Tab：数据库表设计 & 表关联（静态设计演示稿）
+  ============================================================
+  仅供视觉/交互方向评审使用，纯前端 HTML+CSS+原生 JS，无需构建工具，可直接双击在浏览器打开。
+  基于 v1.1「方案 C：卡片化圆润风」演示稿扩展：第一个 Tab（需求讨论）完整保留 v1.1 内容，新增第二个 Tab。
+
+  与 REQUIREMENTS.md（v1.2）FR 对照：
+    FR-1 /FR-2   → 头部阶段流程条 .workflow-stepper 出现两步（需求讨论 ✓ / 数据库表设计），点击自由切换 .tab-pane
+    FR-3         → 表设计「未生成」空状态（.db-empty）：生成表设计 / 返回需求讨论；讨论为空时的不阻断提示
+    FR-4         → 头部主按钮 #stagePrimaryBtn 随状态切换文案：生成表设计 / 重新生成表设计 / 取消执行
+    FR-5         → 演示控制条「表设计状态」下拉模拟重启后恢复到第二个 Tab 的几种状态
+    FR-10        → 「生成中」骨架屏 + 阶段文案（.db-skeleton），终端抽屉同步可见
+    FR-11 /FR-12 → 表关联 ER 画布（.db-canvas 内联 SVG）：表卡片节点按状态着色，连线标注基数、箭头指向父表，直接引用实线 / 间接关联虚线；项目规范：表之间不建物理外键；节点右下角手柄可拖拽放大 / 缩小（FR-12a，字段行数随高度动态变化，双击展开 / 收起，「重置尺寸」恢复默认）
+    FR-13        → 点击节点联动选中、悬停高亮相邻、点击连线高亮并在关联列表中定位、「只看关联」、缩放/平移、双击空白处适应画布、⛶ 全屏查看浮层（#dbFsOverlay）
+    FR-14        → 表关联列表（.db-relations），点击行在图中高亮并选中子表
+    FR-15 /FR-16 → 左栏表清单（搜索/排序/状态徽标）与表详情卡（字段表格 + PK/REF/UK/AI 徽标 + 索引 + 本表关联 + 复制单表 DDL）
+    FR-17        → 字段 REF（引用字段）徽标由 relations 推导（见 ui-demo.js refFieldSet()）
+    FR-18        → 工具栏统计条（表 / 字段 / 关联 / 新增）
+    FR-19 /FR-20 → 表详情「编辑」开关：行内编辑注释/类型/可空/默认值、增删字段、删除整表；「已手动修改」徽标；索引与关联不可手编
+    FR-21        → 「调整设计」输入框：模拟 AI 在当前契约基础上只应用本次变更
+    FR-22        → 「本次变更」卡片（.change-card）与表清单 / 字段表格 +/~/− 角标
+    FR-23        → 「重新生成」在有手动修改或已确认时二次确认
+    FR-24 /FR-25 → DDL 面板（依赖排序、注释、索引、不建物理外键、方言切换、语法着色）；复制全部 / 单表；导出 .sql / Markdown（Blob 下载）
+    FR-26 /FR-27 → 门禁栏 .gate-bar（待确认 / ✓ 已确认；返回讨论 / 重新生成 / 确认表设计）
+    FR-28 /FR-29 → 纯演示稿：数据为前端内置样例；所有动态文本均经 escapeHtml 渲染
+
+  不确定细节的默认取值（专业判断，均已在对应代码处加注释）：
+    - 第二个 Tab 的阶段 key 取 dbDesign，位于 discuss 之后、bizFlow 之前（见 REQUIREMENTS.md 6.1）。
+    - ER 画布在本演示稿中用内联 SVG 手绘（真实实现复用 ChainGraph/ECharts，mode="dbDesign"），以便离线双击即可评审。
+    - 「调整设计」演示固定执行"给订单表增加退款状态字段并补充退款单表"的变更，用于展示变更摘要与角标。
+-->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MaiLuo v1.2 · 第二个 Tab：数据库表设计 & 表关联</title>
+<link rel="stylesheet" href="ui-demo.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ============ 演示控制条（非真实产品 UI，仅用于本演示稿集中触发各交互点）============ -->
+  <header class="demo-bar">
+    <div class="demo-bar-title">
+      <span class="demo-dot"></span> v1.2 · 第二个 Tab：数据库表设计 &amp; 表关联 —— 交互演示控制条
+    </div>
+    <div class="demo-bar-controls">
+      <div class="theme-toggle" id="themeToggle" role="button" tabindex="0" aria-label="切换浅色/深色主题" title="切换浅色/深色主题（v1.1 FR-4/FR-5，偏好本地持久化）">
+        <span class="tt-icon tt-sun">☀</span>
+        <span class="tt-track"><span class="tt-knob"></span></span>
+        <span class="tt-icon tt-moon">☾</span>
+      </div>
+      <label class="empty-select-wrap" title="模拟表设计阶段的几种状态（FR-3 / FR-5 / FR-10 / FR-26）">
+        <span>表设计状态</span>
+        <select id="dbStateSelect" class="empty-select">
+          <option value="empty">未生成</option>
+          <option value="generating">生成中</option>
+          <option value="generated" selected>已生成（待确认）</option>
+          <option value="confirmed">已确认</option>
+        </select>
+      </label>
+      <label class="empty-select-wrap">
+        <span>空状态演示</span>
+        <select id="emptySelect" class="empty-select">
+          <option value="">（不显示）</option>
+          <option value="no-project">未配置项目</option>
+          <option value="no-session">暂无需求</option>
+          <option value="no-selection">未选择需求</option>
+        </select>
+      </label>
+      <button class="btn-ghost demo-btn" id="skeletonDemoBtn" title="模拟需求列表/时间线/AI 回复的骨架屏加载过程（v1.1 FR-7/FR-8）">⏳ 骨架屏演示</button>
+      <div class="toast-demo-group" role="group" aria-label="Toast 演示">
+        <button class="btn-secondary demo-btn" data-toast="success">✓ 成功</button>
+        <button class="btn-secondary demo-btn" data-toast="error">✕ 错误</button>
+        <button class="btn-secondary demo-btn" data-toast="warning">! 警告</button>
+        <button class="btn-secondary demo-btn" data-toast="info">i 信息</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <!-- ============ 侧边栏 ============ -->
+    <aside class="sidebar">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.2" stroke-linecap="round">
+          <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
+        </svg>
+        <span class="logo-name">MaiLuo</span>
+        <span class="logo-badge">v1.2</span>
+      </div>
+
+      <div class="project-card" id="projectCard" title="点击配置项目">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M2.5 5.5c0-.6.4-1 1-1h4l1.5 2h7.5c.6 0 1 .4 1 1v7c0 .6-.4 1-1 1h-13c-.6 0-1-.4-1-1v-9z"/>
+        </svg>
+        <div class="project-text">
+          <p class="project-name">my-app</p>
+          <p class="project-path">D:\Projects\my-app</p>
+        </div>
+      </div>
+
+      <div class="groups-head">
+        <span class="groups-title">需求工作流</span>
+        <button class="g-btn" id="newReqBtn" title="新建需求">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        </button>
+      </div>
+
+      <nav class="nav groups" id="navGroups"><!-- 由 ui-demo.js renderSidebar() 渲染 .req-card 列表 --></nav>
+
+      <div class="sidebar-footer">
+        <div class="user-info">
+          <div class="avatar">M</div>
+          <div>
+            <p class="user-name">MaiLuo Studio</p>
+            <p class="user-status">Claude Code 已连接</p>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ============ 主区域 ============ -->
+    <main class="main-stack">
+      <div class="detail-header">
+        <div class="detail-title">
+          <h1 id="detailTitle">下单叠加优惠券</h1>
+          <p class="detail-path" id="detailPath">D:\Projects\my-app · 数据库表设计</p>
+        </div>
+        <div class="detail-actions">
+          <button class="btn-icon" id="termToggleBtn" title="终端抽屉（v1.1 FR-6：底部常驻，可展开/收起/拖拽调高）">
+            <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M5.5 8l2.5 2.5L5.5 13M10 13.5h4.5"/>
+            </svg>
+          </button>
+          <!-- 讨论页主操作：AI 提炼画像（v1.1 FR-16） -->
+          <button class="btn-ghost" id="digestBtn">✨ AI 提炼画像</button>
+          <!-- 阶段主按钮（v1.2 FR-4）：文案随表设计状态切换 -->
+          <button class="btn-primary" id="stagePrimaryBtn">↻ 重新生成表设计</button>
+        </div>
+      </div>
+
+      <!-- ============ 阶段流程条（v1.2 FR-1 / FR-2）：仅当已开放阶段 > 1 时出现 ============ -->
+      <div class="workflow-stepper" id="wfStepper" aria-label="阶段流程">
+        <button type="button" class="wf-step done" data-tab="discuss" id="wfStepDiscuss" title="需求讨论（已完成：数据库表设计已有产物）">
+          <span class="wf-num">✓</span><span class="wf-label">需求讨论</span>
+        </button>
+        <span class="wf-arrow" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
+        </span>
+        <button type="button" class="wf-step active" data-tab="db" id="wfStepDb" title="数据库表设计">
+          <span class="wf-num">2</span><span class="wf-label">数据库表设计</span>
+        </button>
+      </div>
+
+      <div class="detail-body">
+
+        <!-- ==================== Tab 1：需求讨论（v1.1 原样保留） ==================== -->
+        <section class="tab-pane tab-discuss" id="tabDiscuss" hidden>
+          <div class="timeline-pane" id="timelinePane">
+
+            <!-- 空状态容器：由 emptySelect 控制显示，默认隐藏（v1.1 FR-12/FR-13） -->
+            <div class="empty-state-stage" id="emptyStage" hidden></div>
+
+            <!-- 骨架屏容器：骨架演示按钮触发时显示，覆盖在真实内容上方（v1.1 FR-7/FR-8） -->
+            <div class="skeleton-stage" id="skeletonStage" hidden>
+              <div class="sk-card"><div class="sk-line w60"></div><div class="sk-line w90"></div><div class="sk-line w40"></div></div>
+              <div class="sk-card"><div class="sk-line w70"></div><div class="sk-line w85"></div></div>
+              <div class="sk-card"><div class="sk-line w50"></div><div class="sk-line w95"></div><div class="sk-line w60"></div></div>
+              <p class="sk-caption" id="skeletonCaption">正在理解草稿…</p>
+            </div>
+
+            <!-- 时间线进度条 -->
+            <div class="iv-bar" id="ivBar">
+              <span class="iv-bar-label">已填写</span>
+              <span class="iv-blocks" id="ivBlocks" aria-label="各步骤填写情况"></span>
+              <span class="iv-bar-num" id="ivBarNum">0 / 5</span>
+            </div>
+
+            <!-- 时间线卡片堆叠：由 ui-demo.js renderTimeline() 渲染，四态样式见 ui-demo.css .iv-card.* -->
+            <div class="iv-list" id="ivList"></div>
+
+            <!-- 画像提炼结果卡片：默认隐藏，点击「AI 提炼画像」后带弹性进场动效出现（v1.1 FR-16） -->
+            <section class="profile-card" id="profileCard" hidden>
+              <header class="profile-head">
+                <span class="profile-flag">✨ AI 已产出结构化画像</span>
+                <h2>需求画像</h2>
+              </header>
+              <div class="profile-grid" id="profileGrid"></div>
+            </section>
+
+          </div>
+
+          <!-- ============ AI 回复抽屉：大圆角浮层卡片，展开/收起弹性缓动（v1.1 FR-15） ============ -->
+          <aside class="feedback-drawer" id="feedbackDrawer" role="dialog" aria-label="AI 回复" aria-hidden="true">
+            <header class="fd-head">
+              <div class="fd-head-text">
+                <span class="fd-kicker">AI 回复</span>
+                <strong class="fd-title" id="fdTitle">需求讨论</strong>
+              </div>
+              <button type="button" class="fd-close" id="fdClose" title="关闭 (Esc)">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              </button>
+            </header>
+
+            <div class="fd-progress" id="fdProgress">
+              <div class="fd-progress-track"><div class="fd-progress-fill" id="fdProgressFill"></div></div>
+              <span class="fd-progress-label" id="fdProgressLabel">已确认 0 / 0</span>
+            </div>
+
+            <div class="fd-body" id="fdBody"></div>
+
+            <footer class="fd-foot">
+              <button type="button" class="btn-ghost fd-ai-all" id="fdAiAll">一键 AI 自动填充</button>
+              <button type="button" class="btn-primary fd-apply-all" id="fdApplyAll">一键追加</button>
+            </footer>
+          </aside>
+        </section>
+
+        <!-- ==================== Tab 2：数据库表设计（v1.2 新增） ==================== -->
+        <section class="tab-pane tab-db" id="tabDb">
+
+          <!-- 空状态（FR-3）：未生成时的引导 -->
+          <div class="db-empty" id="dbEmpty" hidden>
+            <div class="empty-illustration db-empty-ill" aria-hidden="true">
+              <svg viewBox="0 0 160 110" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="14" y="16" width="54" height="40" rx="7" class="ill-card ill-a"/>
+                <path d="M14 30h54M30 30v26M46 30v26" class="ill-grid"/>
+                <rect x="92" y="58" width="54" height="40" rx="7" class="ill-card ill-b"/>
+                <path d="M92 72h54M108 72v26M124 72v26" class="ill-grid"/>
+                <path d="M68 46 C 86 46, 78 78, 92 78" class="ill-link"/>
+                <circle cx="68" cy="46" r="3.5" class="ill-dot"/>
+                <circle cx="92" cy="78" r="3.5" class="ill-dot"/>
+              </svg>
+            </div>
+            <h2 class="empty-title">还没有库表设计</h2>
+            <p class="empty-desc">基于「需求讨论」与项目现有代码（只读），生成这个需求的库表设计：表、字段、索引与表关联，确认后再进入业务流程。</p>
+            <p class="db-empty-hint" id="dbEmptyHint" hidden>💡 建议先完成需求讨论，表设计会更贴合业务</p>
+            <div class="db-empty-actions">
+              <button type="button" class="btn-primary" id="dbGenerateBtn">⚙ 生成表设计</button>
+              <button type="button" class="btn-ghost" id="dbBackBtn">← 返回需求讨论</button>
+            </div>
+          </div>
+
+          <!-- 生成中骨架（FR-10）：阶段文案随时间推进 -->
+          <div class="skeleton-stage db-skeleton" id="dbSkeleton" hidden>
+            <p class="sk-caption" id="dbSkeletonCaption">正在梳理现有库表…</p>
+            <div class="sk-row">
+              <div class="sk-card sk-list">
+                <div class="sk-line w60"></div><div class="sk-line w90"></div><div class="sk-line w70"></div><div class="sk-line w80"></div><div class="sk-line w50"></div><div class="sk-line w75"></div>
+              </div>
+              <div class="sk-card sk-canvas">
+                <div class="sk-line w40"></div><div class="sk-line w95"></div><div class="sk-line w85"></div><div class="sk-line w60"></div><div class="sk-line w90"></div><div class="sk-line w35"></div><div class="sk-line w70"></div><div class="sk-line w55"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 结果视图 -->
+          <div class="db-result" id="dbResult" hidden>
+
+            <!-- 门禁栏（FR-26 / FR-27） -->
+            <div class="gate-bar" id="dbGateBar">
+              <div class="gate-info">
+                <span class="gate-badge pending" id="dbGateBadge">待确认库表设计</span>
+                <span class="gate-badge manual" id="dbManualBadge" hidden title="存在手动修改（FR-19）">✎ 已手动修改</span>
+                <span class="gate-summary" id="dbGateSummary"></span>
+              </div>
+              <div class="gate-actions">
+                <button type="button" class="btn-ghost" id="dbBackBtn2" title="返回讨论不丢失已生成的设计（FR-27）">💬 返回讨论</button>
+                <button type="button" class="btn-ghost" id="dbRegenBtn" title="从零重新生成，有手动修改时将二次确认（FR-23）">↻ 重新生成</button>
+                <button type="button" class="btn-primary" id="dbConfirmBtn">✓ 确认表设计</button>
+              </div>
+            </div>
+
+            <!-- 本次变更摘要（FR-22）：可关闭；关闭后表清单/字段表格角标消失 -->
+            <div class="card change-card" id="changeCard" hidden>
+              <header class="change-head">
+                <span class="change-flag">✨ 本次变更</span>
+                <span class="change-summary" id="changeSummary"></span>
+                <button type="button" class="fd-close" id="changeClose" title="关闭变更摘要（清除角标）">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+                </button>
+              </header>
+              <div class="change-body" id="changeBody"></div>
+            </div>
+
+            <!-- 工具栏（FR-9 方言 / FR-18 统计 / FR-21 调整设计 / FR-25 导出） -->
+            <div class="card db-toolbar">
+              <div class="db-toolbar-row">
+                <div class="db-toolbar-title">
+                  <h2>库表设计</h2>
+                  <span class="db-dialect-badge" id="dbDialectBadge">MySQL 8.0</span>
+                  <span class="db-stats" id="dbStats"></span>
+                </div>
+                <div class="db-toolbar-actions">
+                  <label class="empty-select-wrap db-dialect-wrap" title="自动探测得到，可手动覆盖；下一次生成/调整时生效（FR-9）">
+                    <span>目标方言</span>
+                    <select id="dbDialectSelect" class="empty-select">
+                      <option value="mysql">MySQL 8.0</option>
+                      <option value="postgresql">PostgreSQL 16</option>
+                    </select>
+                  </label>
+                  <button type="button" class="btn-ghost" id="dbCopyDdlBtn" title="复制全部 DDL（FR-25）">复制 DDL</button>
+                  <button type="button" class="btn-ghost" id="dbExportSqlBtn" title="导出 .sql（真实实现走系统保存对话框，FR-25）">导出 .sql</button>
+                  <button type="button" class="btn-ghost" id="dbExportMdBtn" title="导出 Markdown 设计文档（FR-25）">导出 Markdown</button>
+                </div>
+              </div>
+              <div class="db-adjust">
+                <span class="db-adjust-icon" aria-hidden="true">✨</span>
+                <input id="dbAdjustInput" class="db-adjust-input" placeholder="告诉 AI 如何调整设计，例如：给订单表增加退款状态字段，并补充退款单表" aria-label="调整设计指令">
+                <button type="button" class="btn-primary" id="dbAdjustBtn" title="把指令与当前契约（含手动修改）一并交给 AI，仅应用本次变更（FR-21）">调整设计</button>
+              </div>
+            </div>
+
+            <!-- 工作台：左栏表清单（FR-15） + 右侧 ER 画布（FR-11~FR-13） -->
+            <div class="db-workbench">
+              <aside class="card db-table-list">
+                <div class="db-list-head">
+                  <input id="dbSearchInput" class="db-search" placeholder="搜索表名 / 注释" aria-label="搜索表">
+                  <select id="dbSortSelect" class="empty-select db-sort" aria-label="排序">
+                    <option value="name">按名称</option>
+                    <option value="fields">按字段数</option>
+                    <option value="relations">按关联数</option>
+                  </select>
+                </div>
+                <div class="db-list" id="dbList" role="listbox" aria-label="表清单"></div>
+              </aside>
+
+              <div class="card db-canvas">
+                <div class="db-canvas-head">
+                  <h3>表关联 <span class="db-muted">ER</span></h3>
+                  <div class="db-legend" aria-label="图例">
+                    <span><i class="lg-new"></i>新增</span>
+                    <span><i class="lg-existing"></i>现有</span>
+                    <span><i class="lg-modified"></i>变更</span>
+                    <span><i class="lg-direct"></i>直接关联（引用字段）</span>
+                    <span><i class="lg-indirect"></i>间接关联（经中间表）</span>
+                  </div>
+                  <div class="db-canvas-tools">
+                    <label class="db-toggle" title="淡化与当前选中表无直接关联的节点与边（FR-13）"><input type="checkbox" id="dbOnlyRelated"> 只看关联</label>
+                    <button type="button" class="btn-ghost btn-sm" id="dbResetSizeBtn" title="恢复默认布局：表位置回到初始排布，尺寸回到默认（宽 196 / 最多 5 行字段）">重置布局</button>
+                    <button type="button" class="btn-icon-small" id="dbZoomOut" title="缩小">−</button>
+                    <span class="db-zoom db-zoom-label" id="dbZoomLabel">100%</span>
+                    <button type="button" class="btn-icon-small" id="dbZoomIn" title="放大">+</button>
+                    <button type="button" class="btn-icon-small" id="dbFullscreenBtn" title="全屏查看表关联（Esc 退出；画布空白处双击适应画布）">⛶</button>
+                  </div>
+                </div>
+                <div class="db-canvas-body" id="dbCanvasBody">
+                  <!-- 内联 SVG ER 图：由 ui-demo.js renderEr() 生成；真实实现为 ChainGraph(mode="dbDesign") -->
+                  <svg id="dbErSvg" class="db-er-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="表关联 ER 图"></svg>
+                </div>
+              </div>
+            </div>
+
+
+            <!-- 表详情（FR-16 / FR-17 / FR-19 / FR-20） -->
+            <div class="card db-detail" id="dbDetail"></div>
+
+            <!-- 表关联列表（FR-14） -->
+            <div class="card db-relations">
+              <header class="db-card-head">
+                <h3>表关联列表</h3>
+                <span class="db-muted" id="dbRelCount"></span>
+              </header>
+              <div class="db-table-wrap">
+                <table class="db-grid" id="dbRelTable"></table>
+              </div>
+            </div>
+
+            <!-- DDL 面板（FR-24 / FR-25）：可折叠，始终与当前契约（含手动修改）一致 -->
+            <div class="card db-ddl" id="dbDdlCard">
+              <header class="db-card-head db-ddl-head" id="dbDdlToggle" role="button" tabindex="0" title="折叠 / 展开">
+                <h3>DDL 预览 <span class="db-muted" id="dbDdlMeta"></span></h3>
+                <span class="db-ddl-actions">
+                  <button type="button" class="btn-ghost btn-sm" id="dbCopyDdlBtn2" title="复制全部 DDL">复制全部</button>
+                  <span class="db-ddl-chevron" id="dbDdlChevron" aria-hidden="true">
+                    <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+                  </span>
+                </span>
+              </header>
+              <pre class="db-ddl-body" id="dbDdlBody"></pre>
+            </div>
+
+          </div>
+        </section>
+      </div>
+
+      <!-- ============ 终端抽屉：底部常驻，可展开/收起/拖拽调高（v1.1 FR-6） ============ -->
+      <section class="terminal-drawer" id="terminalDrawer">
+        <div class="td-resize" id="tdResize" title="拖动调整高度"></div>
+        <header class="td-head" id="tdHead">
+          <span class="td-chevron open" id="tdChevron">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 2.5L8 6l-4 3.5"/></svg>
+          </span>
+          <span class="status-dot done" id="tdStatusDot"></span>
+          <span class="td-title" id="tdTitle">下单叠加优惠券</span>
+          <span class="td-status" id="tdStatus">已连接</span>
+          <span class="td-spacer"></span>
+          <span class="td-tip">Claude Code 原生会话</span>
+        </header>
+        <div class="td-body">
+          <div class="term-body" id="termBody">
+            <p><span class="term-prompt">❯</span> claude code --resume 需求讨论</p>
+            <p class="term-dim"># 深色模式下终端背景沿用 --terminal-bg 令牌，与卡片层次协调，不出现浅色残留色块（v1.1 FR-6）</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============ Toast 堆叠容器（v1.1 FR-9/FR-10/FR-11）============ -->
+  <!-- ============ 全屏查看 ER（v1.2 FR-13）：固定浮层，独立大画布，与主画布共享缩放 / 平移 / 选中 / 尺寸状态；Esc 或「退出全屏」关闭 ============ -->
+  <div class="db-fs-overlay" id="dbFsOverlay" hidden role="dialog" aria-label="表关联 ER 全屏查看">
+    <div class="db-fs-head">
+      <h3>表关联 <span class="db-muted">ER · 全屏</span></h3>
+      <div class="db-legend" aria-label="图例">
+                    <span><i class="lg-new"></i>新增</span>
+                    <span><i class="lg-existing"></i>现有</span>
+                    <span><i class="lg-modified"></i>变更</span>
+                    <span><i class="lg-direct"></i>直接关联（引用字段）</span>
+                    <span><i class="lg-indirect"></i>间接关联（经中间表）</span>
+                  </div>
+      <div class="db-canvas-tools">
+        <label class="db-toggle"><input type="checkbox" id="dbOnlyRelatedFs"> 只看关联</label>
+        <button type="button" class="btn-icon-small" id="dbZoomOutFs" title="缩小">−</button>
+        <span class="db-zoom db-zoom-label" id="dbZoomLabelFs">100%</span>
+        <button type="button" class="btn-icon-small" id="dbZoomInFs" title="放大">+</button>
+        <button type="button" class="btn-icon-small" id="dbZoomFitFs" title="适应画布">⤢</button>
+        <button type="button" class="btn-ghost btn-sm" id="dbFsClose" title="退出全屏（Esc）">✕ 退出全屏</button>
+      </div>
+    </div>
+    <div class="db-canvas-body db-fs-body" id="dbFsBody"><svg id="dbErSvgFs" class="db-er-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="表关联 ER 图（全屏）"></svg></div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+</div>
+<script src="ui-demo.js" defer></script>
+</body>
+</html>
+

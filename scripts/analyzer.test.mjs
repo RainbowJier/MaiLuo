@@ -150,3 +150,70 @@ test('digest stage summarizes the discussion into a structured profile', () => {
   assert.equal(normalizeStageContract('digest', { goal: ' ', acceptance: [], openQuestions: [] }), null,
     'an entirely empty digest is not a result');
 });
+
+/* ---------------- v1.2：数据库表设计（dbDesign） ---------------- */
+
+const DB_RAW = {
+  dialect: 'PostgreSQL',
+  summary: '下单叠加优惠券',
+  tables: [
+    { id: 't_order', name: 't_order', comment: '订单', purpose: '', status: 'existing',
+      fields: [
+        { name: 'id', type: 'BIGINT', pk: true, autoIncrement: true },
+        { name: 'user_id', type: 'BIGINT', nullable: false, comment: '用户', foreignKey: 't_user.id' },
+        { name: '', type: 'INT' }
+      ],
+      indexes: [{ name: 'idx_user', columns: ['user_id', 'ghost_col'], unique: true }, { name: 'idx_user', columns: [], unique: false }] },
+    { id: 't_order', name: 't_order_item', status: 'weird',
+      fields: [{ name: 'id', type: 'BIGINT', pk: true }, { name: 'order_id', type: 'BIGINT' }, { name: 'order_id', type: 'BIGINT' }],
+      indexes: [] },
+    { id: 't_user', name: 't_user', fields: [] }
+  ],
+  relations: [
+    { id: 'a', from: { table: 't_order', columns: ['user_id'] }, to: { table: 't_user', columns: ['id'] }, cardinality: 'N:1', kind: 'direct', onDelete: 'set_null' },
+    { id: 'b', from: 't_order', to: 't_order_item' },
+    { id: 'c', from: { table: 't_order', columns: ['nope'] }, to: { table: 't_ghost', columns: ['id'] } },
+    { id: 'a', from: { table: 't_order', columns: ['x'] }, to: { table: 't_order' }, cardinality: 'N:M', desc: '自关联' }
+  ],
+  openQuestions: ['是否需要软删除？']
+};
+
+test('dbDesign prompt names the target dialect, the no-physical-FK rule and the adjust instruction', () => {
+  const prompt = buildStagePrompt('dbDesign', { requirementName: '下单叠加优惠券', frontendRel: 'frontend', backendRel: 'backend', dbDialect: 'postgresql' });
+  assert.ok(prompt.includes('下单叠加优惠券'));
+  assert.ok(prompt.includes('PostgreSQL 16'));
+  assert.ok(prompt.includes('不建物理外键'));
+  assert.match(prompt, /"tables"/);
+  assert.ok(!prompt.includes('调整模式'), 'plain generation is not adjust mode');
+
+  const adjust = buildStagePrompt('dbDesign', { requirementName: '下单', dbDesign: { tables: [{ id: 't_order', fields: [] }] }, dbAdjust: '增加退款表' });
+  assert.ok(adjust.includes('【调整模式】') && adjust.includes('增加退款表') && adjust.includes('t_order'));
+  assert.ok(adjust.includes('"mysql"'), 'unknown or missing dialect falls back to mysql');
+});
+
+test('dbDesign contract is extracted and normalized: no foreign keys, defaults, dangling refs dropped, ids deduped', () => {
+  const text = '设计如下：\n```json\n' + JSON.stringify(DB_RAW) + '\n```\n完毕';
+  const data = normalizeStageContract('dbDesign', extractStageJson('dbDesign', text));
+  assert.ok(data, 'contract extracted');
+  assert.equal(data.dialect, 'postgresql');
+  assert.deepEqual(data.openQuestions, ['是否需要软删除？']);
+  assert.equal(data.tables.length, 3);
+  const [order, item, user] = data.tables;
+  assert.equal(order.fields.length, 2, 'field without a name is dropped');
+  assert.equal(order.fields[0].nullable, false, 'primary key is never nullable');
+  assert.equal(order.fields[1].nullable, false);
+  assert.equal(order.fields[1].default, '');
+  assert.ok(!('foreignKey' in order.fields[1]), 'physical foreign-key hints are not carried into the contract');
+  assert.deepEqual(order.indexes, [{ name: 'idx_user', columns: ['user_id'], unique: true }], 'unknown columns and empty indexes are dropped');
+  assert.equal(item.id, 't_order_2', 'duplicate table ids are suffixed');
+  assert.equal(item.status, 'new', 'unknown status falls back to new');
+  assert.deepEqual(item.fields.map(f => f.name), ['id', 'order_id', 'order_id_2']);
+  assert.deepEqual(user.fields, [{ name: 'id', type: 'BIGINT', nullable: false, default: '', pk: true, autoIncrement: true, unique: false, comment: '主键' }]);
+  assert.deepEqual(data.relations, [
+    { id: 'a', from: { table: 't_order', columns: ['user_id'] }, to: { table: 't_user', columns: ['id'] }, cardinality: 'N:1', kind: 'direct', onDelete: 'set_null', desc: '' },
+    { id: 'b', from: { table: 't_order', columns: [] }, to: { table: 't_order_2', columns: [] }, cardinality: 'N:1', kind: 'indirect', onDelete: 'none', desc: '' },
+    { id: 'a_2', from: { table: 't_order', columns: [] }, to: { table: 't_order', columns: [] }, cardinality: 'N:M', kind: 'indirect', onDelete: 'none', desc: '自关联' }
+  ]);
+  assert.equal(normalizeStageContract('dbDesign', { tables: [] }), null);
+  assert.equal(extractStageJson('dbDesign', '```json\n{"nodes":[]}\n```'), null, 'other contracts are not mistaken for a table design');
+});

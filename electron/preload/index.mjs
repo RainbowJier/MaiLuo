@@ -9,6 +9,8 @@ const api = {
   saveSessions: (data) => ipcRenderer.invoke('sessions:save', data),
   loadLayouts: () => ipcRenderer.invoke('layouts:load'),
   saveLayouts: (data) => ipcRenderer.invoke('layouts:save', data),
+  /* v1.2 FR-25：库表设计 DDL / Markdown 导出到指定文件 */
+  saveExport: (p) => ipcRenderer.invoke('dbd:export', p),
   claudeCheck: () => ipcRenderer.invoke('claude:check'),
 
   /* 原生 Claude Code 终端（PTY 宿主在主进程） */
@@ -30,6 +32,7 @@ const api = {
   windowMaximize: () => ipcRenderer.invoke('window:maximize'),
   windowClose: () => ipcRenderer.invoke('window:close'),
   windowIsMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+  windowToggleDevTools: () => ipcRenderer.invoke('window:toggleDevTools'),
   onWindowState: (cb) => {
     const listener = (_e, state) => cb(state);
     ipcRenderer.on('window:state', listener);

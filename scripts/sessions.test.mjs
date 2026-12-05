@@ -95,7 +95,7 @@ test('canonicalizeSessions deduplicates by claudeId and keeps the richer workflo
   // 未开放的阶段（apiFlow）被收敛回需求讨论；数据槽位保留
   assert.equal(res.sessions[0].stage, 'discuss');
   assert.equal(res.activeId, 10, 'activeId remapped to surviving duplicate');
-  assert.deepEqual(WORKFLOW_STAGES, ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.deepEqual(WORKFLOW_STAGES, ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
 });
 
 test('canonicalizeSessions migrates removed interview steps without losing historical context', () => {

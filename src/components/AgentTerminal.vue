@@ -20,8 +20,8 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue';
-import { S, activeSession, currentStage, setContextUsage } from '../store.js';
+import { computed, onBeforeUnmount, ref } from 'vue';
+import { S, activeSession, currentStage } from '../store.js';
 import { STAGE_LABELS } from '../session-key.js';
 import ClaudeTerminal from './ClaudeTerminal.vue';
 import ContextUsageBar from './ContextUsageBar.vue';
@@ -35,16 +35,15 @@ const statusText = computed(() => {
 const statusClass = computed(() => S.analyzing ? 'running' : S.terminal.error ? 'error' : S.terminal.alive ? 'done' : '');
 /** 拖动调高期间关闭高度过渡，避免跟手延迟；开合时恢复过渡 */
 const resizing = ref(false);
+let stopDrag = null;
 
 function toggle() { S.terminalOpen = !S.terminalOpen; }
-
-/** 终端切换会话（或重开）时，用量条立即重置；新会话的回填值由 terminal:usage 事件带来。 */
-watch(() => [S.activeId, activeSession()?.claudeId], () => setContextUsage(null));
 
 /** 上边缘拖动调节高度（保持终端可见：至少 160px） */
 function startResize(ev) {
   ev.preventDefault();
   ev.stopPropagation();
+  stopDrag?.();
   resizing.value = true;
   const startY = ev.clientY;
   const startH = S.terminalHeight;
@@ -56,8 +55,12 @@ function startResize(ev) {
     resizing.value = false;
     window.removeEventListener('mousemove', move);
     window.removeEventListener('mouseup', up);
+    stopDrag = null;
   };
+  stopDrag = up;
   window.addEventListener('mousemove', move);
   window.addEventListener('mouseup', up);
 }
+
+onBeforeUnmount(() => stopDrag?.());
 </script>

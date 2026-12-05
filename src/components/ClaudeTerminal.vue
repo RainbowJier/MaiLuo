@@ -15,7 +15,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { S, activeSession, setTerminalState, recoverTerminalRequest, setContextUsage } from '../store.js';
+import { S, activeSession, setTerminalState, recoverTerminalRequest, ensureSessionUuid } from '../store.js';
 
 const hostEl = ref(null);
 const alive = ref(false);
@@ -26,29 +26,22 @@ let term = null, fit = null, unsubscribe = null, observer = null, fitTimer = nul
 
 const session = () => activeSession();
 
-function ensureUuid(s) {
-  if (!s.claudeId || !/^[0-9a-f-]{36}$/i.test(s.claudeId)) {
-    s.claudeId = crypto.randomUUID();
-  }
-  return s.claudeId;
-}
-
 async function start(s = session()) {
   if (!term || !s || !s.projectRoot) return;
-  // 用序号而不是「正在启动就直接忽略」：连着切两个菜单（或启动时归并了重复会话）时，
-  // 后一次切换不能被前一次还没返回的 IPC 吞掉——否则终端停在旧会话上，而界面已经是新菜单，
-  // 之后的分析会注入到别的组件的对话里。
+  // 用序号而不是「正在启动就直接忽略」：连着切两个需求（或启动时归并了重复会话）时，
+  // 后一次切换不能被前一次还没返回的 IPC 吞掉——否则终端停在旧会话上，而界面已经是新需求，
+  // 之后的提问会注入到别的需求的对话里。
   const seq = ++startSeq;
   starting.value = true;
   ended.value = false;
   alive.value = false;
   error.value = '';
-  // 上一个终端的 alive / error 不能带进新会话：分析必须等「这个会话的终端有了输出」才注入，
-  // 否则刚切菜单就点分析会把整段提示词粘进一个还没就绪的 TUI。
+  // 上一个终端的 alive / error 不能带进新会话：请求必须等「这个会话的终端有了输出」才注入，
+  // 否则刚切需求就点「AI 提问」会把整段提示词粘进一个还没就绪的 TUI。
   setTerminalState({ alive: false, error: '' });
   try {
     const result = await window.api.terminalStart({
-      root: s.projectRoot, sessionId: ensureUuid(s), cols: term.cols, rows: term.rows
+      root: s.projectRoot, sessionId: ensureSessionUuid(s), cols: term.cols, rows: term.rows
     });
     if (seq !== startSeq) return;   // 期间又切了会话：以最新一次为准
     if (!result?.ok) {
@@ -59,7 +52,7 @@ async function start(s = session()) {
     await recoverTerminalRequest(s.claudeId, result.busy);
     if (seq !== startSeq || !term) return;
     alive.value = true;
-    setContextUsage(result.usage || null);   // 续聊历史会话时立即恢复用量显示
+    // 复用 PTY 时的用量回填由宿主通过 terminal:usage 事件发来。
     // 复用的 PTY 不一定再输出启动消息，不能依赖下一次 data 才恢复可发送状态。
     if (result.restarted === false) setTerminalState({ alive: true, error: '' });
   } catch (e) {

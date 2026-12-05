@@ -28,7 +28,7 @@ const percent = computed(() => {
   return Math.min(100, Math.max(0, p));
 });
 
-/** 用量分级：绿（安全）→ 黄（接近自动压缩）→ 红（ imminent 压缩/写满） */
+/** 用量分级：绿（安全）→ 黄（接近自动压缩）→ 红（即将压缩/写满） */
 const level = computed(() => percent.value >= 80 ? 'danger' : percent.value >= 60 ? 'warn' : 'ok');
 
 const fmt = n => n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);

@@ -1,5 +1,4 @@
 import { reactive, computed } from 'vue';
-import { seq } from './chain.js';
 import {
   WORKFLOW_STAGES,
   ENABLED_STAGES,
@@ -11,9 +10,11 @@ import {
   createEmptyStages,
   createEmptyProfile,
   createEmptyGuide,
+  isDiscussionComplete,
   canonicalizeSessions,
 } from './session-key.js';
 import { rewriteDraftAnswer, parseNumberedAnswers, mergeAutoFillRecords, locateDraftAnswer } from './feedback.js';
+import { diffDbDesign, diffCount, makeField, makeTable, nextId, tableOf, DB_EDIT_KEYS, DB_DIALECTS, DIALECT_LABEL } from './db-design.js';
 
 const api = window.api;
 
@@ -26,6 +27,7 @@ export const S = reactive({
   claudeVersion: '',
   config: { root: '', frontend: '', backend: '' },
   configOpen: false,
+  createOpen: false,        // 新建需求命名弹窗（侧栏 + 按钮与空状态主按钮共用）
   sessions: [],             // 需求工作流列表：{ id, isRequirement, name, notes, projectRoot, claudeId, stage, stages, status, runningStage, claudeError }
   activeId: null,
   sessionSeq: 0,
@@ -42,6 +44,15 @@ export const S = reactive({
   layouts: {},              // "<claudeId>|bizFlow" 或 "<claudeId>|apiFlow|<fn>" -> { nodeName: {x,y} }
   layoutDirty: false,
   layoutHasSaved: false,
+  // v1.2 数据库表设计（Tab 2）
+  dbSelected: null,      // 当前选中的表 id
+  dbFilter: '',          // 表清单搜索词
+  dbSort: 'name',        // name | fields | relations
+  dbOnlyRelated: false,  // ER 图「只看关联」
+  dbEditing: false,      // 表详情编辑模式（FR-19）
+  dbDialect: 'mysql',    // 目标方言（FR-9），生成结果到达时按 AI 识别结果同步
+  dbChanges: {},         // [sessionId] -> { summary, count } 变更摘要（FR-22），关闭或下次生成时替换
+  dbManual: {},          // [sessionId] -> true 表设计被手动修改过（FR-20）
   toast: ''
 });
 
@@ -52,10 +63,9 @@ export const currentApiFlow = () => activeSession()?.stages?.apiFlow?.data || nu
 export const currentFunctions = () => currentApiFlow()?.functions || [];
 export const currentTasks = () => activeSession()?.stages?.tasks?.data || null;
 export const currentImplement = () => activeSession()?.stages?.implement?.data || null;
+export const currentDbDesign = () => activeSession()?.stages?.dbDesign?.data || null;
+export const dbDialectOf = () => DB_DIALECTS.some(d => d.value === S.dbDialect) ? S.dbDialect : (currentDbDesign()?.dialect || 'mysql');
 export const setTerminalState = (state) => { Object.assign(S.terminal, state); };
-
-/** 终端切到另一个会话时，用量条跟随重置（新会话的回填值由 terminal:usage 事件带过来）。 */
-export function setContextUsage(usage) { S.contextUsage = usage || null; }
 
 export const stats = computed(() => {
   const fns = currentFunctions();
@@ -132,7 +142,7 @@ function beginRequest(s, stage, guideKey = null) {
   }
   const op = {
     session: s, sessionId: ensureSessionUuid(s), requestId: crypto.randomUUID(),
-    root: S.config.root, stage, guideKey, accepted: false, sent: false
+    root: S.config.root, stage, guideKey, sent: false
   };
   pendingRequests.set(op.requestId, op);
   s.status = 'running'; s.runningStage = stage;
@@ -143,16 +153,11 @@ function beginRequest(s, stage, guideKey = null) {
   return op;
 }
 
-function acceptRequest(op) {
-  if (!ownsRequest(op) || op.accepted) return;
-  op.accepted = true;
-}
-
 function endRequest(op, { error = '', canceled = false } = {}) {
   if (!ownsRequest(op)) return;
   const s = op.session;
   pendingRequests.delete(op.requestId);
-  op.finished = true; op.canceled = canceled; op.ok = !error && !canceled;
+  op.ok = !error && !canceled;
   s.runningRequestId = null; s.runningGuideKey = null; s.runningStage = null;
   s.status = error && !canceled ? 'error' : s.stages?.[op.stage]?.data ? 'done' : 'idle';
   s.claudeError = canceled ? '' : error;
@@ -183,18 +188,28 @@ function abortSessionRequest(s) {
   persistSessions();
 }
 
+/** 把一条「问题 + 回答」写进草稿：已有同题问答块则原地覆盖（顺带清掉旧版本重复追加的块），否则追加。 */
+function upsertDraftAnswer(draft, question, answer) {
+  const cur = String(draft || '').trim();
+  const replaced = rewriteDraftAnswer(cur, question, answer);
+  if (replaced) return { text: replaced.text, replaced: true, changed: replaced.previous !== answer };
+  const block = `问题：${question}\n回答：${answer}`;
+  return { text: cur ? `${cur}\n\n${block}` : block, replaced: false, changed: true };
+}
+
 function wireEvents() {
   api.onTerminalEvent(event => {
     if (!event) return;
+    // 用量只跟随终端正在跑的会话，与请求跟踪无关（usage 事件不带 requestId，手动对话也会发）；
+    // 切换需求后迟到的旧事件不覆盖新会话的用量。
+    if (event.type === 'usage') {
+      if (event.sessionId && activeSession()?.claudeId === event.sessionId) S.contextUsage = event.usage || null;
+      return;
+    }
     const s = S.sessions.find(x => x.claudeId && x.claudeId === event.sessionId);
     const op = pendingRequests.get(event.requestId);
     if (!s || !ownsRequest(op) || op.session !== s) return;
     const active = s.id === S.activeId;
-    if (event.type === 'usage') {
-      // 用量只跟随终端正在跑的会话，与请求跟踪无关；切换需求后迟到的旧事件不覆盖新会话的用量。
-      if (activeSession()?.claudeId === event.sessionId) S.contextUsage = event.usage || null;
-      return;
-    }
     if (event.type === 'hint') { if (active) showToast(event.text, 9000); return; }
     if (event.type !== (op.stage === 'discuss' ? 'discussion' : 'analysis')) return;
     if (event.type === 'analysis' && event.stage !== op.stage) return;
@@ -204,7 +219,6 @@ function wireEvents() {
     if (event.type === 'discussion') {
       const text = String(event.text || '').trim();
       if (!text) { failRequest(op, '本轮讨论未收到文字回复，请重试'); return; }
-      acceptRequest(op);
       const fill = op.fill;
       if (op.guideKey) {
         s.replies ||= {};
@@ -221,18 +235,12 @@ function wireEvents() {
           if (!answers.length) { failRequest(op, 'AI 没有返回可用的填充内容，请重试'); return; }
           reply.autoFills = upsertAutoFillRecords(reply.autoFills, answers, now);
         } else if (fill.kind === 'draft') {
-          // AI 代填草稿：与批量填充落稿格式一致（「问题：引导问题\n回答：内容」问答块），
-          // 已有同题块则覆盖回答。问答块进了草稿，「问 AI」即可直接使用这些内容。
+          // AI 代填直接写入草稿的问答块，已有同题块则覆盖回答。
           // 回答压成单行：问答块以行定界，多行回答覆盖时会残留旧行。
           const step = GUIDE_STEPS.find(x => x.key === op.guideKey);
           const q = String(step?.question || op.guideKey).trim();
-          const oneLine = String(text || '').replace(/\s*\n+\s*/g, ' ').trim();
-          const cur = String(s.guide[op.guideKey] || '').trim();
-          const replaced = rewriteDraftAnswer(cur, q, oneLine);
-          s.guide[op.guideKey] = replaced
-            ? replaced.text
-            : (cur ? `${cur}\n\n问题：${q}\n回答：${oneLine}` : `问题：${q}\n回答：${oneLine}`);
-          persistSessions();
+          const oneLine = text.replace(/\s*\n+\s*/g, ' ').trim();
+          s.guide[op.guideKey] = upsertDraftAnswer(s.guide[op.guideKey], q, oneLine).text;
         } else if (reply) {
           const records = Array.isArray(reply.followUps) ? reply.followUps : [];
           reply.followUps = [...records, { question: fill.question, text, updatedAt: now }].slice(-MAX_FOLLOW_UPS);
@@ -245,7 +253,6 @@ function wireEvents() {
 
     const stage = op.stage;
     if (!event.data) { failRequest(op, '未收到有效的阶段结果，请重试'); return; }
-    acceptRequest(op);
     // digest 只写需求画像，不改变阶段或下游确认状态。空数组是明确清空，不是忽略。
     if (stage === 'digest') {
       const p = s.profile || createEmptyProfile();
@@ -262,6 +269,7 @@ function wireEvents() {
     }
 
     if (s.stages?.[stage]) {
+      const prevData = s.stages[stage].data;
       s.stages[stage] = { data: event.data, confirmed: false, updatedAt: new Date().toISOString() };
       const idx = WORKFLOW_STAGES.indexOf(stage);
       for (let i = idx + 1; i < WORKFLOW_STAGES.length; i++) {
@@ -269,6 +277,7 @@ function wireEvents() {
       }
       S.dataRev += 1;
       endRequest(op);
+      if (stage === 'dbDesign') onDbDesignArrived(s, prevData, event.data);
       if (active) {
         if (stage === 'apiFlow') S.currentFn = 'all';
         showToast(`✓ ${STAGE_LABELS[stage] || stage}已生成`);
@@ -327,7 +336,7 @@ export async function saveConfigFlow(cfg) {
 }
 
 /* ---------------- 需求工作流 CRUD ---------------- */
-function ensureSessionUuid(s) {
+export function ensureSessionUuid(s) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.claudeId || '')) {
     s.claudeId = crypto.randomUUID();
   }
@@ -365,6 +374,7 @@ export function createRequirement(name = '', notes = '') {
   S.activeId = s.id;
   S.currentFn = 'all';
   S.feedbackKey = null;
+  S.contextUsage = null;
   S.analyzing = false;
   S.terminalFocusNonce += 1;
   persistSessions();
@@ -390,8 +400,13 @@ export function deleteRequirement(id) {
     S.activeId = next ? next.id : null;
     S.currentFn = 'all';
     S.feedbackKey = null;
+    S.contextUsage = null;
     S.analyzing = next?.status === 'running';
-    if (!next) void api.terminalStop();
+    if (!next) {
+      S.terminalOpen = false;
+      setTerminalState({ alive: false, error: '' });
+      void api.terminalStop();
+    }
   }
   persistSessions();
 }
@@ -404,6 +419,7 @@ export function switchSession(id) {
   S.activeId = id;
   S.currentFn = 'all';
   S.feedbackKey = null;
+  S.contextUsage = null;
   S.analyzing = s.status === 'running';
   S.layoutDirty = false;
   S.layoutHasSaved = !!S.layouts[layoutKey()];
@@ -411,9 +427,25 @@ export function switchSession(id) {
 }
 
 /* ---------------- 阶段流转与确认 ---------------- */
+/** v1.2：表设计结果到达 → 方言同步、选中表校正、变更摘要（重新生成 / 调整时对比上一版） */
+function onDbDesignArrived(s, prevData, data) {
+  const diff = prevData ? diffDbDesign(prevData, data) : null;
+  S.dbChanges[s.id] = diff && diffCount(diff) ? { summary: diff, count: diffCount(diff) } : null;
+  S.dbManual[s.id] = false;
+  S.dbEditing = false;
+  S.dbDialect = data?.dialect === 'postgresql' ? 'postgresql' : 'mysql';
+  const ids = (data?.tables || []).map(t => t.id);
+  if (!ids.includes(S.dbSelected)) S.dbSelected = ids[0] || null;
+}
+
 export function setStage(stage) {
   const s = activeSession();
   if (!s || !ENABLED_STAGES.includes(stage)) return;
+  /* v1.2 门禁：需求讨论（5 步）完成前，不能进入数据库表设计 Tab（FR-4a） */
+  if (stage === 'dbDesign' && !isDiscussionComplete(s)) {
+    showToast('请先完成需求讨论（5 个步骤都有答案）');
+    return;
+  }
   s.stage = stage;
   S.currentFn = 'all';
   S.layoutDirty = false;
@@ -424,17 +456,20 @@ export function setStage(stage) {
 export function backToDiscussion() {
   const s = activeSession();
   if (!s) return;
+  const from = s.stage;
   s.stage = 'discuss';
   S.terminalFocusNonce += 1;
   persistSessions();
-  showToast('已回到需求讨论，可继续补充或修改');
+  showToast(from === 'dbDesign'
+    ? '已返回需求讨论；数据库表设计已保留，可随时回到该 Tab'
+    : '已回到需求讨论，可继续补充或修改');
 }
 
 export async function confirmAndAdvance(stage) {
   const s = activeSession();
   if (!s || !s.stages?.[stage]?.data) return;
   s.stages[stage].confirmed = true;
-  const nextMap = { bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
+  const nextMap = { dbDesign: 'bizFlow', bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
   const nextStage = nextMap[stage];
   if (!nextStage || !ENABLED_STAGES.includes(nextStage)) {
     persistSessions();
@@ -485,12 +520,17 @@ async function waitForTerminal(op, timeout = 15000) {
   return canSendRequest(op) && S.terminal.alive && !S.terminal.error;
 }
 
-export async function runStage(targetStage = currentStage()) {
+export async function runStage(targetStage = currentStage(), extra = {}) {
   const s = activeSession();
   if (!s) return;
   if (targetStage === 'discuss') { backToDiscussion(); return; }
   if (targetStage !== 'digest' && !ENABLED_STAGES.includes(targetStage)) {
     showToast('该阶段暂未开放'); return;
+  }
+  /* v1.2 门禁：讨论未完成时禁止生成表设计（含调整），双保险：即使 Tab 被绕过也拦住（FR-4a） */
+  if (targetStage === 'dbDesign' && !isDiscussionComplete(s)) {
+    showToast('请先完成需求讨论，再生成数据库表设计');
+    return;
   }
   const op = beginRequest(s, targetStage);
   if (!op) return;
@@ -513,12 +553,14 @@ export async function runStage(targetStage = currentStage()) {
         bizFlow: s.stages.bizFlow?.data || null,
         apiFlow: s.stages.apiFlow?.data || null,
         tasks: s.stages.tasks?.data || null,
+        // v1.2：目标方言；调整模式附带当前契约与指令（FR-21）
+        dbDialect: S.dbDialect,
+        ...(extra.dbAdjust ? { dbDesign: s.stages.dbDesign?.data || null, dbAdjust: String(extra.dbAdjust) } : {}),
       }
     }));
     if (!ownsRequest(op)) return;
     if (!canSendRequest(op)) { abortSessionRequest(s); return; }
     if (!result?.ok) failRequest(op, result?.error || `无法启动${STAGE_LABELS[targetStage] || '阶段'}执行`);
-    else acceptRequest(op);
   } catch (e) { failRequest(op, e?.message || '无法发送阶段指令'); }
 }
 
@@ -547,6 +589,7 @@ export function resetWorkflow() {
   s.claudeError = '';
   S.currentFn = 'all';
   S.feedbackKey = null;
+  S.contextUsage = null;
   S.analyzing = false;
   persistSessions();
   showToast('已清空当前需求内容，可重新开始讨论');
@@ -576,7 +619,6 @@ export async function quickAsk(text, { guideKey = null, answer = '', fill = null
     if (!ownsRequest(op)) return !!op.ok;
     if (!canSendRequest(op)) { abortSessionRequest(s); return false; }
     if (!result?.ok) { failRequest(op, result?.error || '发送失败'); return false; }
-    acceptRequest(op);
     return true;
   } catch (e) {
     failRequest(op, e?.message || '发送失败');
@@ -642,7 +684,6 @@ export async function askAutoFillAll(key, questions) {
     .map(question => String(question || '').trim())
     .filter(Boolean))].slice(0, MAX_AUTO_FILLS);
   if (!step || !reply || !items.length) return false;
-  if (S.analyzing) return false;
   const answer = String(s.guide?.[key] || reply.answer || '').trim();
   const list = items.map((question, i) => `${i + 1}. ${question}`).join('\n');
   const format = items.map((_, i) => `${i + 1}. 答案`).join('\n');
@@ -663,7 +704,6 @@ export async function askGuideDraft(key) {
   if (!s) return false;
   const step = GUIDE_STEPS.find(x => x.key === key);
   if (!step) return false;
-  if (S.analyzing) { showToast('正在等待当前 AI 请求完成'); return false; }
   const answer = String(s.guide?.[key] || '').trim();
   const context = composeRequirementNotes(s);
   const prompt = `【需求讨论 · ${step.title} · AI 代填】
@@ -674,26 +714,18 @@ export async function askGuideDraft(key) {
   return quickAsk(prompt, { guideKey: key, answer, fill: { kind: 'draft' } });
 }
 
-/** 把「AI 问题 + 用户现场写的回答」成段追加进该步回答草稿。 */
+/** 把「AI 问题 + 用户现场写的回答」写入该步回答草稿。 */
 export function appendQuestionAnswerToGuide(key, question, answer) {
   const s = activeSession();
   const step = GUIDE_STEPS.find(x => x.key === key);
   const q = String(question || '').trim();
   const a = String(answer || '').trim();
   if (!s || !step || !q || !a) return false;
-  const cur = String(s.guide?.[key] || '').trim();
-  const replaced = rewriteDraftAnswer(cur, q, a);
-  if (replaced) {
-    if (replaced.previous === a) { showToast('这条问答已经在回答草稿里'); return false; }
-    s.guide[key] = replaced.text;
-    persistSessions();
-    showToast(`已覆盖「${step.title}」里这条问答的回答`);
-    return true;
-  }
-  const block = `问题：${q}\n回答：${a}`;
-  s.guide[key] = cur ? `${cur}\n\n${block}` : block;
+  const res = upsertDraftAnswer(s.guide?.[key], q, a);
+  if (!res.changed) { showToast('这条问答已经在回答草稿里'); return false; }
+  s.guide[key] = res.text;
   persistSessions();
-  showToast(`问答已追加到「${step.title}」的回答草稿`);
+  showToast(res.replaced ? `已覆盖「${step.title}」里这条问答的回答` : `问答已追加到「${step.title}」的回答草稿`);
   return true;
 }
 
@@ -702,22 +734,16 @@ export function appendQuestionAnswersToGuide(key, entries) {
   const s = activeSession();
   const step = GUIDE_STEPS.find(x => x.key === key);
   if (!s || !step || !Array.isArray(entries)) return 0;
-  let text = String(s.guide?.[key] || '').trim();
+  let text = s.guide?.[key];
   let count = 0;
   for (const entry of entries) {
     const q = String(entry?.question || '').trim();
     const a = String(entry?.answer || '').trim();
     if (!q || !a) continue;
-    const replaced = rewriteDraftAnswer(text, q, a);
-    if (replaced) {
-      if (replaced.previous === a) continue;
-      text = replaced.text;
-      count += 1;
-    } else {
-      const block = `问题：${q}\n回答：${a}`;
-      text = text ? `${text}\n\n${block}` : block;
-      count += 1;
-    }
+    const res = upsertDraftAnswer(text, q, a);
+    if (!res.changed) continue;
+    text = res.text;
+    count += 1;
   }
   if (!count) return 0;
   s.guide[key] = text;
@@ -743,17 +769,16 @@ export function restoreIgnoredFeedback(key) {
   persistSessions();
 }
 
-function advanceGuideStep(s, fromKey) {
+/** 跳到 fromKey 之后第一个未填写的步骤；之后的都已填写则停在最后一步（画像提炼由独立按钮触发）。 */
+export function nextGuideStep(fromKey) {
+  const s = activeSession();
   if (!s?.guide) return;
   const idx = GUIDE_STEPS.findIndex(x => x.key === fromKey);
   if (idx < 0) return;
-  // 提交最后一步后停留在本步；画像提炼由独立按钮触发。
   const order = [...GUIDE_STEPS.keys()].slice(idx + 1);
   s.guideStep = order.find(i => !String(s.guide[GUIDE_STEPS[i].key] || '').trim()) ?? GUIDE_STEPS.length - 1;
   persistSessions();
 }
-
-export function nextGuideStep(fromKey) { advanceGuideStep(activeSession(), fromKey); }
 
 export function gotoGuideStep(i) {
   const s = activeSession();
@@ -776,7 +801,173 @@ export function openFeedback(key) {
 
 export function closeFeedback() { S.feedbackKey = null; }
 
+/* ---------------- 数据库表设计（v1.2，FR-15 ~ FR-26） ---------------- */
+
+/** FR-19 / FR-20：在现有契约上做手动修改；确认态自动退回待确认，并标记「已手动修改」 */
+function mutateDbDesign(s, fn, message) {
+  const slot = s?.stages?.dbDesign;
+  if (!slot?.data) return false;
+  fn(slot.data);
+  S.dbManual[s.id] = true;
+  if (slot.confirmed) {
+    slot.confirmed = false;
+    showToast('表设计已被手动修改，需重新确认', 2800);
+  } else if (message) {
+    showToast(message, 2000);
+  }
+  S.dataRev += 1;
+  persistSessions();
+  return true;
+}
+
+/** 修改表注释 / 用途 */
+export function updateDbTable(id, patch) {
+  const s = activeSession();
+  return mutateDbDesign(s, c => {
+    const t = tableOf(c, id);
+    if (t) for (const k of ['comment', 'purpose']) if (patch[k] != null) t[k] = String(patch[k]).trim();
+  }, patch?.comment != null ? '表注释已更新' : '');
+}
+
+/** 修改字段属性（comment / type / nullable / default）或重命名字段（同步关联与索引） */
+export function updateDbField(tableId, fieldName, patch) {
+  const s = activeSession();
+  return mutateDbDesign(s, c => {
+    const t = tableOf(c, tableId);
+    const f = t?.fields.find(x => x.name === fieldName);
+    if (!f) return;
+    for (const k of DB_EDIT_KEYS) if (patch[k] !== undefined) f[k] = k === 'nullable' ? !!patch[k] : String(patch[k]).trim();
+    if (patch.unique !== undefined) f.unique = !!patch.unique;
+    const newName = String(patch.name || '').trim();
+    if (newName && newName !== fieldName && !t.fields.some(x => x.name === newName)) {
+      f.name = newName;
+      t.indexes.forEach(ix => { ix.columns = ix.columns.map(col => (col === fieldName ? newName : col)); });
+      c.relations.forEach(r => { if (r.from.table === tableId) r.from.columns = r.from.columns.map(col => (col === fieldName ? newName : col)); if (r.to.table === tableId) r.to.columns = r.to.columns.map(col => (col === fieldName ? newName : col)); });
+    }
+  }, '字段已更新');
+}
+
+/** 新增字段（默认可空） */
+export function addDbField(tableId, partial = {}) {
+  const s = activeSession();
+  return mutateDbDesign(s, c => {
+    const t = tableOf(c, tableId);
+    if (!t) return;
+    const f = makeField({ ...partial, name: partial.name || nextId('field_', t.fields.map(x => x.name)) });
+    t.fields.push(f);
+  }, '已新增字段');
+}
+
+/** 删除字段：同步清理索引列；直接关联失去全部引用字段时一并移除 */
+export function removeDbField(tableId, fieldName) {
+  const s = activeSession();
+  return mutateDbDesign(s, c => {
+    const t = tableOf(c, tableId);
+    if (!t) return;
+    t.fields = t.fields.filter(f => f.name !== fieldName);
+    t.indexes = t.indexes.map(ix => ({ ...ix, columns: ix.columns.filter(col => col !== fieldName) })).filter(ix => ix.columns.length);
+    const before = c.relations.length;
+    c.relations = c.relations.filter(r => {
+      if (r.from.table === tableId) r.from.columns = r.from.columns.filter(col => col !== fieldName);
+      if (r.to.table === tableId) r.to.columns = r.to.columns.filter(col => col !== fieldName);
+      // 直接关联任一侧失去全部引用字段即失效（子表侧 / 父表侧都适用）
+      return !(r.kind === 'direct' && ((r.from.table === tableId && !r.from.columns.length) || (r.to.table === tableId && !r.to.columns.length)));
+    });
+    if (c.relations.length < before) showToast('已同步移除引用该字段的关联', 2200);
+  }, '字段已删除');
+}
+
+/** 新增表（含默认主键），并选中它 */
+export function addDbTable(partial = {}) {
+  const s = activeSession();
+  if (!s?.stages?.dbDesign?.data) return null;
+  let created = null;
+  mutateDbDesign(s, c => {
+    created = makeTable(partial, c.tables.map(t => t.id));
+    c.tables.push(created);
+  }, '已新增表');
+  if (created) S.dbSelected = created.id;
+  return created;
+}
+
+/** 删除表及其全部关联 */
+export function removeDbTable(id) {
+  const s = activeSession();
+  return mutateDbDesign(s, c => {
+    c.tables = c.tables.filter(t => t.id !== id);
+    c.relations = c.relations.filter(r => r.from.table !== id && r.to.table !== id);
+    if (S.dbSelected === id) S.dbSelected = c.tables[0]?.id || null;
+  }, '表已删除');
+}
+
+/** FR-9：切换目标方言（DDL 即时重新生成；下次生成 / 调整时写入提示词） */
+export function setDbDialect(dialect) {
+  if (!DB_DIALECTS.some(d => d.value === dialect)) return;
+  S.dbDialect = dialect;
+  showToast(`DDL 已切换为 ${DIALECT_LABEL[dialect]}，下次生成 / 调整将按该方言`, 2400);
+}
+
+/** FR-22：关闭变更摘要卡片 */
+export function dismissDbChanges(sessionId = S.activeId) {
+  if (sessionId != null) delete S.dbChanges[sessionId];
+}
+
+/** FR-21：按自然语言指令调整表设计：AI 在现有契约基础上返回完整契约 */
+export async function adjustDbDesign(instruction) {
+  const s = activeSession();
+  const text = String(instruction || '').trim();
+  if (!s) return;
+  if (!text) { showToast('请输入调整指令', 2200); return; }
+  if (!s.stages?.dbDesign?.data) { showToast('请先生成表设计', 2200); return; }
+  return runStage('dbDesign', { dbAdjust: text });
+}
+
+/** FR-25：导出文本文件：优先走主进程保存对话框，不可用时回退为浏览器下载 */
+export async function saveTextFile({ name, content, filters = [{ name: 'Text', extensions: ['txt'] }] }) {
+  if (typeof api.saveExport === 'function') {
+    try {
+      const r = await api.saveExport(plain({ name, content, filters }));
+      if (r && r.ok === false && r.error) showToast(`导出失败：${r.error}`, 3000);
+      return !!r?.ok;
+    } catch (e) {
+      showToast(e?.message || '导出失败', 3000);
+      return false;
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+    return true;
+  }
+  return false;
+}
+
 /* ---------------- 布局 ---------------- */
+/** ER 布局静默持久化（拖动 / 缩放节点时自动保存，不弹 toast；FR-28） */
+export function saveLayoutQuiet(map, key = layoutKey()) {
+  S.layouts[key] = plain(map);
+  S.layoutDirty = false;
+  api.saveLayouts(plain(S.layouts)).catch(() => {});
+}
+/** 复制文本到剪贴板（非安全上下文回退 execCommand） */
+export async function copyText(text, message = '已复制到剪贴板') {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    }
+    showToast(message, 2200);
+    return true;
+  } catch (e) { showToast('复制失败，请手动选择文本', 3000); return false; }
+}
 export function layoutKey() {
   const s = activeSession();
   const st = s?.stage || 'discuss';
@@ -811,4 +1002,3 @@ export const graphSubtitle = computed(() => {
   const f = currentFunctions().find(x => x.id === S.currentFn);
   return f ? `${f.name} · ${f.method.toUpperCase()} ${f.url}` : '';
 });
-export { seq };

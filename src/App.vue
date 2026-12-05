@@ -2,9 +2,9 @@
   <div class="app-shell">
     <TitleBar />
     <Sidebar />
-    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen }">
+    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen && S.activeId != null }">
       <DetailPanel />
-      <AgentTerminal />
+      <AgentTerminal v-if="S.activeId != null" />
     </div>
   </div>
   <ConfigModal />

@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, screen } from 'electron';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs';
@@ -106,6 +107,13 @@ function createWindow() {
   wc.on('did-fail-load', (_e, code, desc, url) => debugLog(`did-fail-load ${code} ${desc} ${url}`));
   wc.on('render-process-gone', (_e, d) => debugLog(`render-process-gone ${JSON.stringify(d)}`));
   wc.on('did-finish-load', () => debugLog(`did-finish-load ${wc.getURL()}`));
+  // 开发者工具快捷键（自定义标题栏没有系统菜单，默认 F12 / Ctrl+Shift+I 不生效）
+  wc.on('before-input-event', (_e, input) => {
+    if (input.type !== 'keyDown') return;
+    if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
+      wc.toggleDevTools();
+    }
+  });
 
   // electron-vite v2 在 dev 模式注入 ELECTRON_RENDERER_URL
   const devUrl = process.env.ELECTRON_RENDERER_URL || process.env.EVITE_DEV_SERVER_URL;
@@ -168,10 +176,22 @@ ipcMain.handle('sessions:save', async (_e, data) => { await writeJson('sessions.
 ipcMain.handle('layouts:load', async () => readJson('layouts.json', {}));
 ipcMain.handle('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });
 
+/* 库表设计导出（v1.2 FR-25）：系统保存对话框 + 写文件；取消返回 { ok: false, canceled: true } */
+ipcMain.handle('dbd:export', async (_e, payload = {}) => {
+  const name = path.basename(String(payload.name || 'export'));
+  if (typeof payload.content !== 'string' || !name) return { ok: false, error: '参数无效' };
+  const r = await dialog.showSaveDialog(win, {
+    defaultPath: name,
+    filters: [...(Array.isArray(payload.filters) ? payload.filters : []), { name: '所有文件', extensions: ['*'] }],
+  });
+  if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+  writeFileSync(r.filePath, payload.content, 'utf8');
+  return { ok: true, path: r.filePath };
+});
+
 ipcMain.handle('claude:check', async () => {
   // 与终端走同一个解析器（原生 claude.exe，不经 shell）：状态栏显示「已检测到」时，
   // 终端就一定能启动；只认 PATH 里的 .cmd 垫片会让两边结论不一致。
-  const { execFile } = await import('node:child_process');
   try {
     const exe = resolveClaudeExecutable();
     const stdout = await new Promise((resolve, reject) =>
@@ -187,6 +207,7 @@ ipcMain.handle('window:minimize', () => { if (win && !win.isDestroyed()) win.min
 ipcMain.handle('window:maximize', () => { if (win && !win.isDestroyed()) win.isMaximized() ? win.unmaximize() : win.maximize(); return true; });
 ipcMain.handle('window:close', () => { if (win && !win.isDestroyed()) win.close(); return true; });
 ipcMain.handle('window:isMaximized', () => win && !win.isDestroyed() ? win.isMaximized() : false);
+ipcMain.handle('window:toggleDevTools', () => { if (win && !win.isDestroyed()) win.webContents.toggleDevTools(); return true; });
 
 app.whenReady().then(() => {
   createWindow();

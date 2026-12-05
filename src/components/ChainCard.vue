@@ -70,8 +70,8 @@ import { seq, BAR_LETTER, BAR_TITLE } from '../chain.js';
 import { selectFn } from '../store.js';
 
 const props = defineProps({ fn: Object });
-// 直接调用 store：此前写在 defineEmits 的校验函数里，而 Vue 只在开发构建里调用
-// emits 校验器，生产包里点卡片头部没有任何反应。
+// 直接调用 store：不要改回 defineEmits 的校验函数，Vue 只在开发构建里调用 emits 校验器，
+// 生产包里点卡片头部会没有任何反应。
 
 const expanded = ref(false);
 const all = computed(() => seq(props.fn));

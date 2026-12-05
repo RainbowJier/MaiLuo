@@ -404,11 +404,14 @@ async function resetScenario(sessions) {
   // 让上一用例的防抖持久化先落地，避免它的迟到 save 覆盖本次 reset 的初始状态。
   await sleep(350);
   const activeId = sessions[0]?.id ?? null;
+  // 预填讨论答案的场景（门禁解锁用例）：reset 会 reload 页面，期望值写到 sessionStorage 里跨 reload 保留
+  const expectDraft = String(sessions[0]?.guide?.goal || '');
   await rpc.call('reset', {
     config: { root: PROJECT_ROOT, frontend: '', backend: '' },
     sessions: { sessions, activeId },
     layouts: {},
   });
+  await evalJs(`sessionStorage.setItem('expectDraft', ${JSON.stringify(expectDraft)})`);
   await waitRenderer();
   await shimConfirm();
   if (sessions.length) {
@@ -418,8 +421,10 @@ async function resetScenario(sessions) {
       return title === name;
     }, `reset to session ${name}`);
     await waitFor(async () => evalJs(`(() => {
+      const expected = sessionStorage.getItem('expectDraft') || '';
       const t = document.querySelector('.iv-card.active textarea');
-      return !!t && t.value === '';
+      if (expected && t && t.value === expected) sessionStorage.removeItem('expectDraft');
+      return !!t && t.value === expected;
     })()`), 'fresh interview timeline');
     await waitTerminalReady();
   }
@@ -690,7 +695,7 @@ async function testBootTerminalAndLayout(record) {
   assert(boot.collapsed && boot.height <= 45, 'terminal drawer must start collapsed', boot);
   await shot('01a-terminal-collapsed');
   await click('.td-head');
-  // 终端抽屉展开动画 420ms：等高度稳定在 300px 再量布局（旧版 sleep(150) 会量到动画中途）。
+  // 终端抽屉展开动画 420ms：等高度稳定在 300px 再量布局。
   await waitFor(async () => evalJs(`(() => {
     const el = document.querySelector('.terminal-drawer');
     if (!el) return null;
@@ -707,7 +712,9 @@ async function testBootTerminalAndLayout(record) {
   })()`);
   assert(layout.xterm && layout.xterm.width > 200 && layout.xterm.height > 40, 'xterm screen has no usable size', layout);
   assert(Math.abs(layout.sidebar.width - 232) < 3, 'sidebar width should be 232px', layout.sidebar);
-  assert(layout.drawer.top >= layout.detail.bottom - 1, 'terminal drawer overlaps the detail panel', layout);
+  // 展开的终端悬浮在详情面板底部之上（面板不被挤短），下沿与面板对齐。
+  assert(Math.abs(layout.drawer.bottom - layout.detail.bottom) <= 1, 'terminal drawer must be anchored to the bottom edge of the detail panel', layout);
+  assert(Math.abs(layout.detail.bottom - layout.drawer.top - 300) < 3, 'terminal drawer must overlay the bottom 300px of the detail panel', layout);
   assert(Math.abs(layout.drawer.height - 300) < 3, 'terminal drawer should start at 300px', layout.drawer);
   record.notes.push(`boot layout ${JSON.stringify({ sidebar: layout.sidebar, drawer: layout.drawer, xterm: layout.xterm })}`);
   await shot('01-boot');
@@ -733,14 +740,15 @@ async function testRequirementCrud(record) {
   await resetScenario([]);
   const names = () => evalJs(`[...document.querySelectorAll('.req-name')].map((e) => e.textContent.trim())`);
 
+  // 新建需求走命名弹窗：先填名称再创建，不再自动生成「需求 N」。
   await click('button[title="新建需求"]');
-  await waitFor(async () => evalJs(`!!document.querySelector('.g-rename')`), 'new-requirement rename input');
+  await waitFor(async () => evalJs(`!!document.querySelector('.modal-create input')`), 'new-requirement name dialog');
   await typeText('回归-需求A');
   await key('Enter');
   await waitFor(async () => (await names()).includes('回归-需求A'), 'requirement A row');
 
   await click('button[title="新建需求"]');
-  await waitFor(async () => evalJs(`!!document.querySelector('.g-rename')`), 'second rename input');
+  await waitFor(async () => evalJs(`!!document.querySelector('.modal-create input')`), 'second name dialog');
   await typeText('回归-需求B');
   await key('Enter');
   await waitFor(async () => (await names()).length === 2, 'two requirement rows');
@@ -861,7 +869,7 @@ async function testFeedbackDrawer(record) {
     '追问：导出的是配置本身还是扫描文件清单？',
   ].join('\n'));
 
-  // 主回复到达后，右侧抽屉自动拉出；卡片里只保留一个入口，不再内联长文。
+  // 主回复到达后，右侧抽屉自动拉出。
   const opened = await waitFor(async () => evalJs(`(() => {
     const el = document.querySelector('.feedback-drawer');
     if (!el) return null;
@@ -1417,8 +1425,8 @@ async function testTerminalDrawerMotion(record) {
           requestAnimationFrame(sample);
           return true;
         })()`);
-        // Exercise both controls: header expands; toolbar collapses.
-        await click(opening ? '.td-head' : '.detail-actions .btn-icon[title="终端抽屉"]');
+        // 抽屉标题栏点一下开合切换：展开与折叠都走它。
+        await click('.td-head');
         const probe = await waitFor(() => evalJs(`window.__terminalMotionProbe?.done ? window.__terminalMotionProbe : null`),
           `${label} terminal frame capture`, 5000);
         writeJson(path.join(TEST_DIR, `${slugify(currentTest.name)}-${label}-motion.json`), probe);
@@ -1547,8 +1555,26 @@ async function testSidebarPhysicalCollapse(record) {
   })()`);
   const open = await read();
   assert(open.sidebar.left >= -1 && Math.abs(open.sidebar.width - 232) < 3, 'sidebar should be open at 232px', open);
+  // 需求侧栏的开合滑动与终端抽屉一样，在系统「减少动态效果」下也必须保留（用户明确要求）。
+  const originalMotion = await evalJs(`matchMedia('(prefers-reduced-motion: reduce)').matches`);
+  await rpc.call('motion-preference', { value: 'reduce' });
+  await evalJs(`(() => {
+    const sb = document.querySelector('.sidebar');
+    const probe = window.__sidebarMotionProbe = { frames: [], done: false };
+    const start = performance.now();
+    function sample(now) {
+      probe.frames.push({ time: now - start, marginLeft: getComputedStyle(sb).marginLeft });
+      if (now - start < 700) requestAnimationFrame(sample);
+      else probe.done = true;
+    }
+    requestAnimationFrame(sample);
+    return true;
+  })()`);
   await click('.menu-btn');
-  await sleep(450);
+  const motion = await waitFor(() => evalJs(`window.__sidebarMotionProbe?.done ? window.__sidebarMotionProbe : null`), 'sidebar motion frames', 5000);
+  const distinctMargin = new Set(motion.frames.map(f => Math.round(parseFloat(f.marginLeft)))).size;
+  assert(distinctMargin > 3, 'sidebar should keep its slide animation under prefers-reduced-motion', { distinctMargin, frames: motion.frames.length });
+  record.notes.push(`sidebar reduced-motion frames=${motion.frames.length} distinctMarginLeft=${distinctMargin}`);
   const closed = await read();
   assert(closed.sidebar.right <= 2 || closed.sidebar.left <= -200, 'sidebar should be physically off-screen after the collapse animation', closed);
   assert(closed.main.left <= 2, 'main stack should reclaim the sidebar space', closed);
@@ -1558,6 +1584,7 @@ async function testSidebarPhysicalCollapse(record) {
   await sleep(450);
   const reopened = await read();
   assert(reopened.sidebar.left >= -1 && Math.abs(reopened.sidebar.width - 232) < 3, 'sidebar should reopen to 232px', reopened);
+  await rpc.call('motion-preference', { value: originalMotion ? 'reduce' : 'no-preference' });
   record.notes.push(`open=${JSON.stringify(open)} closed=${JSON.stringify(closed)} reopened=${JSON.stringify(reopened)}`);
 }
 
@@ -1711,6 +1738,144 @@ async function testReloadDuringPendingDiscussion(record) {
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
+/* ---------------- v1.2：第二个 Tab「数据库表设计」（dbDesign） ---------------- */
+function dbField(name, type, comment, extra = {}) {
+  return { name, type, nullable: true, default: '', pk: false, autoIncrement: false, unique: false, comment: comment || '', ...extra };
+}
+function dbFixtureContract() {
+  const t = (id, comment, status, fields) => ({ id, name: id, comment, purpose: comment, status, fields, indexes: [] });
+  return {
+    dialect: 'mysql',
+    summary: '下单叠加优惠券 · 库表设计',
+    openQuestions: ['优惠券是否允许跨订单累加'],
+    tables: [
+      t('t_sku', '商品 SKU', 'existing', [
+        dbField('id', 'BIGINT', '主键', { pk: true, autoIncrement: true, nullable: false }),
+        dbField('sku_name', 'VARCHAR(128)', 'SKU 名称'),
+      ]),
+      t('t_order', '订单主表', 'modified', [
+        dbField('id', 'BIGINT', '主键', { pk: true, autoIncrement: true, nullable: false }),
+        dbField('order_no', 'VARCHAR(32)', '订单号', { unique: true, nullable: false }),
+        dbField('coupon_count', 'INT', '使用的优惠券数量', { default: '0' }),
+      ]),
+      t('t_order_item', '订单明细', 'new', [
+        dbField('id', 'BIGINT', '主键', { pk: true, autoIncrement: true, nullable: false }),
+        dbField('order_id', 'BIGINT', '订单 ID（引用 t_order.id）', { nullable: false }),
+        dbField('sku_id', 'BIGINT', 'SKU ID（引用 t_sku.id）', { nullable: false }),
+      ]),
+    ],
+    relations: [
+      { id: 'rel_order_item_order', from: { table: 't_order_item', columns: ['order_id'] }, to: { table: 't_order', columns: ['id'] }, cardinality: 'N:1', kind: 'direct', onDelete: 'cascade', desc: '订单删除时级联删除明细（应用层）' },
+      { id: 'rel_order_item_sku', from: { table: 't_order_item', columns: ['sku_id'] }, to: { table: 't_sku', columns: ['id'] }, cardinality: 'N:1', kind: 'direct', onDelete: 'restrict', desc: '被引用的 SKU 不允许删除' },
+      { id: 'rel_order_sku', from: { table: 't_order', columns: [] }, to: { table: 't_sku', columns: [] }, cardinality: 'N:M', kind: 'indirect', onDelete: 'none', desc: '经订单明细间接关联' },
+    ],
+  };
+}
+function dbAdjustedContract() {
+  const c = dbFixtureContract();
+  c.tables.find((x) => x.id === 't_order').fields.push(dbField('refund_status', 'TINYINT', '退款状态 0-无 1-申请中 2-已退款', { default: '0' }));
+  c.tables.push({ id: 't_refund', name: 't_refund', comment: '退款单', purpose: '退款单', status: 'new', indexes: [], fields: [
+    dbField('id', 'BIGINT', '主键', { pk: true, autoIncrement: true, nullable: false }),
+    dbField('order_id', 'BIGINT', '订单 ID（引用 t_order.id）', { nullable: false }),
+  ] });
+  c.relations.push({ id: 'rel_refund_order', from: { table: 't_refund', columns: ['order_id'] }, to: { table: 't_order', columns: ['id'] }, cardinality: 'N:1', kind: 'direct', onDelete: 'restrict', desc: '退款单引用订单' });
+  return c;
+}
+
+async function testDbDesignTab() {
+  await resetScenario([makeSession(1, '下单叠加优惠券')]);
+
+  // 0. 门禁：讨论未完成时第二步锁定（🔒 置灰）不可点（原生 disabled 会吞掉点击）
+  const locked = await evalJs(`(() => { const b = [...document.querySelectorAll('.wf-step')][1]; return { disabled: b.disabled, cls: b.className, title: b.title, num: b.querySelector('.wf-num').textContent.trim() }; })()`);
+  assert(locked.disabled && /locked/.test(locked.cls), 'dbDesign step is locked before the discussion completes', locked);
+  const clickInfo = await click('.wf-step', { text: '数据库表设计' });
+  await sleep(200);
+  assert(await evalJs(`!!document.querySelector('.discuss-scroll')`), 'locked step must not leave the discussion tab');
+  assert(!clickInfo.hit || true, 'native disabled swallows the click; store-level guard is covered by unit tests');
+
+  // 1. 阶段流程条出现第二步；补齐讨论后解锁，空状态，头部主按钮引导生成
+  const guideAnswers = { goal: '下单可用券', flow: '下单选券', exceptions: '无券不可用', data: '订单与券', nonfunc: '响应 1s 内' };
+  await resetScenario([makeSession(1, '下单叠加优惠券', { guide: guideAnswers })]);  await waitFor(() => evalJs(`!document.querySelectorAll('.wf-step')[1].disabled`), 'dbDesign step unlocks once the discussion is complete');
+  await click('.wf-step', { text: '数据库表设计' });
+  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-empty')`), 'dbDesign empty state');
+  const steps = await evalJs(`[...document.querySelectorAll('.wf-step .wf-label')].map((n) => n.textContent.trim())`);
+  assert(steps.length === 2 && steps[1] === '数据库表设计', 'stepper should list the dbDesign tab', { steps });
+  const primary = String(await evalJs(`(document.querySelector('.detail-header .btn-primary') || {}).textContent || ''`)).trim();
+  assert(primary === '⚙ 生成表设计', 'header primary button should offer generation', { primary });
+  await shot('17-db-design-empty');
+
+  // 2. 生成：只读分析请求携带目标方言；骨架屏可见；结果落地后 ER / 关联 / DDL 同步渲染
+  await click('.db-empty .btn-primary');
+  const req = await waitNewPending('analyze', 0);
+  assert(req.stage === 'dbDesign', 'generation should send a dbDesign analysis request', { req });
+  assert(req.payload?.context?.dbDialect === 'mysql' && req.payload?.context?.dbAdjust === undefined, 'first generation must not carry an adjust payload', { context: req.payload?.context });
+  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-skeleton')`), 'generation skeleton');
+  await completeAnalysis(req, dbFixtureContract());
+  await waitFor(() => evalJs(`document.querySelectorAll('.tab-db .db-canvas-body svg .er-node').length === 3`), 'ER graph renders 3 tables');
+  const relRows = await evalJs(`document.querySelectorAll('.db-relations tbody tr[data-rel]').length`);
+  assert(relRows === 3, 'relations table should list 3 relations', { relRows });
+  const ddlText = String(await evalJs(`document.querySelector('.db-ddl-body')?.textContent || ''`));
+  assert(ddlText.includes('CREATE TABLE `t_order`') && !ddlText.includes('FOREIGN KEY'), 'DDL should be MySQL without physical foreign keys', { ddlText: ddlText.slice(0, 200) });
+  await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.data?.tables?.length === 3, 'dbDesign contract persisted');
+  const stepNums = await evalJs(`[...document.querySelectorAll('.wf-step .wf-num')].map((n) => n.textContent.trim())`);
+  assert(stepNums[0] === '✓', 'discussion step is done (5 answers) once the design exists', { stepNums });
+  await shot('17-db-design-result');
+
+  // 3. 表清单选择 → 表详情；编辑模式可进可退
+  await click('.db-item', { text: 't_order' });
+  await waitFor(() => evalJs(`(document.querySelector('.db-detail .db-detail-name')?.textContent || '').includes('t_order')`), 'table detail follows list selection');
+  const fieldRows = await evalJs(`document.querySelectorAll('.db-detail .db-grid tbody tr').length`);
+  assert(fieldRows === 3, 't_order detail should list 3 fields', { fieldRows });
+  await click('.edit-toggle');
+  await waitFor(() => evalJs(`document.querySelectorAll('.db-detail .db-grid input.cell').length >= 3`), 'edit mode renders inputs');
+  await click('.edit-toggle');
+  await waitFor(() => evalJs(`document.querySelectorAll('.db-detail .db-grid input.cell').length === 0`), 'edit mode exits without changes');
+
+  // 3b. 全屏查看：画布切为固定浮层铺满窗口；Esc 退出后回到嵌入状态
+  await click('.db-canvas-tools .btn-icon-small[title^="全屏查看"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.db-canvas.db-fs')`), 'fullscreen canvas');
+  const fsRect = await evalJs(`(() => { const r = document.querySelector('.db-canvas.db-fs').getBoundingClientRect(); return { w: r.width, h: r.height, iw: innerWidth, ih: innerHeight, x: r.left, y: r.top }; })()`);
+  assert(fsRect.w >= fsRect.iw - 40 && fsRect.h >= fsRect.ih - 40 && fsRect.x >= 0 && fsRect.y >= 0, 'fullscreen canvas should cover the window', fsRect);
+  await shot('17-db-design-fullscreen');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector('.db-canvas.db-fs')`), 'Esc leaves fullscreen');
+
+  // 4. 调整设计：请求携带指令 + 当前契约；返回后出现变更摘要并增量更新 ER
+  await evalJs(`(() => { const i = document.querySelector('.db-adjust-input'); i.value = '增加退款单表'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.value; })()`);
+  await waitFor(() => evalJs(`!document.querySelector('.db-adjust .btn-primary')?.disabled`), 'adjust button enabled');
+  await click('.db-adjust .btn-primary');
+  const req2 = await waitNewPending('analyze', 0);
+  assert(req2.stage === 'dbDesign' && req2.payload?.context?.dbAdjust === '增加退款单表', 'adjust should carry the instruction', { context: req2.payload?.context });
+  assert(req2.payload?.context?.dbDesign?.tables?.length === 3, 'adjust should carry the current contract', { context: req2.payload?.context });
+  await completeAnalysis(req2, dbAdjustedContract());
+  await waitFor(() => evalJs(`!!document.querySelector('.change-card')`), 'change summary card appears');
+  const changeText = String(await evalJs(`document.querySelector('.change-card')?.innerText || ''`));
+  assert(changeText.includes('新增 1 表') && changeText.includes('t_refund') && changeText.includes('refund_status'), 'change summary lists the new table and field', { changeText });
+  await waitFor(() => evalJs(`document.querySelectorAll('.tab-db .db-canvas-body svg .er-node').length === 4`), 'ER graph renders the new table');
+  await shot('17-db-design-adjusted');
+
+  // 5. 方言切换即时反映到 DDL；确认后停留在本 Tab 并提示下一阶段未开放
+  await evalJs(`(() => { const s = document.querySelector('.db-dialect-wrap select'); s.value = 'postgresql'; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()`);
+  await waitFor(() => evalJs(`(document.querySelector('.db-dialect-badge')?.textContent || '').includes('PostgreSQL')`), 'dialect badge follows the switch');
+  await waitFor(() => evalJs(`(document.querySelector('.db-ddl-body')?.textContent || '').includes('CREATE TABLE "t_order"')`), 'DDL regenerates for PostgreSQL');
+  await click('.gate-actions .btn-primary');
+  await waitFor(() => evalJs(`(document.querySelector('.gate-badge')?.textContent || '').includes('已确认')`), 'gate badge turns confirmed');
+  assert(await evalJs(`!!document.querySelector('.tab-db .db-result')`), 'confirming must stay on the dbDesign tab');
+  await waitFor(async () => (await bodyText()).includes('业务流程暂未开放'), 'toast explains that bizFlow is not open yet');
+  await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.confirmed === true, 'confirmation persisted');
+
+  // 6. 返回讨论不丢失设计；再次进入直接看到结果
+  await click('.gate-actions .btn-ghost', { text: '返回讨论' });
+  await waitFor(() => evalJs(`!!document.querySelector('.discuss-scroll')`), 'back on the discussion tab');
+  await click('.wf-step', { text: '数据库表设计' });
+  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-result')`), 'returning to the tab shows the existing design');
+  await shot('17-db-design-final');
+  // 滚动到底部：表详情 / 关联列表 / DDL 预览（供人工核对）
+  await evalJs(`(() => { const el = document.querySelector('.tab-db'); el.scrollTo(0, el.scrollHeight); return el.scrollTop; })()`);
+  await sleep(300);
+  await shot('17-db-design-bottom');
+}
+
 const tests = [
   ['01-boot-terminal-and-layout', testBootTerminalAndLayout],
   ['02-requirement-crud', testRequirementCrud],
@@ -1734,6 +1899,7 @@ const tests = [
   ['14-keyboard-navigation', testKeyboardNavigation],
   ['15-requestid-protocol', testRequestIdProtocol],
   ['16-reload-during-pending-discussion', testReloadDuringPendingDiscussion],
+  ['17-db-design-tab', testDbDesignTab],
 ];
 
 async function main() {

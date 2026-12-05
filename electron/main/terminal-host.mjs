@@ -140,6 +140,8 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     if (term && term.root === root && term.sessionId === sessionId) {
       const a = term.analysis;
       const busy = a && !a.done ? { requestId: a.requestId, kind: a.kind, stage: a.stage } : null;
+      // 渲染层重载后不记得用量：复用 PTY 时把当前用量一并带回。
+      if (term.usage) emit({ type: 'usage', sessionId, usage: term.usage });
       return { ok: true, restarted: false, busy };
     }
     stop(false);
@@ -160,8 +162,11 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     }
     term = { pty, root, sessionId, file, byteOffset: fileSize(file), pending: '', decoder: new StringDecoder('utf8'),
       lastChange: now(), analysis: null, usage: null };
-    term.usage = scanUsage(file);   // 续聊历史会话时立即恢复用量显示
-    if (term.usage) emit({ type: 'usage', sessionId, usage: term.usage });
+    const usage = scanUsage(file);   // 续聊历史会话时立即恢复用量显示
+    if (usage) {
+      term.usage = { ...usage, sessionId };
+      emit({ type: 'usage', sessionId, usage: term.usage });
+    }
     // 切换会话后旧 PTY 可能还有尾包输出：不能转发给新会话的终端，也不能让它把新终端标成 alive
     pty.onData(chunk => { if (term && term.pty === pty) emit({ type: 'data', sessionId, chunk }); });
     pty.onExit(({ exitCode } = {}) => {

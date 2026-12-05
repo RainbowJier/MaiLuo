@@ -15,7 +15,7 @@ const props = defineProps({
 const area = ref(null);
 let chart = null;
 let dragInfo = null;
-const emit = defineEmits([]);
+let ro = null;
 
 function render() {
   if (!area.value) return;
@@ -109,7 +109,6 @@ onMounted(() => {
   ro = new ResizeObserver(() => chart?.resize());
   ro.observe(area.value);
 });
-let ro = null;
 onBeforeUnmount(() => {
   ['mousemove', 'pointermove'].forEach(t => window.removeEventListener(t, onMove));
   ['mouseup', 'pointerup'].forEach(t => window.removeEventListener(t, onUp));

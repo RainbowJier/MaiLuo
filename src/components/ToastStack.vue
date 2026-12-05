@@ -12,9 +12,8 @@
 
 <script setup>
 /**
- * 全局 Toast 堆叠容器（FR-9~11）。
- * 数据源仍是 store 的 S.toast（业务层零改动）：每次 S.toast 变为非空字符串就推入一条提示，
- * 支持四类（success / error / warning / info）按文案关键字推断、堆叠展示、自动消失与手动关闭。
+ * 全局 Toast 堆叠容器：每次 S.toast 变为非空字符串就推入一条提示，
+ * 类型（success / error / warning / info）按文案关键字推断，堆叠展示、自动消失、可手动关闭。
  */
 import { ref, watch, onBeforeUnmount } from 'vue';
 import { S } from '../store.js';
@@ -26,9 +25,9 @@ let seq = 0;
 
 function inferType(text) {
   const t = String(text || '');
-  if (/失败|错误|异常|不能为空|无法|未连接|启动失败|错误/i.test(t)) return 'error';
+  if (/失败|错误|异常|不能为空|无法|未连接|未能|未收到|没有返回|超时/.test(t)) return 'error';
   if (/请先|请配置|警告|注意|尚未|未选择|未配置|最多|已忽略/.test(t)) return 'warning';
-  if (/成功|已完成|已保存|已确认|已填入|已追加|已复制|已连接/.test(t)) return 'success';
+  if (/^✓|成功|已完成|已保存|已确认|已填入|已追加|已复制|已连接/.test(t)) return 'success';
   return 'info';
 }
 
@@ -36,7 +35,10 @@ function push(text) {
   const id = ++seq;
   const type = inferType(text);
   items.value.push({ id, text, type });
-  if (items.value.length > 4) items.value.shift();
+  if (items.value.length > 4) {
+    const dropped = items.value.shift();
+    if (dropped) clear(dropped.id);
+  }
   arm(id, type === 'error' ? 6000 : 3200);
 }
 function arm(id, ms) {
@@ -57,5 +59,5 @@ function dismiss(id) {
 watch(() => S.toast, (val, old) => {
   if (val && val !== old) push(val);
 });
-onBeforeUnmount(() => timers.forEach(clear));
+onBeforeUnmount(() => timers.forEach((_timer, id) => clear(id)));
 </script>

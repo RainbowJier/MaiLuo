@@ -1,6 +1,6 @@
-/** 链路图/链路条的纯数据构建（与 UI demo 同一套配色与布局算法） */
+/** 链路图/链路条的纯数据构建 */
 
-export const NODE_STYLE = {
+const NODE_STYLE = {
   vue:  { bg: '#FFFFFF', border: '#D97757', bw: 2.5, label: '#C15F3C' },
   api:  { bg: '#C99B7A' },
   http: { bg: '#5F7D58' },
@@ -13,8 +13,7 @@ export const NODE_STYLE = {
   decision: { bg: '#B08034' },
   end:      { bg: '#5A6E8C' },
 };
-/** HTTP 节点统一使用 GET 的绿色（不再按方法着色） */
-export const METHOD_COLOR = { get: '#5F7D58', post: '#5F7D58', put: '#5F7D58', delete: '#5F7D58' };
+const HTTP_COLOR = NODE_STYLE.http.bg;
 export const BAR_LETTER = { vue: 'V', api: 'A', http: 'M' };
 export const BAR_TITLE = { vue: 'Vue 事件函数', api: 'API 封装', http: 'HTTP 请求', check: '参数校验', logic: '业务逻辑', data: '数据读写' };
 
@@ -99,7 +98,7 @@ export function buildAllGraph(functions, width = 900) {
     const tail = fn.url.split('/').filter(Boolean).pop() || '/';
     const httpName = `${fn.id}::${fn.method.toUpperCase()} ${tail}`;
     nodes.push(baseNode(httpName, httpX, y, 42, 'http', {
-      bg: METHOD_COLOR[fn.method],
+      bg: HTTP_COLOR,
       short: `${fn.name}\n${fn.method.toUpperCase()} ${tail}`,
       tip: `${escapeHtml(fn.url)}<br>${escapeHtml(paramSummary(fn))}`
     }));
@@ -129,7 +128,7 @@ export function buildFnGraph(fn) {
   const yMid = 170;
   main.forEach((step, i) => {
     let bg;
-    if (step.t === 'http') bg = METHOD_COLOR[fn.method];
+    if (step.t === 'http') bg = HTTP_COLOR;
     const name = `${i}. ${step.n}`;
     const pos = i % 2 === 0 ? 'bottom' : 'top';
     nodes.push(baseNode(name, startX + i * gap, yMid, step.t === 'vue' ? 48 : 40, step.t, {

@@ -11,8 +11,8 @@
         <span class="detail-path">{{ subtitlePath }}</span>
       </div>
       <div class="detail-actions">
-        <button class="btn-icon" :class="{ active: S.terminalOpen }" title="终端抽屉" @click="S.terminalOpen = !S.terminalOpen">
-          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+        <button class="btn-icon" title="开发者工具（F12）" @click="window.api?.windowToggleDevTools?.()">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
             <rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M5.5 8l2.5 2.5L5.5 13M10 13.5h4.5"/>
           </svg>
         </button>
@@ -21,7 +21,7 @@
             <path d="M16.5 8A6.5 6.5 0 1 0 17 12"/><path d="M17 4v4h-4"/>
           </svg>
         </button>
-        <button v-if="session && STEPS.length > 1" class="btn-primary" :disabled="!S.analyzing && !canRun" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
+        <button v-if="session && STEPS.length > 1" class="btn-primary" :disabled="(!S.analyzing && !canRun) || (stage === 'dbDesign' && !discussionComplete)" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <path v-if="S.analyzing" d="M4 4l8 8M12 4l-8 8"/>
             <path v-else d="M4 3l9 5-9 5z"/>
@@ -33,22 +33,29 @@
 
     <!-- 阶段流程条（仅当开放多个阶段时展示） -->
     <div v-if="session && STEPS.length > 1" class="workflow-stepper">
-      <button v-for="(st, i) in STEPS" :key="st.key"
-              class="wf-step"
-              :class="{
-                active: stage === st.key,
-                done: isStepDone(st.key),
-                running: S.analyzing && (session.runningStage || stage) === st.key
-              }"
-              @click="setStage(st.key)">
-        <span class="wf-num">{{ isStepDone(st.key) && stage !== st.key ? '✓' : i + 1 }}</span>
-        <span class="wf-label">{{ st.label }}</span>
-      </button>
+      <template v-for="(st, i) in STEPS" :key="st.key">
+        <button class="wf-step"
+                :class="{
+                  active: stage === st.key,
+                  done: isStepDone(st.key),
+                  running: S.analyzing && (session.runningStage || stage) === st.key,
+                  locked: st.key === 'dbDesign' && !discussionComplete
+                }"
+                :title="st.key === 'dbDesign' && !discussionComplete ? '完成需求讨论（5 个步骤都有答案）后解锁' : ''"
+                :disabled="st.key === 'dbDesign' && !discussionComplete"
+                @click="setStage(st.key)">
+          <span class="wf-num">{{ isStepDone(st.key) && stage !== st.key ? '✓' : i + 1 }}</span>
+          <span class="wf-label">{{ st.label }}</span>
+        </button>
+        <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
+        </span>
+      </template>
     </div>
 
     <div class="detail-body"
-         :class="{ 'discuss-body': session && stage === 'discuss', 'drawer-open': feedbackOpen }">
-      <!-- 未配置项目 / 未选中需求（FR-12：空状态插画，与 ui-demo EMPTY_STATES 一致） -->
+         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign', 'drawer-open': feedbackOpen }">
+      <!-- 未配置项目 / 未选中需求 -->
       <div v-if="!session" class="pending-hero" :class="S.config.root ? 'empty-no-session' : 'empty-no-project'">
         <div class="empty-illustration" aria-hidden="true">
           <span class="shape s1"></span><span class="shape s2"></span><span class="shape s3"></span>
@@ -62,7 +69,7 @@
           <p class="empty-title">暂无需求</p>
           <p class="empty-desc">点击右上角「+」新建需求，开始引导式需求讨论。</p>
           <p class="hint">按 {{ GUIDE_STEPS.length }} 步引导把需求聊清楚 · AI 自动沉淀结构化画像</p>
-          <button class="btn-primary" @click="createRequirement()">+ 新建需求</button>
+          <button class="btn-primary" @click="S.createOpen = true">+ 新建需求</button>
         </template>
       </div>
 
@@ -76,7 +83,12 @@
         </Transition>
       </template>
 
-      <!-- 阶段 2：业务流程（v1.0 未开放：ENABLED_STAGES 不含 bizFlow，该分支已移除；历史数据仍保留在 stages 槽位） -->
+      <!-- 阶段 2：数据库表设计（v1.2，第二个 Tab） -->
+      <template v-else-if="stage === 'dbDesign'">
+        <DbDesignPanel ref="dbPanel" />
+      </template>
+
+      <!-- 阶段 3：业务流程（暂未开放，不渲染） -->
       <!-- 阶段 3：接口节点流程图 -->
       <template v-else-if="stage === 'apiFlow'">
         <div v-if="!apiFlow" class="pending-hero">
@@ -85,7 +97,7 @@
           </svg>
           <template v-if="S.analyzing">
             <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在生成每个接口的前后端节点流程图，实时输出见右侧终端</p>
+            <p>Claude Code 正在生成每个接口的前后端节点流程图，实时输出见底部终端</p>
             <button class="btn-ghost" @click="cancelAnalysis">取消生成</button>
           </template>
           <template v-else>
@@ -186,7 +198,7 @@
           </svg>
           <template v-if="S.analyzing">
             <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在按接口设计拆分可并行子任务，实时输出见右侧终端</p>
+            <p>Claude Code 正在按接口设计拆分可并行子任务，实时输出见底部终端</p>
             <button class="btn-ghost" @click="cancelAnalysis">取消拆分</button>
           </template>
           <template v-else>
@@ -246,7 +258,7 @@
           </svg>
           <template v-if="S.analyzing">
             <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在主终端中调度原生子代理并行实现各任务，实时过程见右侧终端面板</p>
+            <p>Claude Code 正在主终端中调度原生子代理并行实现各任务，实时过程见底部终端</p>
             <button class="btn-ghost" @click="cancelAnalysis">中止实现</button>
           </template>
           <template v-else>
@@ -299,35 +311,27 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue';
+import { computed, ref } from 'vue';
 import {
   S, activeSession, currentStage, currentBizFlow, currentApiFlow, currentFunctions,
-  currentTasks, currentImplement, stats, graphSubtitle,
-  createRequirement, setStage, backToDiscussion, confirmAndAdvance,
-  runStage, cancelAnalysis, resetWorkflow, selectFn, persistSessions
+  currentTasks, currentImplement, currentDbDesign, stats, graphSubtitle,
+  setStage, backToDiscussion, confirmAndAdvance,
+  runStage, cancelAnalysis, resetWorkflow, selectFn
 } from '../store.js';
-import { STAGE_LABELS, ENABLED_STAGES, GUIDE_STEPS } from '../session-key.js';
+import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, GUIDE_STEPS, isDiscussionComplete } from '../session-key.js';
 import InterviewTimeline from './InterviewTimeline.vue';
 import FeedbackDrawer from './FeedbackDrawer.vue';
 import ChainGraph from './ChainGraph.vue';
 import ChainCard from './ChainCard.vue';
+import DbDesignPanel from './db/DbDesignPanel.vue';
 
-const ALL_STEPS = [
-  { key: 'discuss',   label: '需求讨论' },
-  { key: 'bizFlow',   label: '业务流程' },
-  { key: 'apiFlow',   label: '接口流程图' },
-  { key: 'tasks',     label: '拆分任务' },
-  { key: 'implement', label: '功能实现' },
-];
-/** 只渲染已开放的阶段；v1.0 仅「需求讨论」，未开放的阶段在 UI 中不出现 */
-const STEPS = ALL_STEPS.filter(s => ENABLED_STAGES.includes(s.key));
+/** 阶段流程条只列出已开放的阶段 */
+const STEPS = WORKFLOW_STAGES.filter(key => ENABLED_STAGES.includes(key))
+  .map(key => ({ key, label: STAGE_LABELS[key] }));
 
-const graph = ref(null);
 const session = computed(() => activeSession());
 /** 未开放的阶段一律按需求讨论渲染（历史数据留在槽位里，不展示） */
 const stage = computed(() => ENABLED_STAGES.includes(currentStage()) ? currentStage() : 'discuss');
-
-/* ---- 引导式需求访谈的状态已迁到 InterviewTimeline.vue ---- */
 
 /** 右侧 AI 回复抽屉：只在该步确实有回复时打开 */
 const feedbackOpen = computed(() =>
@@ -338,6 +342,8 @@ const apiFlow = computed(() => currentApiFlow());
 const functions = computed(() => currentFunctions());
 const tasksData = computed(() => currentTasks());
 const implementData = computed(() => currentImplement());
+const dbDesign = computed(() => currentDbDesign());
+const dbPanel = ref(null);
 
 const title = computed(() => session.value?.name || '需求工作流');
 const subtitlePath = computed(() => {
@@ -350,24 +356,32 @@ const canRun = computed(() =>
   (!session.value.projectRoot || session.value.projectRoot === S.config.root)
 );
 
-/** 头部主按钮：v1.0 只开放需求讨论，不再提供「生成业务流程」入口 */
+/** v1.2 门禁：需求讨论（5 步）完成后才允许进入 / 生成数据库表设计（FR-4a） */
+const discussionComplete = computed(() => isDiscussionComplete(session.value));
+
+/** 头部主按钮 */
 const primaryLabel = computed(() => {
   if (S.analyzing) return '取消执行';
   if (stage.value === 'bizFlow') return bizFlow.value ? '重新生成流程' : '生成业务流程';
   if (stage.value === 'apiFlow') return apiFlow.value ? '重新生成接口' : '生成接口流程图';
   if (stage.value === 'tasks') return tasksData.value ? '重新拆分任务' : '拆分任务';
+  if (stage.value === 'dbDesign') return dbDesign.value ? '↻ 重新生成表设计' : '⚙ 生成表设计';
   return implementData.value ? '补充实现' : '子代理并行实现';
 });
 
 function runPrimary() {
+  // 库表设计 Tab：讨论未完成时主按钮已置灰，这里防御式再拦一次（FR-4a）
+  if (stage.value === 'dbDesign' && !discussionComplete.value) return;
+  // 库表设计 Tab：交给面板处理（重新生成时沿用其二次确认逻辑，避免覆盖手动修改）
+  if (stage.value === 'dbDesign') return dbPanel.value?.regenerate() ?? runStage('dbDesign');
   return runStage(stage.value);
 }
 
-/** 讨论阶段本身没有可触发生成的产物；只有进入过其它已开放阶段且拿到产物才算完成 */
+/** 讨论步骤完成 = 5 个引导步骤都有非空答案（v1.2 起是 dbDesign 的前置门禁） */
 function isStepDone(key) {
   const s = session.value;
   if (!s) return false;
-  if (key === 'discuss') return ENABLED_STAGES.some(k => k !== 'discuss' && s.stages?.[k]?.data);
+  if (key === 'discuss') return isDiscussionComplete(s);
   if (key === 'implement') return !!s.stages?.implement?.data;
   return !!s.stages?.[key]?.confirmed;
 }

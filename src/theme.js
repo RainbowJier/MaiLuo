@@ -1,7 +1,6 @@
 /**
- * v1.1 暗色模式（FR-4/FR-5）：纯 UI 偏好层，独立于 store.js 的业务状态，
+ * 暗色模式：纯 UI 偏好层，独立于 store.js 的业务状态，
  * 不经过 IPC、不随 sessions/config 持久化，只用 localStorage 记录用户选择。
- * 与 store.js、session-key.js 等业务逻辑文件完全解耦，升级/回退都不影响数据模型。
  */
 import { nextTick, reactive } from 'vue';
 

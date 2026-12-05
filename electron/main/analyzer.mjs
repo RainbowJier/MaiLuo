@@ -1,14 +1,12 @@
 /**
- * MaiLuo 五阶段工作流契约引擎
- * - 为 bizFlow / apiFlow / tasks / implement 四个可提取阶段提供提示词、JSON 抽取与归一化
- * - discuss（需求讨论）为自由原生对话阶段，不走结构化抽取
+ * 工作流契约引擎：为 digest / dbDesign / bizFlow / apiFlow / tasks / implement 提供提示词、JSON 抽取与归一化。
+ * discuss（需求讨论）是自由的原生对话，不走结构化抽取。
  */
-
-export const WORKFLOW_STAGES = ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
 
 export const STAGE_META = {
   discuss:   { label: '需求讨论', readOnly: true,  hasContract: false, timeoutMs: 0 },
-  digest:    { label: '提炼要点', readOnly: true,  hasContract: true,  timeoutMs: 5 * 60_000, hintKey: '' },
+  digest:    { label: '提炼画像', readOnly: true,  hasContract: true,  timeoutMs: 5 * 60_000, hintKey: '' },
+  dbDesign:  { label: '数据库表设计', readOnly: true, hasContract: true, timeoutMs: 15 * 60_000, hintKey: '"tables"' },
   bizFlow:   { label: '业务流程', readOnly: true,  hasContract: true,  timeoutMs: 15 * 60_000, hintKey: '"nodes"' },
   apiFlow:   { label: '接口流程图', readOnly: true, hasContract: true, timeoutMs: 15 * 60_000, hintKey: '"functions"' },
   tasks:     { label: '拆分任务', readOnly: true,  hasContract: true,  timeoutMs: 15 * 60_000, hintKey: '"tasks"' },
@@ -209,6 +207,59 @@ ${draft}
 }`;
 }
 
+/* ---------------- 数据库表设计（dbDesign，v1.2） ---------------- */
+
+const DB_DIALECT_LABEL = { mysql: 'MySQL 8.0', postgresql: 'PostgreSQL 16' };
+
+/**
+ * 表设计提示词：ctx.dbDialect 目标方言；ctx.dbDesign + ctx.dbAdjust 存在时为「调整模式」，
+ * 要求模型在现有契约基础上做最小改动并输出完整契约（而非差异）。
+ */
+function buildDbDesignPrompt(ctx = {}) {
+  const dialect = DB_DIALECT_LABEL[ctx.dbDialect] ? ctx.dbDialect : 'mysql';
+  const adjust = ctx.dbDesign && typeof ctx.dbDesign === 'object'
+    ? `\n【调整模式】请在下方「当前表设计」基础上，只按【调整指令】做必要的增删改，其余表、字段、索引、关联原样保留。\n【调整指令】${ctx.dbAdjust || '（无）'}\n【当前表设计 JSON（以此为准）】\n\`\`\`json\n${JSON.stringify(ctx.dbDesign, null, 2)}\n\`\`\`\n`
+    : '';
+  return `你是资深的数据库架构师。请结合当前对话中已经讨论的需求内容，以及项目现有代码与数据库脚本（保持只读，不要修改任何文件），为本需求设计完整的「数据库表设计」。
+
+${projectHint(ctx) || '【项目上下文】请结合当前工作区代码与上下文对话分析'}
+【目标方言】${dialect}（${DB_DIALECT_LABEL[dialect]}），字段类型请按该方言书写。
+${adjust}
+【项目规范（必须遵守）】
+1. **表之间不建物理外键**：不输出 FOREIGN KEY / CONSTRAINT 约束；引用关系用普通字段 + 索引表达，并在字段 comment 中写明「引用 表名.字段名」。
+2. 先梳理现有库表（实体类 / Mapper / 建表 SQL / 迁移脚本）：直接复用的标 existing，在现有表上新增或修改字段的标 modified，全新的表标 new。
+3. 命名：表名、字段名使用小写 snake_case；每张表必须有主键；审计字段统一 created_at / updated_at。
+4. 每个字段给出类型、是否可空、默认值（无则 null）、注释；高频查询条件与引用字段用 indexes 给出索引。
+5. 关联（relations）：from 为持有引用字段的子表，to 为被引用的父表；cardinality 取 1:1 / N:1 / N:M；kind 取 direct（有引用字段）/ indirect（经中间表间接关联，columns 为空数组）；onDelete 为应用层删除策略：restrict 限制删除 / cascade 级联删除 / set_null 置空引用 / none 不处理。
+6. 拿不准的点放入 openQuestions，不要编造。
+
+【输出要求】
+最后一条消息中只输出一个 \`\`\`json 代码块，结构如下（全部字段必填，无可填空数组/null；不要出现 foreignKey、constraint 等物理外键字段）：
+{
+  "dialect": "${dialect}",
+  "summary": "一句话设计说明",
+  "tables": [
+    {
+      "id": "唯一短id（如 t_order）",
+      "name": "表名",
+      "comment": "表中文名",
+      "purpose": "用途说明",
+      "status": "new|existing|modified",
+      "fields": [
+        { "name": "字段名", "type": "BIGINT / VARCHAR(64) / DECIMAL(10,2) / DATETIME", "nullable": false, "default": null, "pk": false, "autoIncrement": false, "unique": false, "comment": "字段注释" }
+      ],
+      "indexes": [
+        { "name": "索引名", "columns": ["字段名"], "unique": false }
+      ]
+    }
+  ],
+  "relations": [
+    { "id": "唯一短id（如 rel_order_coupon_order）", "from": { "table": "子表id", "columns": ["引用字段"] }, "to": { "table": "父表id", "columns": ["被引用字段"] }, "cardinality": "N:1", "kind": "direct", "onDelete": "restrict", "desc": "关系说明" }
+  ],
+  "openQuestions": ["待确认问题"]
+}`;
+}
+
 /* ---------------- JSON 抽取（通用有界括号匹配 + 容错解析） ---------------- */
 
 function matchingBrace(text, start, budget) {
@@ -406,8 +457,104 @@ function normalizeDigest(raw) {
   };
 }
 
+
+/* ---------------- 数据库表设计契约（v1.2） ---------------- */
+
+const isDbDesign = p => !!p && Array.isArray(p.tables) && p.tables.length > 0;
+const DB_FIELD_DEFAULTS = f => ({
+  name: f.name,
+  type: f.type || 'VARCHAR(64)',
+  nullable: f.pk ? false : !!f.nullable,
+  default: f.default == null ? '' : String(f.default),
+  pk: !!f.pk,
+  autoIncrement: !!f.autoIncrement,
+  unique: !!f.unique,
+  comment: f.comment || ''
+});
+
+/**
+ * 归一化表设计契约：丢弃物理外键字段（项目规范），修正字段默认值、过滤悬空索引列与关联，
+ * 表 / 字段 / 索引 / 关联 id 去重；表引用可按 id 或表名解析。
+ */
+function normalizeDbDesign(raw) {
+  raw = obj(raw);
+  if (!isDbDesign(raw)) return null;
+  const dialect = String(raw.dialect || '').toLowerCase() === 'postgresql' ? 'postgresql' : 'mysql';
+  const usedT = new Set();
+  const tables = raw.tables.map((item, i) => {
+    const t = obj(item);
+    const id = uniqueId(String(t.id || t.name || `t${i + 1}`).trim() || `t${i + 1}`, usedT);
+    const usedF = new Set();
+    let fields = (Array.isArray(t.fields) ? t.fields : []).map((f0, j) => {
+      const f = obj(f0);
+      const name = String(f.name || '').trim();
+      if (!name) return null;
+      return DB_FIELD_DEFAULTS({ ...f, name: uniqueId(name, usedF) });
+    }).filter(Boolean);
+    if (!fields.length) {
+      fields = [DB_FIELD_DEFAULTS({ name: 'id', type: 'BIGINT', pk: true, autoIncrement: true, comment: '主键' })];
+    }
+    const fieldNames = new Set(fields.map(f => f.name));
+    const usedIx = new Set();
+    const indexes = (Array.isArray(t.indexes) ? t.indexes : []).map((ix0, k) => {
+      const ix = obj(ix0);
+      const columns = strArr(ix.columns).filter(c => fieldNames.has(c));
+      if (!columns.length) return null;
+      return { name: uniqueId(String(ix.name || `idx_${t.name || id}_${k + 1}`).trim(), usedIx), columns, unique: !!ix.unique };
+    }).filter(Boolean);
+    return {
+      id,
+      name: String(t.name || id).trim() || id,
+      comment: String(t.comment || ''),
+      purpose: String(t.purpose || ''),
+      status: ['new', 'existing', 'modified'].includes(t.status) ? t.status : 'new',
+      fields,
+      indexes
+    };
+  });
+  const byId = new Map(tables.map(t => [t.id, t]));
+  const byName = new Map(tables.map(t => [t.name.toLowerCase(), t]));
+  const resolveTable = ref => byId.get(ref) || byName.get(String(ref).toLowerCase()) || null;
+  const fieldSet = t => new Set(t.fields.map(f => f.name));
+  const usedR = new Set();
+  const relations = (Array.isArray(raw.relations) ? raw.relations : []).map((r0, i) => {
+    const r = obj(r0);
+    const fromRaw = obj(r.from), toRaw = obj(r.to);
+    const fromT = resolveTable(String(fromRaw.table || r.from || r.source || '').trim());
+    const toT = resolveTable(String(toRaw.table || r.to || r.target || '').trim());
+    if (!fromT || !toT) return null;
+    const pick = (side, t) => {
+      const names = fieldSet(t);
+      return strArr(side.columns).filter(c => names.has(c));
+    };
+    const fromColumns = pick(fromRaw, fromT), toColumns = pick(toRaw, toT);
+    const kind = r.kind === 'indirect' || r.kind === 'direct'
+      ? r.kind
+      : (fromColumns.length ? 'direct' : 'indirect');
+    return {
+      id: uniqueId(String(r.id || `rel_${fromT.id}_${toT.id}`).trim(), usedR),
+      from: { table: fromT.id, columns: fromColumns },
+      to: { table: toT.id, columns: toColumns },
+      cardinality: ['1:1', 'N:1', 'N:M'].includes(r.cardinality) ? r.cardinality : 'N:1',
+      kind,
+      onDelete: ['restrict', 'cascade', 'set_null', 'none'].includes(r.onDelete)
+        ? r.onDelete
+        : (kind === 'direct' ? 'restrict' : 'none'),
+      desc: String(r.desc || '')
+    };
+  }).filter(Boolean);
+  return {
+    dialect,
+    summary: String(raw.summary || ''),
+    tables,
+    relations,
+    openQuestions: strArr(raw.openQuestions)
+  };
+}
+
 const STAGE_HANDLERS = {
   digest:    { buildPrompt: buildDigestPrompt,    validate: isDigest,    normalize: normalizeDigest },
+  dbDesign:  { buildPrompt: buildDbDesignPrompt,  validate: isDbDesign,  normalize: normalizeDbDesign },
   bizFlow:   { buildPrompt: buildBizFlowPrompt,   validate: isBizFlow,   normalize: normalizeBizFlow },
   apiFlow:   { buildPrompt: buildApiFlowPrompt,   validate: isApiFlow,   normalize: normalizeContract },
   tasks:     { buildPrompt: buildTasksPrompt,     validate: isTasks,     normalize: normalizeTasks },

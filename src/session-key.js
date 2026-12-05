@@ -1,15 +1,17 @@
 /** 需求工作流会话模型与载入归一（纯函数，与 Vue 无关，可单测）。 */
 
-export const WORKFLOW_STAGES = ['discuss', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
+export const WORKFLOW_STAGES = ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
 
 /**
  * 当前开放的流水线阶段（UI 可进入/可执行）。
- * v1.0 只聚焦「需求讨论」；引擎与数据模型仍保留全部五阶段，收口在这里即可整体放开。
+ * v1.0 只聚焦「需求讨论」；v1.2 开放第二个 Tab「数据库表设计」（dbDesign）。
+ * 引擎与数据模型仍保留全部阶段，收口在这里即可整体放开。
  */
-export const ENABLED_STAGES = ['discuss'];
+export const ENABLED_STAGES = ['discuss', 'dbDesign'];
 
 export const STAGE_LABELS = {
   discuss:   '需求讨论',
+  dbDesign:  '数据库表设计',
   digest:    '提炼画像',
   bizFlow:   '业务流程',
   apiFlow:   '接口流程图',
@@ -17,15 +19,9 @@ export const STAGE_LABELS = {
   implement: '功能实现',
 };
 
-export function rootKey(value) {
-  const raw = String(value || '').trim().replace(/\\/g, '/');
-  const clean = raw.replace(/\/+$/, '') || (raw.startsWith('/') ? '/' : '');
-  const key = /^[a-z]:$/i.test(clean) ? `${clean}/` : clean;
-  return /^[a-z]:(?:\/|$)/i.test(raw) || raw.startsWith('//') ? key.toLowerCase() : key;
-}
-
 export function createEmptyStages() {
   return {
+    dbDesign:  { data: null, confirmed: false, updatedAt: null },
     bizFlow:   { data: null, confirmed: false, updatedAt: null },
     apiFlow:   { data: null, confirmed: false, updatedAt: null },
     tasks:     { data: null, confirmed: false, updatedAt: null },
@@ -67,6 +63,16 @@ export function createEmptyGuide() {
   const g = {};
   for (const s of GUIDE_STEPS) g[s.key] = '';
   return g;
+}
+
+/**
+ * 需求讨论是否已完成：全部引导步骤都有非空草稿答案。
+ * v1.2 起是「数据库表设计」的前置门禁（见 REQUIREMENTS.md FR-4a）；纯函数，供 store 与 UI 共用。
+ */
+export function isDiscussionComplete(session) {
+  const g = session?.guide && typeof session.guide === 'object' ? session.guide : null;
+  if (!g) return false;
+  return GUIDE_STEPS.every(st => String(g[st.key] || '').trim().length > 0);
 }
 
 export function normalizeGuide(raw) {
@@ -188,6 +194,7 @@ function normalizeStageSlot(raw) {
 export function normalizeStages(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   return {
+    dbDesign:  normalizeStageSlot(src.dbDesign),
     bizFlow:   normalizeStageSlot(src.bizFlow),
     apiFlow:   normalizeStageSlot(src.apiFlow),
     tasks:     normalizeStageSlot(src.tasks),

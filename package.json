@@ -2,7 +2,7 @@
   "name": "mailuo",
   "productName": "MaiLuo",
   "version": "0.1.0",
-  "description": "MaiLuo · 脉络 — Vue + Spring Boot 接口链路可视化分析器 · Claude Code 驱动",
+  "description": "MaiLuo · 脉络 — Claude Code 驱动的需求工作台",
   "type": "module",
   "main": "out/main/index.mjs",
   "scripts": {
@@ -12,8 +12,7 @@
     "smoke": "node scripts/smoke.mjs",
     "postinstall": "node scripts/patch-node-pty.mjs",
     "rebuild:pty": "node scripts/patch-node-pty.mjs && node -e \"const{spawnSync}=require('child_process');const env={...process.env};delete env.NoDefaultCurrentDirectoryInExePath;const r=spawnSync('npx',['--yes','@electron/rebuild','-f','-w','node-pty','-v','33.4.11'],{stdio:'inherit',env,shell:process.platform==='win32'});process.exit(r.status||0)\"",
-    "test": "node --test scripts/terminal-host.test.mjs scripts/analyzer.test.mjs scripts/sessions.test.mjs scripts/chain.test.mjs scripts/feedback.test.mjs scripts/store.test.mjs",
-    "test:workspace": "npm run test",
+    "test": "node --test scripts/terminal-host.test.mjs scripts/analyzer.test.mjs scripts/sessions.test.mjs scripts/chain.test.mjs scripts/feedback.test.mjs scripts/store.test.mjs scripts/db-design.test.mjs",
     "test:ui": "node scripts/ui-regression.mjs --build"
   },
   "dependencies": {

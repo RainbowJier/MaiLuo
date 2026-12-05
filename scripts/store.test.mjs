@@ -37,6 +37,7 @@ globalThis.window = { api };
 const {
   S, initApp, createRequirement, switchSession, deleteRequirement, runStage, confirmAndAdvance,
   cancelAnalysis, activeSession, submitGuideStep, composeRequirementNotes, resetWorkflow,
+  setStage, backToDiscussion, adjustDbDesign, updateDbTable, updateDbField, addDbField, removeDbField, addDbTable, removeDbTable, setDbDialect, dismissDbChanges,
   askFollowUp, askAutoFillAll, askGuideDraft, ignoreFeedbackItem, restoreIgnoredFeedback,
   appendQuestionAnswerToGuide, appendQuestionAnswersToGuide, openFeedback, closeFeedback
 } = await import('../src/store.js');
@@ -410,7 +411,7 @@ test('reset clears the whole requirement and starts a fresh Claude session', () 
   resetWorkflow();
 
   assert.equal(s.stage, 'discuss');
-  assert.deepEqual(Object.keys(s.stages), ['bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.deepEqual(Object.keys(s.stages), ['dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
   assert.equal(s.stages.bizFlow.data, null);
   assert.equal(s.stages.bizFlow.confirmed, false);
   assert.equal(s.guide.goal, '');
@@ -487,4 +488,183 @@ test('persisted sessions keep replies/drafts but never keep a live operation tok
   assert.ok(!row.runningRequestId, 'request tokens are transient, not resumable work');
   assert.equal(row.replies.goal.text, '保留回复');
   assert.equal(row.guide.goal, '保留草稿');
+});
+
+test('usage events update the active session without a tracked request and reset on session transitions', () => {
+  const a = fresh('A');
+  const b = fresh('B');
+  switchSession(a.id);
+  const usageA = { contextTokens: 12000, inputTokens: 2000, cacheReadTokens: 9000, cacheCreationTokens: 1000, outputTokens: 300, model: 'claude' };
+  onEvent({ type: 'usage', sessionId: a.claudeId, usage: usageA });
+  assert.deepEqual(S.contextUsage, usageA, 'usage events have no requestId and must still update the active session');
+  onEvent({ type: 'usage', sessionId: b.claudeId, usage: { contextTokens: 99999 } });
+  assert.deepEqual(S.contextUsage, usageA, 'usage from an inactive session must not overwrite the active session');
+  switchSession(b.id);
+  assert.equal(S.contextUsage, null, 'switching requirements must clear previous context usage');
+  onEvent({ type: 'usage', sessionId: b.claudeId, usage: { contextTokens: 5000 } });
+  resetWorkflow();
+  assert.equal(S.contextUsage, null, 'resetting a requirement must clear context usage');
+  onEvent({ type: 'usage', sessionId: b.claudeId, usage: { contextTokens: 4000 } });
+  deleteRequirement(b.id);
+  assert.equal(S.contextUsage, null, 'deleting the active requirement must clear context usage');
+});
+
+/* ---------------- v1.2：数据库表设计（dbDesign） ---------------- */
+
+const DB = {
+  dialect: 'mysql', summary: '下单叠加优惠券',
+  tables: [
+    { id: 't_sku', name: 't_sku', comment: '商品', purpose: '', status: 'existing', fields: [{ name: 'id', type: 'BIGINT', nullable: false, default: '', pk: true, autoIncrement: true, unique: false, comment: '主键' }], indexes: [] },
+    { id: 't_order', name: 't_order', comment: '订单', purpose: '', status: 'new', fields: [
+      { name: 'id', type: 'BIGINT', nullable: false, default: '', pk: true, autoIncrement: true, unique: false, comment: '主键' },
+      { name: 'sku_id', type: 'BIGINT', nullable: false, default: '', pk: false, autoIncrement: false, unique: false, comment: '商品' }],
+      indexes: [{ name: 'idx_sku', columns: ['sku_id'], unique: false }] }
+  ],
+  relations: [{ id: 'rel_order_sku', from: { table: 't_order', columns: ['sku_id'] }, to: { table: 't_sku', columns: ['id'] }, cardinality: 'N:1', kind: 'direct', onDelete: 'restrict', desc: '' }],
+  openQuestions: []
+};
+
+/* ---------------- v1.2：门禁——需求讨论完成后才能进行数据库设计（FR-4a） ---------------- */
+
+const FULL_GUIDE = { goal: '下单可用券', flow: '下单选券', exceptions: '无券不可用', data: '订单与券', nonfunc: '响应 1s 内' };
+
+test('dbDesign tab and generation are locked until the discussion is complete', async () => {
+  const s = fresh();
+  assert.equal(s.stage, 'discuss');
+  setStage('dbDesign');
+  assert.equal(s.stage, 'discuss', 'incomplete discussion cannot enter the tab');
+  assert.match(S.toast, /请先完成需求讨论/);
+  await runStage('dbDesign');
+  assert.equal(last('terminalAnalyze'), undefined, 'generation is blocked at the store level');
+  await adjustDbDesign('加个字段');
+  assert.equal(last('terminalAnalyze'), undefined, 'adjustment is blocked too (inherits the runStage guard)');
+
+  // 逐步补齐讨论答案：中途仍被拦，全部补齐后放行
+  for (const [k, v] of Object.entries(FULL_GUIDE)) {
+    s.guide[k] = v;
+    setStage('dbDesign');
+  }
+  assert.equal(s.stage, 'dbDesign', 'entering is allowed once all 5 steps have answers');
+  await runStage('dbDesign');
+  const p = last('terminalAnalyze');
+  assert.equal(p?.stage, 'dbDesign', 'generation request goes through after the gate opens');
+  done(p, DB);
+  assert.ok(s.stages.dbDesign.data, 'result lands');
+});
+
+test('a session with an already-generated design keeps the tab reachable when the discussion is later emptied', async () => {
+  const s = fresh();
+  Object.assign(s.guide, FULL_GUIDE);
+  setStage('dbDesign');
+  await runStage('dbDesign');
+  const p = last('terminalAnalyze');
+  done(p, DB);
+  assert.ok(s.stages.dbDesign.data);
+  s.guide.nonfunc = '';   // 讨论被清空（例如手动删除答案）
+  setStage('dbDesign');
+  assert.equal(s.stage, 'dbDesign', 'tab stays reachable when a design already exists');
+  await runStage('dbDesign');
+  assert.ok(last('terminalAnalyze'), 'regeneration is allowed for an already-generated design');
+});
+
+test('dbDesign is the second tab: stage switch, generation payload, result landing and dialect sync', async () => {
+  const s = fresh();
+  Object.assign(s.guide, FULL_GUIDE);
+  setStage('dbDesign');
+  assert.equal(s.stage, 'dbDesign');
+  S.dbDialect = 'postgresql';
+  await runStage('dbDesign');
+  const p = last('terminalAnalyze');
+  assert.equal(p.stage, 'dbDesign');
+  assert.equal(s.stage, 'dbDesign', 'generation keeps the tab');
+  assert.equal(p.context.dbDialect, 'postgresql');
+  assert.equal(p.context.dbDesign, undefined, 'plain generation carries no previous contract');
+  assert.equal(p.context.dbAdjust, undefined);
+  done(p, DB);
+  assert.equal(s.stages.dbDesign.data.summary, '下单叠加优惠券');
+  assert.equal(s.stages.dbDesign.confirmed, false);
+  assert.equal(S.dbDialect, 'mysql', 'AI-detected dialect wins when a result arrives');
+  assert.equal(S.dbSelected, 't_sku');
+  assert.equal(S.dbChanges[s.id], null, 'first generation has nothing to diff against');
+  assert.equal(S.dbManual[s.id], false);
+  assert.match(S.toast, /数据库表设计已生成/);
+  const p2 = last('terminalAnalyze');
+  assert.equal(p2.sessionId, s.claudeId);
+  backToDiscussion();
+  assert.equal(s.stage, 'discuss');
+  assert.match(S.toast, /已保留/);
+});
+
+test('adjust resends the current contract with the instruction and records a change summary', async () => {
+  const s = fresh();
+  Object.assign(s.guide, FULL_GUIDE);
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: 'x' };
+  await adjustDbDesign('   ');
+  assert.equal(count('terminalAnalyze'), 0, 'blank instruction is rejected');
+  const running = adjustDbDesign('订单增加退款状态字段');
+  await running;
+  const p = last('terminalAnalyze');
+  assert.equal(p.context.dbAdjust, '订单增加退款状态字段');
+  assert.equal(p.context.dbDesign.summary, '下单叠加优惠券');
+  const next = structuredClone(DB);
+  next.tables[1].fields.push({ name: 'refund_status', type: 'TINYINT', nullable: true, default: '0', pk: false, autoIncrement: false, unique: false, comment: '退款状态' });
+  done(p, next);
+  assert.deepEqual(S.dbChanges[s.id].summary.modifiedTables.map(m => m.id), ['t_order']);
+  assert.deepEqual(S.dbChanges[s.id].summary.modifiedTables[0].addedFields, ['refund_status']);
+  assert.equal(S.dbChanges[s.id].count, 1);
+  dismissDbChanges();
+  assert.equal(S.dbChanges[s.id], undefined);
+});
+
+test('manual edits mark the design as modified, drop confirmation and keep relations consistent', () => {
+  const s = fresh();
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: true, updatedAt: 'x' };
+  const c = s.stages.dbDesign.data;
+  updateDbTable('t_order', { comment: '订单主表' });
+  assert.equal(c.tables[1].comment, '订单主表');
+  assert.equal(s.stages.dbDesign.confirmed, false, 'confirming state is dropped after a manual edit');
+  assert.equal(S.dbManual[s.id], true);
+  assert.match(S.toast, /需重新确认/);
+  updateDbField('t_order', 'sku_id', { nullable: true, name: 'item_sku_id' });
+  assert.equal(c.tables[1].fields[1].name, 'item_sku_id');
+  assert.equal(c.tables[1].fields[1].nullable, true);
+  assert.deepEqual(c.relations[0].from.columns, ['item_sku_id'], 'relations follow the rename');
+  assert.deepEqual(c.tables[1].indexes[0].columns, ['item_sku_id']);
+  addDbField('t_order', { name: 'remark', type: 'VARCHAR(255)' });
+  assert.equal(c.tables[1].fields.at(-1).name, 'remark');
+  assert.equal(c.tables[1].fields.at(-1).nullable, true);
+  removeDbField('t_order', 'item_sku_id');
+  assert.deepEqual(c.tables[1].indexes, [], 'index without columns is dropped');
+  assert.deepEqual(c.relations, [], 'direct relation without columns is dropped');
+  const t = addDbTable({ name: 't_refund', comment: '退款' });
+  assert.equal(t.id, 't_refund');
+  assert.equal(c.tables.length, 3);
+  assert.equal(S.dbSelected, 't_refund');
+  removeDbTable('t_refund');
+  assert.equal(c.tables.length, 2);
+  setDbDialect('postgresql');
+  assert.equal(S.dbDialect, 'postgresql');
+  assert.match(S.toast, /PostgreSQL/);
+  setDbDialect('oracle');
+  assert.equal(S.dbDialect, 'postgresql', 'unknown dialects are ignored');
+});
+
+test('removing a referenced parent field drops the direct relation too, indirect relations survive', () => {
+  const s = fresh();
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: 'x' };
+  const c = s.stages.dbDesign.data;
+  c.relations.push({ id: 'rel_indirect', from: { table: 't_order', columns: [] }, to: { table: 't_sku', columns: [] }, cardinality: 'N:M', kind: 'indirect', onDelete: 'none', desc: '' });
+  removeDbField('t_sku', 'id');                 // 父表侧失去被引用字段
+  assert.deepEqual(c.relations.map(r => r.id), ['rel_indirect'], 'only the direct relation is dropped');
+});
+
+test('confirming the table design keeps the tab and reports that bizFlow is still closed', async () => {
+  const s = fresh();
+  s.stage = 'dbDesign';
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: null };
+  await confirmAndAdvance('dbDesign');
+  assert.equal(s.stages.dbDesign.confirmed, true);
+  assert.equal(s.stage, 'dbDesign');
+  assert.equal(count('terminalAnalyze'), 0, 'bizFlow is closed, nothing is started');
+  assert.match(S.toast, /数据库表设计已确认；业务流程暂未开放/);
 });

@@ -302,7 +302,7 @@ test('switching sessions mid-analysis reports the analyzed session by id and nev
       writeFileSync(file, userLine('历史消息'));
       await host.start({ root: f.root, sessionId: UUID });
       assert.equal(host.analyze({ entryRel: 'a.vue' }).ok, true);
-      await host.start({ root: f.root, sessionId: OTHER });   // 用户切到另一个菜单：PTY 被替换，分析被打断
+      await host.start({ root: f.root, sessionId: OTHER });   // 用户切到另一个需求：PTY 被替换，分析被打断
       const aborted = analysisEvents(events)[0];
       assert.ok(aborted && !aborted.ok);
       assert.equal(aborted.sessionId, UUID, 'the abort must be attributed to the session that was analyzing');
@@ -474,7 +474,13 @@ test('context usage follows the live session: backfill on resume, updates on man
     ev = usageEvents().at(-1);
     assert.equal(ev.sessionId, OTHER);
     assert.equal(ev.usage.contextTokens, 579, 'the resumed session must backfill its last usage from the log tail');
+    assert.equal(ev.usage.sessionId, OTHER);
     assert.equal(host.snapshot().usage?.contextTokens, 579);
+    // 复用同一 PTY（如渲染层重载）时再次推送当前用量，避免用量条消失
+    const beforeReuse = usageEvents().length;
+    assert.equal((await host.start({ root: f.root, sessionId: OTHER })).restarted, false);
+    assert.equal(usageEvents().length, beforeReuse + 1, 'reusing a live PTY must re-emit its current usage');
+    assert.equal(usageEvents().at(-1).usage.contextTokens, 579);
   });
 });
 
