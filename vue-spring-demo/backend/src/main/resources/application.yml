@@ -1,0 +1,39 @@
+# 默认配置：H2 内存库，零安装直接启动。MySQL 见 application-mysql.yml。
+server:
+  # 本机 8080 常被占用，固定用 8081；前端开发服务器的 /api 代理也指向这里
+  port: 8081
+
+spring:
+  application:
+    name: admin-backend
+  datasource:
+    # H2 内存库 + MySQL 兼容模式：每次启动都是干净数据
+    url: jdbc:h2:mem:admin_demo;MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  sql:
+    init:
+      # 脚本全部幂等（IF NOT EXISTS / WHERE NOT EXISTS），重复执行安全
+      mode: always
+      encoding: UTF-8
+      schema-locations: classpath:db/schema-h2.sql
+      data-locations: classpath:db/data.sql
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+app:
+  jwt:
+    # HS256 要求密钥至少 32 字节。这是本地开发用的固定值，部署时请用环境变量 APP_JWT_SECRET 覆盖
+    secret: "vue-spring-demo-jwt-secret-change-me-in-production-0123456789"
+    expire-minutes: 480

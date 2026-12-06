@@ -1,0 +1,23 @@
+# 可选：本地 MySQL，供 backend 的 mysql profile 使用。
+#   docker compose up -d mysql
+#   cd backend && mvn spring-boot:run -Dspring-boot.run.profiles=mysql
+# 表结构由应用启动时的 spring.sql.init 自动创建（幂等），这里不挂载初始化脚本。
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: vue-spring-demo-mysql
+    restart: unless-stopped
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: admin_demo
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+volumes:
+  mysql-data:
