@@ -83,6 +83,46 @@ test('follow-up threads are normalized, capped and deduplicated on reload', () =
   assert.deepEqual(reply.ignored, ['缺口A']);
 });
 
+test('question edits and candidates survive reload independently of main feedback', () => {
+  const s = canonicalizeSessions([{
+    id: 1, isRequirement: true, guide: { goal: '问题：范围？\n回答：旧答案' },
+    questionDrafts: { goal: {
+      legacyKey: { question: '范围。', value: '未确认编辑\n第二行', candidate: '新的建议', editing: true },
+      discarded: { question: '权限', editing: false },
+      invalid: { value: 123 },
+    }, unknown: { x: { question: '不属于任何步骤', value: '忽略' } } },
+  }]).sessions[0];
+  assert.deepEqual(s.questionDrafts, { goal: {
+    'q:范围': { question: '范围。', value: '未确认编辑\n第二行', candidate: '新的建议', editing: true },
+    'q:权限': { question: '权限', editing: false },
+  } });
+  assert.equal(s.guide.goal, '问题：范围？\n回答：旧答案');
+});
+
+test('inline base-text edits survive reload without replacing confirmed questions', () => {
+  const s = canonicalizeSessions([{
+    id: 1, isRequirement: true, guide: { goal: '基础回答\n\n问题：范围\n回答：已保存' },
+    guideTextDrafts: { goal: '尚未离开编辑框的新内容', unknown: '忽略', flow: 123 },
+  }]).sessions[0];
+  assert.deepEqual(s.guideTextDrafts, { goal: '尚未离开编辑框的新内容' });
+  assert.equal(s.guide.goal, '基础回答\n\n问题：范围\n回答：已保存');
+});
+
+test('legacy fill records migrate once, but discarded or confirmed suggestions never return', () => {
+  const legacy = {
+    id: 1, isRequirement: true,
+    guide: { goal: '问题：范围\n回答：已确认' },
+    replies: { goal: { text: '主回复', autoFills: [
+      { question: '范围？', text: '已确认' }, { question: '权限', text: '建议管理员' },
+    ] } },
+  };
+  const migrated = canonicalizeSessions([legacy]).sessions[0];
+  assert.deepEqual(migrated.questionDrafts, { goal: {
+    'q:权限': { question: '权限', value: '建议管理员', candidate: '建议管理员', editing: true },
+  } });
+  assert.deepEqual(canonicalizeSessions([{ ...legacy, questionDrafts: {} }]).sessions[0].questionDrafts, {});
+});
+
 test('canonicalizeSessions deduplicates by claudeId and keeps the richer workflow state', () => {
   const s1 = { id: 10, isRequirement: true, name: '需求A', claudeId: 'same-uuid', stage: 'discuss', stages: createEmptyStages() };
   const s2 = {
@@ -128,8 +168,7 @@ test('canonicalizeSessions migrates removed interview steps without losing histo
   const migrated = canonicalizeSessions([legacy]).sessions[0];
 
   assert.deepEqual(migrated.guide, {
-    goal: '目标回答', flow: '主流程回答', exceptions: '异常回答',
-    data: '数据回答', nonfunc: '约束回答',
+    goal: '目标回答', flow: '主流程回答', exceptions: '异常回答', nonfunc: '约束回答',
   });
   assert.equal(migrated.profile.background, '已有画像背景\n\n访谈补充：历史背景');
   assert.equal(migrated.guideStep, 1, 'legacy roles step should continue at the new flow step');
@@ -140,13 +179,16 @@ test('canonicalizeSessions migrates removed interview steps without losing histo
   assert.match(migrated.notes, /问题：背景自动问\n回答：背景自动答/);
   assert.match(migrated.notes, /【历史角色与职责的 AI 回复】\n角色 AI 回复/);
 
+  // 删除「数据与接口」后，旧回答迁移到备注而不是留在引导步骤里。
+  assert.match(migrated.notes, /【历史数据与接口回答】/);
+
   const reloaded = canonicalizeSessions([migrated]).sessions[0];
   assert.equal(reloaded.notes, migrated.notes, 'migration must be idempotent after persistence');
   assert.deepEqual(reloaded.guide, migrated.guide);
 });
 
 test('canonicalizeSessions maps every legacy guide index to the next current step', () => {
-  const expected = [0, 1, 1, 1, 2, 3, 4];
+  const expected = [0, 1, 1, 1, 2, 3, 3];
   for (const [legacyIndex, currentIndex] of expected.entries()) {
     const migrated = canonicalizeSessions([{
       id: legacyIndex + 1,

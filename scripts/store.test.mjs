@@ -39,7 +39,10 @@ const {
   cancelAnalysis, activeSession, submitGuideStep, composeRequirementNotes, resetWorkflow,
   setStage, backToDiscussion, adjustDbDesign, updateDbTable, updateDbField, addDbField, removeDbField, addDbTable, removeDbTable, setDbDialect, dismissDbChanges,
   askFollowUp, askAutoFillAll, askGuideDraft, ignoreFeedbackItem, restoreIgnoredFeedback,
-  appendQuestionAnswerToGuide, appendQuestionAnswersToGuide, openFeedback, closeFeedback
+  appendQuestionAnswerToGuide, appendQuestionAnswersToGuide, selectWorkbenchNode,
+  askQuestionAgain, questionDraft, editQuestionAnswer, discardQuestionDraft, useQuestionCandidate, persistSessions,
+  saveQuestionEdit, cancelQuestionEdit, saveGuideText, keepQuestionAnswer, focusQuestion,
+  removeQuestionNode, undoRemoveQuestionNode
 } = await import('../src/store.js');
 const { GUIDE_STEPS } = await import('../src/session-key.js');
 await initApp();
@@ -55,7 +58,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((a, b)
 
 beforeEach(() => {
   cancelAnalysis();
-  S.sessions = []; S.activeId = null; S.analyzing = false; S.feedbackKey = null;
+  S.sessions = []; S.activeId = null; S.analyzing = false; S.wbNode = null; S.questionFocus = null;
   S.config.root = 'D:/p';
   ready(); calls.length = 0; saved = null;
   analyzeReply = injectReply = async () => ({ ok: true });
@@ -119,9 +122,12 @@ test('guide submission locks synchronously, stays on the step and renders the ma
   const p = last('terminalInject');
   assert.equal(p.requestId, s.runningRequestId);
   assert.match(p.text, /支持优惠券叠加下单/);
-  assert.match(p.text, /理解：/, 'the prompt must request the short three-line contract');
+  assert.match(p.text, /理解：/, 'the prompt must request the short four-line contract');
   assert.match(p.text, /缺口：/);
   assert.match(p.text, /追问：/);
+  assert.match(p.text, /候选：/, 'the prompt must ask for quick answer options');
+
+  assert.match(p.text, /不要重复提问/, 'the prompt must forbid re-asking answered questions');
   assert.doesNotMatch(p.text, /专业补充建议/, 'the old open-ended analysis prompt must be gone');
   assert.equal(s.guideStep, 0, 'sending must not jump away before the user reads the reply');
   assert.equal(s.status, 'running', 'IPC acceptance is not model completion');
@@ -175,6 +181,7 @@ test('batch AI auto-fill requests numbered answers and stores them without chang
   const originalDraft = s.guide.goal;
 
   assert.equal(await askAutoFillAll('goal', ['范围未定', '是否包含明细', '范围未定']), true);
+  assert.deepEqual(s.runningAutoFill, ['q:范围未定', 'q:是否包含明细'], 'a batch fill marks the questions it is drafting');
   const request = last('terminalInject');
   assert.match(request.text, /一键 AI 自动填充/);
   assert.match(request.text, /1\. 范围未定\n2\. 是否包含明细/);
@@ -187,6 +194,8 @@ test('batch AI auto-fill requests numbered answers and stores them without chang
   ]);
   assert.equal(s.guide.goal, originalDraft, 'AI auto-fill must not write into the left draft');
   assert.equal(s.replies.goal.text, '理解：导出配置\n缺口：范围未定；是否包含明细\n追问：无');
+  assert.equal(s.runningAutoFill, null, 'finishing the batch clears its drafting markers');
+  assert.equal(questionDraft('goal', '范围未定').candidate, '当前租户', 'each answer waits as a candidate for explicit adoption');
 });
 
 test('batch auto-fill rejects replies with no usable numbered answers', async () => {
@@ -244,33 +253,237 @@ test('submitting a step carries un-appended auto-fill suggestions into the promp
   assert.doesNotMatch(last('terminalInject').text, /【AI 自动填充的建议回答】/);
 });
 
-test('main replies open the right drawer; follow-up replies do not force it open', async () => {
+test('inline saves are owner-bound and never implicitly adopt AI advice', async () => {
   const s = fresh();
-  s.guide.goal = '导出扫描仪配置';
-  await submitGuideStep('goal');
-  reply(last('terminalInject'), '理解：导出扫描仪配置\n缺口：无\n追问：无');
-  assert.equal(S.feedbackKey, 'goal', 'a main reply should open the drawer on its own step');
-
-  closeFeedback();
-  assert.equal(S.feedbackKey, null);
-  assert.equal(openFeedback('goal'), true, 'a step with a reply can be opened from its chip');
-  assert.equal(S.feedbackKey, 'goal');
-  assert.equal(openFeedback('missing'), false, 'a step without a reply cannot open the drawer');
-  assert.equal(S.feedbackKey, 'goal', 'invalid open must not change the current drawer');
-
-  closeFeedback();
-  await askFollowUp('goal', '范围呢');
-  reply(last('terminalInject'), '范围仅限当前租户');
-  assert.equal(S.feedbackKey, null, 'a follow-up reply must not reopen a drawer the user closed');
-
-  const b = fresh('另一个需求');
-  assert.equal(S.feedbackKey, null, 'creating a requirement closes the drawer');
+  s.guide.goal = '基础回答\n\n问题：范围\n回答：旧答案';
+  const id = s.claudeId;
+  assert.equal(saveGuideText('goal', '新的基础回答', s, id), true);
+  assert.equal(s.guide.goal, '新的基础回答\n\n问题：范围\n回答：旧答案');
+  assert.equal(saveGuideText('goal', '', s, id), false);
+  await askQuestionAgain('goal', '范围');
+  reply(last('terminalInject'), 'AI 建议');
+  editQuestionAnswer('goal', '范围', '手工修订');
+  assert.equal(saveQuestionEdit('goal', '范围', '手工修订', s, id), true);
+  assert.equal(questionDraft('goal', '范围').candidate, 'AI 建议');
+  assert.match(s.guide.goal, /回答：手工修订$/);
+  keepQuestionAnswer('goal', '范围');
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  editQuestionAnswer('goal', '范围', '撤销内容');
+  cancelQuestionEdit('goal', '范围', s, id);
+  assert.equal(questionDraft('goal', '范围').value, '手工修订');
+  const b = fresh('另一需求');
+  assert.equal(saveQuestionEdit('goal', '范围', '串写', s, id), false);
+  assert.equal(saveGuideText('goal', '串写', s, id), false);
+  assert.equal(b.guide.goal, '');
   switchSession(s.id);
-  assert.equal(openFeedback('goal'), true);
-  switchSession(b.id);
-  assert.equal(S.feedbackKey, null, 'switching requirements closes the drawer');
+  resetWorkflow();
+  assert.equal(saveGuideText('goal', '旧会话输入', s, id), false);
 });
 
+test('feedback navigation targets one workbench node editor', () => {
+  const s = fresh();
+  selectWorkbenchNode('goal');
+  focusQuestion('flow', '正常流程？');
+  assert.equal(s.guideStep, 1);
+  assert.deepEqual(S.wbNode, { sessionId: s.id, key: 'flow', question: 'q:正常流程' });
+  assert.equal(S.questionFocus.sessionId, s.claudeId);
+  assert.equal(S.questionFocus.question, 'q:正常流程');
+});
+
+test('historical answers can be asked again repeatedly without a main reply or automatic overwrite', async () => {
+  const s = fresh();
+  s.guide.goal = '原始需求\n\n问题：范围？\n回答：当前租户\n包含子组织';
+  const original = s.guide.goal;
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await askQuestionAgain('goal', '范围'), true);
+    const request = last('terminalInject');
+    assert.match(request.text, /重新问答/);
+    assert.match(request.text, /当前租户/);
+    reply(request, `候选答案 ${i}`);
+    assert.equal(s.guide.goal, original, 'a candidate must not overwrite the confirmed answer');
+    assert.equal(questionDraft('goal', '范围？').candidate, `候选答案 ${i}`);
+  }
+  assert.equal(s.replies.goal, undefined, 'do not fabricate a main reply for a historical question');
+  assert.equal(appendQuestionAnswerToGuide('goal', '范围', questionDraft('goal', '范围').value), true);
+  assert.equal(s.guide.goal, '原始需求\n\n问题：范围？\n回答：候选答案 2');
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  assert.equal(questionDraft('goal', '范围').editing, false);
+});
+
+test('AI candidates preserve edits made during the request and persist across main feedback updates', async () => {
+  const s = fresh();
+  s.guide.goal = '问题：范围\n回答：当前租户';
+  editQuestionAnswer('goal', '范围', '发送前修改');
+  await askQuestionAgain('goal', '范围');
+  editQuestionAnswer('goal', '范围', '等待期间手工修改');
+  reply(last('terminalInject'), 'AI 新建议');
+  assert.equal(questionDraft('goal', '范围').value, '等待期间手工修改');
+  assert.equal(questionDraft('goal', '范围').candidate, 'AI 新建议');
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：更新后的目标\n缺口：无\n追问：无');
+  assert.equal(questionDraft('goal', '范围').value, '等待期间手工修改');
+  assert.equal(questionDraft('goal', '范围').candidate, 'AI 新建议');
+  await persistSessions(true);
+  assert.equal(saved.sessions[0].questionDrafts.goal['q:范围'].value, '等待期间手工修改');
+  useQuestionCandidate('goal', '范围');
+  assert.equal(questionDraft('goal', '范围').value, 'AI 新建议');
+  discardQuestionDraft('goal', '范围');
+  assert.equal(questionDraft('goal', '范围').value, '当前租户');
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+});
+
+test('cancel, failure and switching requirements cannot land stale re-answer candidates', async () => {
+  const s = fresh('A');
+  s.guide.goal = '问题：范围\n回答：原答案';
+  editQuestionAnswer('goal', '范围', '未确认编辑');
+  await askQuestionAgain('goal', '范围');
+  const canceled = last('terminalInject');
+  cancelAnalysis();
+  reply(canceled, '已取消的建议');
+  assert.equal(questionDraft('goal', '范围').value, '未确认编辑');
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  await askQuestionAgain('goal', '范围');
+  const failed = last('terminalInject');
+  onEvent({ type: 'discussion', sessionId: failed.sessionId, requestId: failed.requestId, ok: false, error: '生成失败' });
+  assert.equal(questionDraft('goal', '范围').value, '未确认编辑');
+  assert.equal(s.guide.goal, '问题：范围\n回答：原答案');
+  await askQuestionAgain('goal', '范围');
+  const old = last('terminalInject');
+  const b = fresh('B');
+  reply(old, 'A 的迟到建议');
+  assert.deepEqual(b.questionDrafts, {});
+  switchSession(s.id);
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  assert.equal(questionDraft('goal', '范围').value, '未确认编辑');
+});
+
+test('saving or discarding a pending question invalidates only its late candidate', async () => {
+  const s = fresh();
+  s.guide.goal = '问题：范围\n回答：原答案';
+  editQuestionAnswer('goal', '范围');
+  await askQuestionAgain('goal', '范围');
+  const discarded = last('terminalInject');
+  discardQuestionDraft('goal', '范围');
+  reply(discarded, '已放弃请求的迟到建议');
+  assert.equal(questionDraft('goal', '范围').editing, false);
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  assert.equal(questionDraft('goal', '范围').value, '原答案');
+
+  editQuestionAnswer('goal', '范围', '确认的新答案');
+  await askQuestionAgain('goal', '范围');
+  const confirmed = last('terminalInject');
+  appendQuestionAnswerToGuide('goal', '范围', '确认的新答案');
+  reply(confirmed, '已确认请求的迟到建议');
+  assert.equal(questionDraft('goal', '范围').editing, false);
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  assert.equal(questionDraft('goal', '范围').value, '确认的新答案');
+
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：目标\n缺口：范围；权限\n追问：无');
+  await askAutoFillAll('goal', ['范围', '权限']);
+  const batch = last('terminalInject');
+  discardQuestionDraft('goal', '范围');
+  reply(batch, '1. 应忽略的批量建议\n2. 管理员');
+  assert.equal(questionDraft('goal', '范围').candidate, undefined);
+  assert.equal(questionDraft('goal', '权限').candidate, '管理员');
+  await submitGuideStep('goal');
+  assert.doesNotMatch(last('terminalInject').text, /迟到建议|应忽略的批量建议/);
+});
+
+test('paragraph answers survive confirmation, reload and overwrite as one answer', async () => {
+  const s = fresh();
+  const answer = '第一段\n\n第二段\n第三行';
+  appendQuestionAnswerToGuide('goal', '范围', answer);
+  await persistSessions(true);
+  const { canonicalizeSessions } = await import('../src/session-key.js');
+  const restored = canonicalizeSessions(saved.sessions).sessions[0];
+  S.sessions = [restored]; S.activeId = restored.id;
+  assert.equal(questionDraft('goal', '范围').value, answer);
+  appendQuestionAnswerToGuide('goal', '范围', '新的第一段\n\n新的第二段');
+  assert.equal(questionDraft('goal', '范围').value, '新的第一段\n\n新的第二段');
+  assert.ok(!activeSession().guide.goal.includes('第三行'));
+});
+
+test('same-value save cleans historical duplicates and discarded suggestions do not re-enter prompts', async () => {
+  const s = fresh();
+  s.guide.goal = '问题：范围？\n回答：当前租户\n\n问题：范围。\n回答：旧值';
+  assert.equal(appendQuestionAnswerToGuide('goal', '范围', '当前租户'), true);
+  assert.equal(s.guide.goal, '问题：范围？\n回答：当前租户');
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：目标\n缺口：范围\n追问：无');
+  await askAutoFillAll('goal', ['范围']);
+  reply(last('terminalInject'), '1. 放弃的建议');
+  discardQuestionDraft('goal', '范围');
+  await submitGuideStep('goal');
+  assert.doesNotMatch(last('terminalInject').text, /放弃的建议/);
+});
+
+test('main and follow-up replies never move the selected workbench node', async () => {
+  const s = fresh();
+  s.guide.goal = '导出扫描仪配置';
+  assert.equal(selectWorkbenchNode('goal'), true);
+  const base = { sessionId: s.id, key: 'goal', question: null };
+  assert.deepEqual(S.wbNode, base);
+  assert.equal(selectWorkbenchNode('missing'), false);
+  assert.equal(selectWorkbenchNode('goal', '   '), false);
+  assert.deepEqual(S.wbNode, base, 'invalid selections must not move the node');
+
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：导出扫描仪配置\n缺口：无\n追问：无');
+  assert.deepEqual(S.wbNode, base, 'a main reply must not move the selected node');
+
+  await askFollowUp('goal', '范围呢');
+  reply(last('terminalInject'), '范围仅限当前租户');
+  assert.deepEqual(S.wbNode, base, 'a follow-up reply must not move the selected node');
+
+  const b = fresh('另一个需求');
+  assert.equal(S.wbNode, null, 'creating a requirement clears the selection');
+  switchSession(s.id);
+  selectWorkbenchNode('goal');
+  switchSession(b.id);
+  assert.equal(S.wbNode, null, 'switching requirements clears the selection');
+});
+
+test('deleting a confirmed question node removes its block, ignores the AI item and can be undone', async () => {
+  const s = fresh();
+  const full = '导出配置\n\n问题：范围？\n回答：当前租户\n\n问题：格式？\n回答：Excel';
+  s.guide.goal = full;
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：导出配置\n缺口：无\n追问：范围？\n追问：格式？');
+  assert.equal(removeQuestionNode('goal', '范围？'), true);
+  assert.equal(s.guide.goal, '导出配置\n\n问题：格式？\n回答：Excel', 'only the deleted block leaves the step answer');
+  assert.deepEqual(s.replies.goal.ignored, ['范围？'], 'the AI question is ignored so it does not return as pending');
+  assert.equal(S.toast, '已删除这条问答');
+  assert.equal(S.toastAction?.label, '撤销');
+  assert.equal(undoRemoveQuestionNode(), true);
+  assert.equal(s.guide.goal, full, 'undo puts the answer block back where it was');
+  assert.deepEqual(s.replies.goal.ignored, [], 'undo also restores the AI item');
+  assert.deepEqual(S.wbNode, { sessionId: s.id, key: 'goal', question: 'q:范围' }, 'undo returns to the restored node');
+  assert.equal(undoRemoveQuestionNode(), false, 'undo applies once');
+});
+
+test('deleting a question drops its drafts and late AI candidates, and stays bound to its requirement', async () => {
+  const s = fresh();
+  s.guide.goal = '导出配置';
+  await submitGuideStep('goal');
+  reply(last('terminalInject'), '理解：导出\n缺口：无\n追问：范围？');
+  assert.equal(removeQuestionNode('goal', '范围？', { owner: {}, claudeId: 'other' }), false, 'another requirement cannot delete here');
+  assert.equal(removeQuestionNode('goal', '   '), false);
+  editQuestionAnswer('goal', '范围？', '没写完的草稿');
+  await askQuestionAgain('goal', '范围？');
+  const pending = last('terminalInject');
+  assert.equal(removeQuestionNode('goal', '范围？'), true);
+  assert.equal(s.questionDrafts.goal['q:范围'], undefined, 'the unfinished draft is dropped with the node');
+  reply(pending, '迟到的建议');
+  assert.equal(questionDraft('goal', '范围？').candidate, undefined, 'a late AI candidate must not resurrect a deleted node');
+  assert.equal(removeQuestionNode('goal', '范围？'), false, 'an already ignored and unanswered question has nothing left to delete');
+  const b = fresh('另一个需求');
+  assert.equal(undoRemoveQuestionNode(), false, 'undo never writes into a different requirement');
+  assert.equal(String(b.guide.goal || ''), '');
+  switchSession(s.id);
+  assert.equal(undoRemoveQuestionNode(), true);
+  assert.deepEqual(s.replies.goal.ignored, [], 'undo brings the pending question back');
+});
 test('question + answer blocks append to the draft and keep the original answer', () => {
   const s = fresh();
   s.guide.goal = '原始回答';
@@ -326,11 +539,11 @@ test('empty answers are not submitted; a filled last answer is a discussion, not
   assert.equal(await submitGuideStep('goal'), false);
   assert.equal(count('terminalInject'), 0, 'an empty answer must not reach the terminal');
   assert.equal(s.guideStep, 0);
-  s.guideStep = 4; s.guide.nonfunc = '导出不能越权';
+  s.guideStep = 3; s.guide.nonfunc = '导出不能越权';
   await submitGuideStep('nonfunc');
   assert.match(last('terminalInject').text, /导出不能越权/);
   assert.equal(count('terminalAnalyze'), 0);
-  assert.equal(s.guideStep, 4);
+  assert.equal(s.guideStep, 3);
   assert.match(composeRequirementNotes(s), /【非功能约束】导出不能越权/);
 });
 
@@ -526,7 +739,7 @@ const DB = {
 
 /* ---------------- v1.2：门禁——需求讨论完成后才能进行数据库设计（FR-4a） ---------------- */
 
-const FULL_GUIDE = { goal: '下单可用券', flow: '下单选券', exceptions: '无券不可用', data: '订单与券', nonfunc: '响应 1s 内' };
+const FULL_GUIDE = { goal: '下单可用券', flow: '下单选券', exceptions: '无券不可用', nonfunc: '响应 1s 内' };
 
 test('dbDesign tab and generation are locked until the discussion is complete', async () => {
   const s = fresh();
@@ -544,7 +757,7 @@ test('dbDesign tab and generation are locked until the discussion is complete', 
     s.guide[k] = v;
     setStage('dbDesign');
   }
-  assert.equal(s.stage, 'dbDesign', 'entering is allowed once all 5 steps have answers');
+  assert.equal(s.stage, 'dbDesign', 'entering is allowed once every guide step has an answer');
   await runStage('dbDesign');
   const p = last('terminalAnalyze');
   assert.equal(p?.stage, 'dbDesign', 'generation request goes through after the gate opens');

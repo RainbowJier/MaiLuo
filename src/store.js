@@ -12,8 +12,12 @@ import {
   createEmptyGuide,
   isDiscussionComplete,
   canonicalizeSessions,
+  normalizeQuestionDrafts,
 } from './session-key.js';
-import { rewriteDraftAnswer, parseNumberedAnswers, mergeAutoFillRecords, locateDraftAnswer } from './feedback.js';
+import {
+  rewriteDraftAnswer, parseNumberedAnswers, mergeAutoFillRecords, locateDraftAnswer, questionKey,
+  serializeDraftAnswer, replaceDraftFreeText, removeDraftAnswer, parseFeedback, pendingFeedbackItems,
+} from './feedback.js';
 import { diffDbDesign, diffCount, makeField, makeTable, nextId, tableOf, DB_EDIT_KEYS, DB_DIALECTS, DIALECT_LABEL } from './db-design.js';
 
 const api = window.api;
@@ -34,7 +38,8 @@ export const S = reactive({
   analyzing: false,
   dataRev: 0,               // 每次阶段产物更新 +1：驱动图重建
   currentFn: 'all',         // apiFlow 阶段的当前接口页签
-  feedbackKey: null,        // 右侧 AI 回复抽屉当前展示的引导步骤 key（null = 关闭）
+  wbNode: null,             // 讨论工作台选中的节点 { sessionId, key, question }；sessionId 为需求 id，question 为 questionKey，null 表示基础回答
+  questionFocus: null,      // 请求让某个问答节点直接进入编辑（如脚本定位），仅用于本次界面导航
   sidebarOpen: true,        // 左栏需求列表（抽屉式，可收起）
   terminalOpen: false,      // 底部终端抽屉是否展开（默认折叠，由用户手动打开）
   terminalHeight: 300,      // 终端抽屉高度（px）
@@ -53,7 +58,8 @@ export const S = reactive({
   dbDialect: 'mysql',    // 目标方言（FR-9），生成结果到达时按 AI 识别结果同步
   dbChanges: {},         // [sessionId] -> { summary, count } 变更摘要（FR-22），关闭或下次生成时替换
   dbManual: {},          // [sessionId] -> true 表设计被手动修改过（FR-20）
-  toast: ''
+  toast: '',
+  toastAction: null,      // 当前提示条上的操作（如删除后的「撤销」），随提示一起清除
 });
 
 export const activeSession = () => S.sessions.find(s => s.id === S.activeId) || null;
@@ -158,7 +164,8 @@ function endRequest(op, { error = '', canceled = false } = {}) {
   const s = op.session;
   pendingRequests.delete(op.requestId);
   op.ok = !error && !canceled;
-  s.runningRequestId = null; s.runningGuideKey = null; s.runningStage = null;
+  s.runningRequestId = null; s.runningGuideKey = null; s.runningStage = null; s.runningQuestionKey = null;
+  s.runningAutoFill = null;
   s.status = error && !canceled ? 'error' : s.stages?.[op.stage]?.data ? 'done' : 'idle';
   s.claudeError = canceled ? '' : error;
   if (S.activeId === s.id) S.analyzing = false;
@@ -178,6 +185,7 @@ function abortSessionRequest(s) {
   if (op) endRequest(op, { canceled: true });
   else {
     s.status = 'idle'; s.runningStage = null; s.runningRequestId = null; s.runningGuideKey = null;
+    s.runningAutoFill = null;
     if (S.activeId === s.id) S.analyzing = false;
   }
   // 先作废令牌，再发取消 IPC。等待就绪时还没有发送，不应打断终端中的其他输入。
@@ -192,9 +200,71 @@ function abortSessionRequest(s) {
 function upsertDraftAnswer(draft, question, answer) {
   const cur = String(draft || '').trim();
   const replaced = rewriteDraftAnswer(cur, question, answer);
-  if (replaced) return { text: replaced.text, replaced: true, changed: replaced.previous !== answer };
-  const block = `问题：${question}\n回答：${answer}`;
+  if (replaced) return { text: replaced.text, replaced: true, changed: replaced.text !== cur };
+  const block = `问题：${question}\n回答：${serializeDraftAnswer(answer)}`;
   return { text: cur ? `${cur}\n\n${block}` : block, replaced: false, changed: true };
+}
+
+/** 编辑与候选按会话和步骤隔离，初始化只迁移一次旧的自动填充记录。 */
+const questionRevisions = new WeakMap();
+function questionRevision(s, key, question, advance = false) {
+  let revisions = questionRevisions.get(s);
+  if (!revisions) { revisions = new Map(); questionRevisions.set(s, revisions); }
+  const id = `${key}|${questionKey(question)}`;
+  const version = (revisions.get(id) || 0) + (advance ? 1 : 0);
+  if (advance) revisions.set(id, version);
+  return version;
+}
+
+function questionEntries(s, key) {
+  s.questionDrafts ||= normalizeQuestionDrafts(null, s.guide, s.replies);
+  return s.questionDrafts[key] ||= {};
+}
+
+export function questionDraft(key, question) {
+  const s = activeSession();
+  const id = questionKey(question);
+  const entry = s?.questionDrafts?.[key]?.[id];
+  const recorded = locateDraftAnswer(s?.guide?.[key], question)?.answer || '';
+  if (entry) return { ...entry, value: entry.value ?? recorded };
+  const legacy = !s?.questionDrafts && mergeAutoFillRecords(s?.replies?.[key]).find(f => questionKey(f.question) === id);
+  return { question, value: legacy?.text || recorded, editing: false };
+}
+
+export function editQuestionAnswer(key, question, value) {
+  const s = activeSession();
+  if (!s || !GUIDE_STEPS.some(step => step.key === key) || !questionKey(question)) return;
+  const entries = questionEntries(s, key);
+  const id = questionKey(question);
+  entries[id] = { ...entries[id], question: String(question).trim(), value: String(value ?? questionDraft(key, question).value), editing: true };
+  persistSessions();
+}
+
+export function discardQuestionDraft(key, question) {
+  const s = activeSession();
+  if (!s) return;
+  questionRevision(s, key, question, true);
+  // 保留空标记，不会在重开抽屉时把旧 AI 记录再次灌入。
+  questionEntries(s, key)[questionKey(question)] = { question: String(question).trim(), editing: false };
+  persistSessions();
+}
+
+export function useQuestionCandidate(key, question) {
+  const candidate = questionDraft(key, question).candidate;
+  if (candidate !== undefined) editQuestionAnswer(key, question, candidate);
+}
+
+function receiveQuestionCandidate(op, question, text) {
+  const s = op.session;
+  const entries = questionEntries(s, op.guideKey);
+  const id = questionKey(question);
+  if (questionRevision(s, op.guideKey, question) !== op.questionRevisions?.[id]) return;
+  const entry = entries[id] || { question, editing: true };
+  const current = entry.value ?? locateDraftAnswer(s.guide?.[op.guideKey], question)?.answer ?? '';
+  // 只在输入未变化时自动填入；否则独立展示建议供用户选择。
+  const baseline = op.questionValues?.[id] ?? '';
+  entries[id] = { ...entry, question, candidate: text, editing: true,
+    value: current === baseline ? text : current };
 }
 
 function wireEvents() {
@@ -220,20 +290,25 @@ function wireEvents() {
       const text = String(event.text || '').trim();
       if (!text) { failRequest(op, '本轮讨论未收到文字回复，请重试'); return; }
       const fill = op.fill;
+      let filledCount = 0;
       if (op.guideKey) {
         s.replies ||= {};
         const now = new Date().toISOString();
         const reply = s.replies[op.guideKey];
         if (!fill) {
-          // 重新提交主回复时，上一轮的填充记录和忽略项一并清空。
+          // 主反馈可以更新，尚未确认的逐题编辑与候选不能随之丢失。
+          questionEntries(s, op.guideKey);
           s.replies[op.guideKey] = {
             text, answer: op.answer || '', updatedAt: now, followUps: [], autoFills: [], ignored: [],
           };
-          if (active) S.feedbackKey = op.guideKey;
         } else if (fill.kind === 'batch') {
           const answers = reply ? parseNumberedAnswers(text, fill.questions) : [];
           if (!answers.length) { failRequest(op, 'AI 没有返回可用的填充内容，请重试'); return; }
-          reply.autoFills = upsertAutoFillRecords(reply.autoFills, answers, now);
+          if (reply) reply.autoFills = upsertAutoFillRecords(reply.autoFills, answers, now);
+          for (const answer of answers) receiveQuestionCandidate(op, answer.question, answer.text);
+          filledCount = answers.length;
+        } else if (fill.kind === 'question') {
+          receiveQuestionCandidate(op, fill.question, text);
         } else if (fill.kind === 'draft') {
           // AI 代填直接写入草稿的问答块，已有同题块则覆盖回答。
           // 回答压成单行：问答块以行定界，多行回答覆盖时会残留旧行。
@@ -244,10 +319,16 @@ function wireEvents() {
         } else if (reply) {
           const records = Array.isArray(reply.followUps) ? reply.followUps : [];
           reply.followUps = [...records, { question: fill.question, text, updatedAt: now }].slice(-MAX_FOLLOW_UPS);
+          receiveQuestionCandidate(op, fill.question, text);
         }
       }
       endRequest(op);
-      if (active) showToast(fill ? '✓ AI 已自动填充到输入框' : '✓ AI 回复已回填到对应问题');
+      if (active) {
+        const message = fill?.kind === 'batch' ? `✓ AI 已生成 ${filledCount} 条建议，逐条采用或保留原答案`
+          : fill ? '✓ AI 建议已生成，请确认采用或保留原答案'
+            : '✓ AI 回复已到达，可查看理解与追问';
+        showToast(message);
+      }
       return;
     }
 
@@ -287,10 +368,11 @@ function wireEvents() {
 }
 
 let toastT = null;
-export function showToast(msg, ms = 2600) {
+export function showToast(msg, ms = 2600, action = null) {
   S.toast = msg;
+  S.toastAction = action;
   clearTimeout(toastT);
-  toastT = setTimeout(() => { S.toast = ''; }, ms);
+  toastT = setTimeout(() => { S.toast = ''; S.toastAction = null; }, ms);
 }
 
 let persistT = null;
@@ -314,7 +396,9 @@ function saveSessionsSnapshot() {
     stages: s.stages,
     profile: s.profile || createEmptyProfile(),
     guide: s.guide || createEmptyGuide(),
+    guideTextDrafts: s.guideTextDrafts || {},
     replies: s.replies || {},
+    questionDrafts: s.questionDrafts || normalizeQuestionDrafts(null, s.guide, s.replies),
     guideStep: Number.isInteger(s.guideStep) ? s.guideStep : 0,
     openQuestions: Array.isArray(s.openQuestions) ? s.openQuestions : [],
     claudeError: s.claudeError || '',
@@ -363,17 +447,19 @@ export function createRequirement(name = '', notes = '') {
     profile: createEmptyProfile(),
     guide: createEmptyGuide(),
     replies: {},
+    questionDrafts: {},
     guideStep: 0,
     openQuestions: [],
     status: 'idle',
     runningStage: null,
     runningRequestId: null,
     runningGuideKey: null,
+    runningAutoFill: null,
   };
   S.sessions.unshift(s);
   S.activeId = s.id;
   S.currentFn = 'all';
-  S.feedbackKey = null;
+  S.wbNode = null;
   S.contextUsage = null;
   S.analyzing = false;
   S.terminalFocusNonce += 1;
@@ -399,7 +485,7 @@ export function deleteRequirement(id) {
     const next = S.sessions[idx] || S.sessions[idx - 1] || null;
     S.activeId = next ? next.id : null;
     S.currentFn = 'all';
-    S.feedbackKey = null;
+    S.wbNode = null;
     S.contextUsage = null;
     S.analyzing = next?.status === 'running';
     if (!next) {
@@ -418,7 +504,7 @@ export function switchSession(id) {
   abortSessionRequest(activeSession());
   S.activeId = id;
   S.currentFn = 'all';
-  S.feedbackKey = null;
+  S.wbNode = null;
   S.contextUsage = null;
   S.analyzing = s.status === 'running';
   S.layoutDirty = false;
@@ -441,9 +527,9 @@ function onDbDesignArrived(s, prevData, data) {
 export function setStage(stage) {
   const s = activeSession();
   if (!s || !ENABLED_STAGES.includes(stage)) return;
-  /* v1.2 门禁：需求讨论（5 步）完成前，不能进入数据库表设计 Tab（FR-4a） */
+  /* v1.2 门禁：需求讨论（全部引导步骤）完成前，不能进入数据库表设计 Tab（FR-4a） */
   if (stage === 'dbDesign' && !isDiscussionComplete(s)) {
-    showToast('请先完成需求讨论（5 个步骤都有答案）');
+    showToast(`请先完成需求讨论（${GUIDE_STEPS.length} 个步骤都有答案）`);
     return;
   }
   s.stage = stage;
@@ -489,10 +575,10 @@ export async function confirmAndAdvance(stage) {
 /** 把引导访谈答案 + 画像 + 自由备注合成为附加给各阶段提示词的「需求上下文」 */
 export function composeRequirementNotes(s) {
   const parts = [];
-  const labels = { goal: '需求目标', flow: '主流程场景', exceptions: '异常与边界', data: '数据与接口', nonfunc: '非功能约束' };
+  const labels = { goal: '需求目标', flow: '主流程场景', exceptions: '异常与边界', nonfunc: '非功能约束' };
   const g = s.guide || {};
   const p = s.profile || {};
-  for (const k of ['goal', 'flow', 'exceptions', 'data', 'nonfunc']) {
+  for (const k of ['goal', 'flow', 'exceptions', 'nonfunc']) {
     const v = String(g[k] || '').trim() || (k === 'goal' ? String(p[k] || '').trim() : '');
     if (v) parts.push(`【${labels[k]}】${v}`);
   }
@@ -575,7 +661,9 @@ export function resetWorkflow() {
   s.stages = createEmptyStages();
   // 讨论内容也属于当前需求：一并清空，否则只开放 discuss 时按钮看起来毫无反应。
   s.guide = createEmptyGuide();
+  s.guideTextDrafts = {};
   s.replies = {};
+  s.questionDrafts = {};
   s.guideStep = 0;
   s.profile = createEmptyProfile();
   s.openQuestions = [];
@@ -586,9 +674,10 @@ export function resetWorkflow() {
   s.runningStage = null;
   s.runningRequestId = null;
   s.runningGuideKey = null;
+  s.runningAutoFill = null;
   s.claudeError = '';
   S.currentFn = 'all';
-  S.feedbackKey = null;
+  S.wbNode = null;
   S.contextUsage = null;
   S.analyzing = false;
   persistSessions();
@@ -605,6 +694,15 @@ export async function quickAsk(text, { guideKey = null, answer = '', fill = null
   if (!op) return false;
   op.answer = answer;
   op.fill = fill;
+  s.runningQuestionKey = fill?.question ? questionKey(fill.question) : null;
+  // 批量自动填充没有单题令牌：记下正在起草的题目，供工作台显示呼吸灯和进度文案。
+  s.runningAutoFill = fill?.kind === 'batch' ? fill.questions.map(question => questionKey(question)) : null;
+  if (guideKey && fill) {
+    questionEntries(s, guideKey);
+    const questions = fill.questions || (fill.question ? [fill.question] : []);
+    op.questionValues = Object.fromEntries(questions.map(q => [questionKey(q), questionDraft(guideKey, q).value]));
+    op.questionRevisions = Object.fromEntries(questions.map(q => [questionKey(q), questionRevision(s, guideKey, q)]));
+  }
   try {
     if (!S.terminal.alive && !await waitForTerminal(op)) {
       if (ownsRequest(op)) failRequest(op, S.terminal.error || '原生 Claude Code 终端未能启动');
@@ -636,10 +734,11 @@ export async function submitGuideStep(key) {
   if (!answer) return false;
   // 「AI 自动填充」里还没追加进草稿的建议回答一并带给 AI：
   // 用户漏点「追加」也不会让填充内容在「问 AI」时丢失。
-  const reply = s.replies?.[key];
-  const pendingFills = reply
-    ? mergeAutoFillRecords(reply).filter(f => locateDraftAnswer(answer, f.question)?.answer !== f.text)
-    : [];
+  questionEntries(s, key);
+  const pendingFills = Object.values(s.questionDrafts[key] || {})
+    .filter(entry => entry.editing || entry.candidate !== undefined)
+    .map(entry => ({ question: entry.question, text: entry.value ?? entry.candidate ?? '' }))
+    .filter(entry => entry.text.trim() && locateDraftAnswer(answer, entry.question)?.answer !== entry.text.trim());
   const fillsBlock = pendingFills.length
     ? `\n\n【AI 自动填充的建议回答】（尚未写入我的草稿，请一并参考）\n${pendingFills.map(f => `问题：${f.question}\n回答：${f.text}`).join('\n')}`
     : '';
@@ -647,10 +746,12 @@ export async function submitGuideStep(key) {
 引导问题：${step.question}
 我的回答：${answer}${fillsBlock}
 
-请严格按下面三行格式回复（不要 Markdown 标题、加粗、代码块、文件路径，不要空行，总长不超过 150 字）：
+请严格按下面四行格式回复（不要 Markdown 标题、加粗、代码块、文件路径，不要空行，总长不超过 200 字）：
 理解：一句话复述我的需求，不超过 40 字
 缺口：我没想到的关键点，最多 3 条，用「；」分隔，每条不超过 25 字；没有写「无」
-追问：必须由我确认的问题，最多 2 个，用「；」分隔，每个不超过 30 字；没有写「无」
+追问：必须由我确认、且尚未回答的问题，最多 2 个，用「；」分隔，每个不超过 30 字；不要重复「我的回答」里以「问题：/回答：」写出的问答，也不要与缺口重复；没有写「无」
+候选：按追问顺序给快捷回答，每个追问 2~3 个选项，选项间用「/」，组间用「；」，每个不超过 12 字；没有追问写「无」
+不要重复提问：凡是在「我的回答」或补充的建议回答里出现过的问题，都不要再问；宁可少问，也不要换个说法再问一遍。
 不要分析代码实现，不要给方案，不要复述我的原话。`;
   return quickAsk(prompt, { guideKey: key, answer });
 }
@@ -714,18 +815,100 @@ export async function askGuideDraft(key) {
   return quickAsk(prompt, { guideKey: key, answer, fill: { kind: 'draft' } });
 }
 
-/** 把「AI 问题 + 用户现场写的回答」写入该步回答草稿。 */
-export function appendQuestionAnswerToGuide(key, question, answer) {
+/** 历史问题也可反复问答；新答案只进入候选，确认前不改草稿。 */
+export async function askQuestionAgain(key, question) {
   const s = activeSession();
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  const item = String(question || '').trim();
+  if (!s || !step || !questionKey(item)) return false;
+  const answer = String(s.guide?.[key] || '').trim();
+  const current = questionDraft(key, item).value;
+  const prompt = `【需求讨论 · ${step.title} · 重新问答】
+当前需求上下文：${composeRequirementNotes(s)}
+问题：${item}
+已确认答案：${locateDraftAnswer(answer, item)?.answer || '（尚未确认）'}
+当前编辑：${current || '（空）'}
+
+请围绕这个问题重新给出具体、简短的建议答案，可修订原答案。只输出答案正文，不要标题、代码块或文件路径；不确定处明确写待确认。`;
+  return quickAsk(prompt, { guideKey: key, answer, fill: { kind: 'question', question: item } });
+}
+
+export function saveQuestionEdit(key, question, value, owner, claudeId) {
+  if (activeSession() !== owner || owner?.claudeId !== claudeId) return false;
+  const candidate = questionDraft(key, question).candidate;
+  if (!String(value || '').trim()) {
+    discardQuestionDraft(key, question);
+    if (candidate !== undefined) questionEntries(owner, key)[questionKey(question)].candidate = candidate;
+    persistSessions();
+    return false;
+  }
+  const saved = appendQuestionAnswerToGuide(key, question, value, { silent: true, owner, claudeId });
+  if (saved && candidate !== undefined) questionEntries(owner, key)[questionKey(question)].candidate = candidate;
+  persistSessions();
+  return saved;
+}
+
+export function cancelQuestionEdit(key, question, owner, claudeId) {
+  if (activeSession() !== owner || owner?.claudeId !== claudeId) return;
+  const candidate = questionDraft(key, question).candidate;
+  discardQuestionDraft(key, question);
+  if (candidate !== undefined) questionEntries(owner, key)[questionKey(question)].candidate = candidate;
+  persistSessions();
+}
+
+/** 基础回答只修改自由文本，不重复编辑结构化问答；所有自动保存绑定编辑时的会话。 */
+export function saveGuideText(key, value, owner, claudeId) {
+  const s = activeSession();
+  if (!s || s !== owner || s.claudeId !== claudeId || !GUIDE_STEPS.some(step => step.key === key)) return false;
+  const text = String(value || '').trim();
+  if (!text) return false;
+  s.guide[key] = replaceDraftFreeText(s.guide[key], text);
+  persistSessions();
+  return true;
+}
+
+export function focusQuestion(key, question) {
+  const s = activeSession();
+  const index = GUIDE_STEPS.findIndex(step => step.key === key);
+  if (!s || index < 0 || !questionKey(question)) return;
+  s.guideStep = index;
+  S.wbNode = { sessionId: s.id, key, question: questionKey(question) };
+  S.questionFocus = { sessionId: s.claudeId, key, question: questionKey(question), nonce: crypto.randomUUID() };
+  persistSessions();
+}
+
+/** 只放弃 AI 建议，不清掉用户另外写下的手工编辑。 */
+export function keepQuestionAnswer(key, question) {
+  const s = activeSession();
+  if (!s) return;
+  const entry = questionEntries(s, key)[questionKey(question)];
+  questionRevision(s, key, question, true);
+  if (entry) {
+    if (entry.value === entry.candidate) delete entry.value;
+    delete entry.candidate;
+    entry.editing = entry.value !== undefined;
+  }
+  persistSessions();
+}
+
+/** 把「AI 问题 + 用户现场写的回答」写入该步回答草稿。 */
+export function appendQuestionAnswerToGuide(key, question, answer, { silent = false, owner = activeSession(), claudeId = owner?.claudeId } = {}) {
+  const s = activeSession();
+  if (!s || s !== owner || s.claudeId !== claudeId) return false;
   const step = GUIDE_STEPS.find(x => x.key === key);
   const q = String(question || '').trim();
   const a = String(answer || '').trim();
   if (!s || !step || !q || !a) return false;
   const res = upsertDraftAnswer(s.guide?.[key], q, a);
-  if (!res.changed) { showToast('这条问答已经在回答草稿里'); return false; }
+  if (!res.changed) {
+    if (silent) discardQuestionDraft(key, q);
+    else showToast('这条问答已经在回答草稿里');
+    return silent;
+  }
   s.guide[key] = res.text;
+  discardQuestionDraft(key, q);
   persistSessions();
-  showToast(res.replaced ? `已覆盖「${step.title}」里这条问答的回答` : `问答已追加到「${step.title}」的回答草稿`);
+  if (!silent) showToast(res.replaced ? `已覆盖「${step.title}」里这条问答的回答` : `问答已追加到「${step.title}」的回答草稿`);
   return true;
 }
 
@@ -747,6 +930,10 @@ export function appendQuestionAnswersToGuide(key, entries) {
   }
   if (!count) return 0;
   s.guide[key] = text;
+  for (const entry of entries) {
+    const question = String(entry?.question || '').trim();
+    if (question && locateDraftAnswer(text, question)?.answer === String(entry?.answer || '').trim()) discardQuestionDraft(key, question);
+  }
   persistSessions();
   showToast(`已写入 ${count} 条问答到「${step.title}」的回答草稿`);
   return count;
@@ -769,37 +956,81 @@ export function restoreIgnoredFeedback(key) {
   persistSessions();
 }
 
-/** 跳到 fromKey 之后第一个未填写的步骤；之后的都已填写则停在最后一步（画像提炼由独立按钮触发）。 */
-export function nextGuideStep(fromKey) {
-  const s = activeSession();
-  if (!s?.guide) return;
-  const idx = GUIDE_STEPS.findIndex(x => x.key === fromKey);
-  if (idx < 0) return;
-  const order = [...GUIDE_STEPS.keys()].slice(idx + 1);
-  s.guideStep = order.find(i => !String(s.guide[GUIDE_STEPS[i].key] || '').trim()) ?? GUIDE_STEPS.length - 1;
-  persistSessions();
-}
+/** 最近一次删除的问答节点，只保留一条，供提示条上的「撤销」恢复。 */
+let removedQuestion = null;
 
-export function gotoGuideStep(i) {
+/**
+ * 删除一条问答节点：已确认的从该步回答里移除问答块；AI 新提出或仍在追问里的记为忽略；
+ * 未确认的草稿与建议一并丢弃。提示条上提供撤销。
+ */
+export function removeQuestionNode(key, question, { owner = activeSession(), claudeId = owner?.claudeId } = {}) {
   const s = activeSession();
-  if (!s) return;
-  s.guideStep = Math.max(0, Math.min(GUIDE_STEPS.length - 1, i));
-  persistSessions();
-}
-
-export function openFeedback(key) {
-  if (!activeSession()?.replies?.[key]) return false;
-  if (!GUIDE_STEPS.some(x => x.key === key)) return false;
-  // 开合切换：同一条再点一次就收回
-  if (S.feedbackKey === key) {
-    S.feedbackKey = null;
-    return false;
+  const step = GUIDE_STEPS.find(x => x.key === key);
+  const q = String(question || '').trim();
+  const id = questionKey(q);
+  if (!s || !step || !id || s !== owner || s.claudeId !== claudeId) return false;
+  const entries = questionEntries(s, key);
+  const reply = s.replies?.[key] || null;
+  const pending = reply ? pendingFeedbackItems(parseFeedback(reply.text || '')) : [];
+  const feedbackItem = pending.find(item => questionKey(item) === id) || '';
+  const ignored = Array.isArray(reply?.ignored) ? reply.ignored : [];
+  const located = locateDraftAnswer(s.guide?.[key], q);
+  const entry = entries[id];
+  if (!located && !entry && (!feedbackItem || ignored.includes(feedbackItem))) return false;
+  const beforeText = String(s.guide?.[key] || '');
+  const afterText = located ? removeDraftAnswer(beforeText, q).text : beforeText;
+  removedQuestion = {
+    sessionId: s.id, key, question: q, answer: located?.answer || '',
+    entry: entry ? { ...entry } : null, feedbackItem,
+    wasIgnored: !!feedbackItem && ignored.includes(feedbackItem),
+    // 记住删除前后的原文：撤销时原样恢复，问答块回到原来的位置。
+    beforeText, afterText,
+  };
+  if (located) s.guide[key] = afterText;
+  delete entries[id];
+  // 作废这条问题还在路上的 AI 结果，避免删除后又被迟到的建议填回来。
+  questionRevision(s, key, q, true);
+  if (feedbackItem && !removedQuestion.wasIgnored) {
+    reply.ignored = [...ignored, feedbackItem];
   }
-  S.feedbackKey = key;
+  persistSessions();
+  showToast('已删除这条问答', 6000, { label: '撤销', run: () => undoRemoveQuestionNode() });
   return true;
 }
 
-export function closeFeedback() { S.feedbackKey = null; }
+/** 撤销最近一次删除：问答块、未确认的草稿与「忽略」标记一起恢复，并回到该节点。 */
+export function undoRemoveQuestionNode() {
+  const snap = removedQuestion;
+  const s = activeSession();
+  if (!snap || !s || snap.sessionId !== s.id) return false;
+  const id = questionKey(snap.question);
+  const current = String(s.guide?.[snap.key] || '');
+  if (snap.answer && !locateDraftAnswer(current, snap.question)) {
+    // 这一步的回答在删除后没再变过：整体还原；变过（比如改了基础回答）则只把问答块补回去。
+    s.guide[snap.key] = current === snap.afterText ? snap.beforeText
+      : upsertDraftAnswer(current, snap.question, snap.answer).text;
+  }
+  if (snap.entry) questionEntries(s, snap.key)[id] = { ...snap.entry };
+  const reply = s.replies?.[snap.key];
+  if (reply && !snap.wasIgnored && Array.isArray(reply.ignored)) {
+    reply.ignored = reply.ignored.filter(item => item !== snap.feedbackItem);
+  }
+  removedQuestion = null;
+  selectWorkbenchNode(snap.key, snap.question);
+  persistSessions();
+  return true;
+}
+
+/** 工作台选中一个节点：question 为问答条目的原文（内部归一化为 questionKey），null 表示基础回答。 */
+export function selectWorkbenchNode(key, question = null) {
+  const s = activeSession();
+  const index = GUIDE_STEPS.findIndex(step => step.key === key);
+  if (!s || index < 0 || (question !== null && !questionKey(question))) return false;
+  s.guideStep = index;
+  S.wbNode = { sessionId: s.id, key, question: question === null ? null : questionKey(question) };
+  persistSessions();
+  return true;
+}
 
 /* ---------------- 数据库表设计（v1.2，FR-15 ~ FR-26） ---------------- */
 

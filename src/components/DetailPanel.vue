@@ -38,14 +38,16 @@
                 :class="{
                   active: stage === st.key,
                   done: isStepDone(st.key),
-                  running: S.analyzing && (session.runningStage || stage) === st.key,
+                  running: isStepRunning(st.key),
                   locked: st.key === 'dbDesign' && !discussionComplete
                 }"
-                :title="st.key === 'dbDesign' && !discussionComplete ? '完成需求讨论（5 个步骤都有答案）后解锁' : ''"
+                :title="st.key === 'dbDesign' && !discussionComplete ? `完成需求讨论（${GUIDE_STEPS.length} 个步骤都有答案）后解锁` : ''"
                 :disabled="st.key === 'dbDesign' && !discussionComplete"
                 @click="setStage(st.key)">
-          <span class="wf-num">{{ isStepDone(st.key) && stage !== st.key ? '✓' : i + 1 }}</span>
+          <!-- 等待 AI 回复时徽标换成 …（与 release/v1.2/ui 的 running 态一致），其余时候显示序号 / ✓ -->
+          <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : i + 1) }}</span>
           <span class="wf-label">{{ st.label }}</span>
+          <span v-if="st.key === 'discuss'" class="wf-count" :title="`已覆盖 ${coveredSteps.length} / ${GUIDE_STEPS.length} 个步骤`">{{ coveredSteps.length }}/{{ GUIDE_STEPS.length }}</span>
         </button>
         <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
@@ -54,7 +56,7 @@
     </div>
 
     <div class="detail-body"
-         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign', 'drawer-open': feedbackOpen }">
+         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign' }">
       <!-- 未配置项目 / 未选中需求 -->
       <div v-if="!session" class="pending-hero" :class="S.config.root ? 'empty-no-session' : 'empty-no-project'">
         <div class="empty-illustration" aria-hidden="true">
@@ -73,14 +75,9 @@
         </template>
       </div>
 
-      <!-- 阶段 1：需求讨论（问答时间线 + 右侧 AI 回复抽屉） -->
+      <!-- 阶段 1：需求讨论（双栏工作台：左侧讨论大纲，右侧处理选中的内容） -->
       <template v-else-if="stage === 'discuss'">
-        <div class="discuss-scroll">
-          <InterviewTimeline />
-        </div>
-        <Transition name="fd-slide">
-          <FeedbackDrawer v-if="feedbackOpen" :step-key="S.feedbackKey" />
-        </Transition>
+        <DiscussWorkbench />
       </template>
 
       <!-- 阶段 2：数据库表设计（v1.2，第二个 Tab） -->
@@ -319,8 +316,7 @@ import {
   runStage, cancelAnalysis, resetWorkflow, selectFn
 } from '../store.js';
 import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, GUIDE_STEPS, isDiscussionComplete } from '../session-key.js';
-import InterviewTimeline from './InterviewTimeline.vue';
-import FeedbackDrawer from './FeedbackDrawer.vue';
+import DiscussWorkbench from './DiscussWorkbench.vue';
 import ChainGraph from './ChainGraph.vue';
 import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
@@ -333,9 +329,8 @@ const session = computed(() => activeSession());
 /** 未开放的阶段一律按需求讨论渲染（历史数据留在槽位里，不展示） */
 const stage = computed(() => ENABLED_STAGES.includes(currentStage()) ? currentStage() : 'discuss');
 
-/** 右侧 AI 回复抽屉：只在该步确实有回复时打开 */
-const feedbackOpen = computed(() =>
-  !!(stage.value === 'discuss' && S.feedbackKey && session.value?.replies?.[S.feedbackKey]));
+/** 需求讨论里已有内容（基础回答或已确认问答）的步骤，用于流程条计数；与 isDiscussionComplete 同一口径 */
+const coveredSteps = computed(() => GUIDE_STEPS.filter(st => String(session.value?.guide?.[st.key] || '').trim()));
 
 const bizFlow = computed(() => currentBizFlow());
 const apiFlow = computed(() => currentApiFlow());
@@ -356,7 +351,7 @@ const canRun = computed(() =>
   (!session.value.projectRoot || session.value.projectRoot === S.config.root)
 );
 
-/** v1.2 门禁：需求讨论（5 步）完成后才允许进入 / 生成数据库表设计（FR-4a） */
+/** v1.2 门禁：需求讨论（全部引导步骤）完成后才允许进入 / 生成数据库表设计（FR-4a） */
 const discussionComplete = computed(() => isDiscussionComplete(session.value));
 
 /** 头部主按钮 */
@@ -377,13 +372,18 @@ function runPrimary() {
   return runStage(stage.value);
 }
 
-/** 讨论步骤完成 = 5 个引导步骤都有非空答案（v1.2 起是 dbDesign 的前置门禁） */
+/** 讨论步骤完成 = 全部引导步骤都有非空答案（v1.2 起是 dbDesign 的前置门禁） */
 function isStepDone(key) {
   const s = session.value;
   if (!s) return false;
   if (key === 'discuss') return isDiscussionComplete(s);
   if (key === 'implement') return !!s.stages?.implement?.data;
   return !!s.stages?.[key]?.confirmed;
+}
+
+/** 这一步是否正在等待 AI 回复（跑到别的阶段页时 runningStage 仍指向真正在跑的那一步） */
+function isStepRunning(key) {
+  return S.analyzing && (session.value?.runningStage || stage.value) === key;
 }
 
 function implStatusLabel(st) {

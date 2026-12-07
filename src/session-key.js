@@ -1,3 +1,5 @@
+import { questionKey, mergeAutoFillRecords, locateDraftAnswer } from './feedback.js';
+
 /** 需求工作流会话模型与载入归一（纯函数，与 Vue 无关，可单测）。 */
 
 export const WORKFLOW_STAGES = ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
@@ -53,8 +55,6 @@ export const GUIDE_STEPS = [
     placeholder: '例如：选商品 → 领券 → 提交订单（自动选最优券组合）→ 扣库存 → 支付 → 生成订单' },
   { key: 'exceptions', title: '异常与边界', question: '哪些情况会失败或需要特殊处理？',
     placeholder: '例如：库存不足、优惠券过期/不可叠加、并发下单超卖、支付超时回补库存' },
-  { key: 'data',       title: '数据与接口', question: '涉及哪些核心数据/实体？对接口形态有什么预期？',
-    placeholder: '例如：订单、订单明细、优惠券模板/用户券；期望提供下单、取消、查询接口' },
   { key: 'nonfunc',    title: '非功能约束', question: '有性能、安全、兼容性、合规等方面的要求吗？',
     placeholder: '例如：下单接口 P95 < 300ms；优惠计算需审计日志；兼容现有 Vue2 页面' },
 ];
@@ -133,6 +133,34 @@ export function normalizeReplies(raw) {
   return replies;
 }
 
+/** 逐题编辑与候选独立于主 AI 回复保存；旧填充记录只在首次迁移时导入。 */
+export function normalizeQuestionDrafts(raw, guide = {}, replies = {}) {
+  const result = {};
+  const hasStored = raw && typeof raw === 'object' && !Array.isArray(raw);
+  for (const { key } of GUIDE_STEPS) {
+    const rows = hasStored && raw[key] && typeof raw[key] === 'object' && !Array.isArray(raw[key])
+      ? Object.values(raw[key]) : [];
+    const entries = {};
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || typeof row.question !== 'string') continue;
+      const id = questionKey(row.question);
+      if (!id) continue;
+      const entry = { question: row.question.trim(), editing: !!row.editing };
+      if (typeof row.value === 'string') entry.value = row.value;
+      if (typeof row.candidate === 'string') entry.candidate = row.candidate;
+      entries[id] = entry;
+    }
+    if (!hasStored) {
+      for (const fill of mergeAutoFillRecords(replies[key])) {
+        if (locateDraftAnswer(guide[key], fill.question)?.answer === fill.text) continue;
+        entries[questionKey(fill.question)] = { question: fill.question, value: fill.text, candidate: fill.text, editing: true };
+      }
+    }
+    if (Object.keys(entries).length) result[key] = entries;
+  }
+  return result;
+}
+
 const LEGACY_GUIDE_KEYS = ['goal', 'background', 'roles', 'flow', 'exceptions', 'data', 'nonfunc'];
 
 function appendNote(notes, label, text) {
@@ -144,6 +172,8 @@ function appendNote(notes, label, text) {
 function migrateRemovedGuideSteps(raw) {
   const source = raw.guide && typeof raw.guide === 'object' && !Array.isArray(raw.guide) ? raw.guide : {};
   const removedStepsExist = Object.hasOwn(source, 'background') || Object.hasOwn(source, 'roles');
+  // v1.2 起删除「数据与接口」步骤：已有内容迁移到需求备注，不随归一化丢失。
+  const dataStepExists = Object.hasOwn(source, 'data');
   const guide = normalizeGuide(source);
   const profile = normalizeProfile(raw.profile);
   let notes = String(raw.notes || '');
@@ -171,6 +201,18 @@ function migrateRemovedGuideSteps(raw) {
     const legacyIndex = Math.max(0, Math.min(LEGACY_GUIDE_KEYS.length - 1, Number(raw.guideStep) || 0));
     const nextKey = LEGACY_GUIDE_KEYS.slice(legacyIndex).find(key => GUIDE_STEPS.some(step => step.key === key));
     guideStep = Math.max(0, GUIDE_STEPS.findIndex(step => step.key === (nextKey || GUIDE_STEPS.at(-1).key)));
+  }
+
+  if (dataStepExists) {
+    const data = String(source.data || '').trim();
+    notes = appendNote(notes, '数据与接口回答', data);
+    const reply = raw.replies?.data;
+    if (typeof reply?.text === 'string') notes = appendNote(notes, '数据与接口的 AI 回复', reply.text.trim());
+    for (const fill of [...(reply?.followUps || []), ...(reply?.autoFills || [])]) {
+      if (fill?.question && fill?.text)
+        notes = appendNote(notes, '数据与接口补充问答', `问题：${fill.question}\n回答：${fill.text}`);
+    }
+    // 原索引 3（数据与接口）与 4（非功能约束）都收敛到最后一步；normalizeGuideStep 负责夹取。
   }
 
   return { guide, profile, notes, guideStep };
@@ -250,7 +292,10 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
       stages,
       profile: migratedDiscussion.profile,
       guide: migratedDiscussion.guide,
+      guideTextDrafts: Object.fromEntries(GUIDE_STEPS.filter(step => typeof raw.guideTextDrafts?.[step.key] === 'string')
+        .map(step => [step.key, raw.guideTextDrafts[step.key]])),
       replies: normalizeReplies(raw.replies),
+      questionDrafts: normalizeQuestionDrafts(raw.questionDrafts, migratedDiscussion.guide, normalizeReplies(raw.replies)),
       guideStep: migratedDiscussion.guideStep,
       openQuestions: (Array.isArray(raw.openQuestions) ? raw.openQuestions : []).map(String).filter(Boolean),
       status: raw.status === 'running' ? 'idle' : (raw.status || 'idle'),

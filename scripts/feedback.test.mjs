@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {
   parseFeedback, feedbackSummary, pendingFeedbackItems, visibleFeedbackItems,
   cleanFeedbackLine, locateDraftAnswer, rewriteDraftAnswer, parseNumberedAnswers,
-  mergeAutoFillRecords, MAX_FEEDBACK_ITEMS,
+  mergeAutoFillRecords, MAX_FEEDBACK_ITEMS, questionKey, draftQuestionAnswers, confirmedQuestionAnswers, draftFreeText, serializeDraftAnswer, replaceDraftFreeText, removeDraftAnswer,
+  quickAnswerOptions,
 } from '../src/feedback.js';
 
 test('structured replies split understanding, inline gaps and questions', () => {
@@ -105,6 +106,53 @@ test('questions with regex characters still match their own block', () => {
   assert.equal(rewriteDraftAnswer(draft, '导出（Excel）？', '否').text, '问题：导出（Excel）？\n回答：否');
 });
 
+test('historical multiline answers are extracted and normalized without losing free text', () => {
+  const draft = '原始需求说明\n\n问题：导出范围？\n回答：当前租户\n包含子组织\n\n普通备注\n\n问题：权限\n回答：管理员';
+  assert.equal(questionKey(' 导出 范围。'), questionKey('导出范围？'));
+  assert.deepEqual(confirmedQuestionAnswers(draft).map(({ question, answer }) => ({ question, answer })), [
+    { question: '导出范围？', answer: '当前租户\n包含子组织' },
+    { question: '权限', answer: '管理员' },
+  ]);
+  assert.equal(draftQuestionAnswers(draft).length, 2);
+  assert.equal(draftFreeText(draft), '原始需求说明\n\n普通备注');
+  const changed = rewriteDraftAnswer(draft, '导出范围', '本组织\n不含子组织');
+  assert.ok(changed.text.includes('回答：本组织\n不含子组织\n\n普通备注'));
+  assert.ok(!changed.text.includes('包含子组织'));
+  assert.ok(changed.text.endsWith('问题：权限\n回答：管理员'));
+});
+
+test('overwriting adjacent question blocks preserves their separating newline', () => {
+  const draft = '问题：A\n回答：a\n问题：B\n回答：b';
+  const next = rewriteDraftAnswer(draft, 'A', 'new').text;
+  assert.equal(next, '问题：A\n回答：new\n问题：B\n回答：b');
+  assert.equal(locateDraftAnswer(next, 'B')?.answer, 'b');
+});
+
+test('paragraph answers round-trip through explicit continuation lines', () => {
+  const answer = '第一段\n\n第二段\n问题：这只是答案内的说明\n回答：不是新问题';
+  const draft = `原始说明\n\n问题：范围\n回答：${serializeDraftAnswer(answer)}\n\n普通备注`;
+  assert.equal(locateDraftAnswer(draft, '范围')?.answer, answer);
+  assert.equal(draftQuestionAnswers(draft).length, 1);
+  const updated = rewriteDraftAnswer(draft, '范围', '新答案\n\n新段落').text;
+  assert.equal(locateDraftAnswer(updated, '范围')?.answer, '新答案\n\n新段落');
+  assert.equal(draftFreeText(updated), '原始说明\n\n普通备注');
+  assert.ok(!updated.includes('第二段'));
+});
+
+test('editing the base answer leaves structured question blocks unchanged', () => {
+  const block = `问题：范围\n回答：${serializeDraftAnswer('第一段\n\n第二段')}`;
+  const draft = `原始说明\n\n${block}\n\n补充说明`;
+  const next = replaceDraftFreeText(draft, '修改后的基础说明');
+  assert.equal(draftFreeText(next), '修改后的基础说明');
+  assert.equal(locateDraftAnswer(next, '范围')?.answer, '第一段\n\n第二段');
+  assert.ok(next.endsWith(block));
+});
+
+test('same-value updates still remove normalized duplicate question blocks', () => {
+  const draft = '问题：范围？\n回答：当前租户\n\n问题：范围。\n回答：重复旧答案';
+  assert.equal(rewriteDraftAnswer(draft, '范围', '当前租户').text, '问题：范围？\n回答：当前租户');
+});
+
 test('ignored items are filtered by exact text', () => {
   const items = ['A', 'B', 'C'];
   assert.deepEqual(visibleFeedbackItems(items, ['B']), ['A', 'C']);
@@ -145,4 +193,42 @@ test('auto-fill records prefer the newer value across old and new storage', () =
 test('cleanFeedbackLine strips inline markdown without touching ordinary punctuation', () => {
   assert.equal(cleanFeedbackLine('**重点**：`code` 与 [链接](https://x)'), '重点：code 与 链接');
   assert.equal(cleanFeedbackLine('正常的一句话，不需要改动。'), '正常的一句话，不需要改动。');
+});
+
+test('removing a question block keeps the surrounding free text and sibling blocks', () => {
+  const draft = '导出配置\n\n问题：范围？\n回答：当前租户\n\n问题：格式？\n回答：Excel';
+  assert.deepEqual(removeDraftAnswer(draft, '范围'), { text: '导出配置\n\n问题：格式？\n回答：Excel', previous: '当前租户' });
+  assert.deepEqual(removeDraftAnswer(draft, '格式？'), { text: '导出配置\n\n问题：范围？\n回答：当前租户', previous: 'Excel' });
+  // 只剩这一块时基础回答可以为空；多行答案整块删除；重复的同题块一起清掉。
+  assert.equal(removeDraftAnswer('问题：范围？\n回答：当前租户', '范围？').text, '');
+  assert.equal(removeDraftAnswer('正文\n\n问题：范围？\n回答：第一行\n第二行\n\n问题：其它？\n回答：无', '范围？').text, '正文\n\n问题：其它？\n回答：无');
+  assert.equal(removeDraftAnswer('问题：范围？\n回答：旧\n\n问题：范围？\n回答：新', '范围？').text, '');
+  assert.equal(removeDraftAnswer(draft, '不存在？'), null);
+  assert.equal(removeDraftAnswer(draft, ''), null);
+});
+
+test('four-line replies carry quick answer options aligned with their questions', () => {
+  const parsed = parseFeedback([
+    '理解：下单叠加优惠券',
+    '缺口：范围未定',
+    '追问：最低应付金额？；能否叠加会员券？',
+    '候选：0.01 元/1 元/与现有规则保持一致；可以/不可以',
+  ].join('\n'));
+  assert.deepEqual(parsed.candidates, [
+    ['0.01 元', '1 元', '与现有规则保持一致'],
+    ['可以', '不可以'],
+  ]);
+  assert.deepEqual(quickAnswerOptions(parsed), {
+    'q:最低应付金额': ['0.01 元', '1 元', '与现有规则保持一致'],
+    'q:能否叠加会员券': ['可以', '不可以'],
+  });
+  // 旧的三行回复没有候选：不报错、不产生选项。
+  assert.deepEqual(quickAnswerOptions(parseFeedback('理解：A\n缺口：无\n追问：范围？')), {});
+  // 「候选：无」以及组数与问题数不一致时安全降级。
+  assert.deepEqual(quickAnswerOptions(parseFeedback('理解：A\n缺口：无\n追问：无\n候选：无')), {});
+  const extra = parseFeedback('理解：A\n缺口：无\n追问：范围？\n候选：当前租户/全部；多余的一组');
+  assert.deepEqual(quickAnswerOptions(extra), { 'q:范围': ['当前租户', '全部'] });
+  // 每问最多保留 3 个选项。
+  const capped = parseFeedback('理解：A\n缺口：无\n追问：范围？\n候选：a/b/c/d');
+  assert.deepEqual(capped.candidates[0], ['a', 'b', 'c']);
 });

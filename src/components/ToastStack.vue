@@ -4,6 +4,7 @@
       <div v-for="t in items" :key="t.id" class="toast-item" :class="t.type">
         <span class="toast-icon">{{ ICONS[t.type] }}</span>
         <span class="toast-text">{{ t.text }}</span>
+        <button v-if="t.action" type="button" class="toast-action" @click="run(t)">{{ t.action.label }}</button>
         <button type="button" class="toast-close" aria-label="关闭提示" @click="dismiss(t.id)">×</button>
       </div>
     </TransitionGroup>
@@ -13,7 +14,8 @@
 <script setup>
 /**
  * 全局 Toast 堆叠容器：每次 S.toast 变为非空字符串就推入一条提示，
- * 类型（success / error / warning / info）按文案关键字推断，堆叠展示、自动消失、可手动关闭。
+ * 类型（success / error / warning / info）按文案关键字推断，堆叠展示、自动消失、可手动关闭；
+ * 带操作时（S.toastAction，如「撤销」）在提示条上给出按钮。
  */
 import { ref, watch, onBeforeUnmount } from 'vue';
 import { S } from '../store.js';
@@ -34,7 +36,7 @@ function inferType(text) {
 function push(text) {
   const id = ++seq;
   const type = inferType(text);
-  items.value.push({ id, text, type });
+  items.value.push({ id, text, type, action: S.toastAction || null });
   if (items.value.length > 4) {
     const dropped = items.value.shift();
     if (dropped) clear(dropped.id);
@@ -49,6 +51,11 @@ function clear(id) {
   const t = timers.get(id);
   if (t) clearTimeout(t);
   timers.delete(id);
+}
+/** 提示条上的操作（如删除后的「撤销」）：先收起提示再执行。 */
+function run(t) {
+  dismiss(t.id);
+  t.action?.run();
 }
 function dismiss(id) {
   clear(id);

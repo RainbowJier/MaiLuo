@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-zcode-design>
+<head>
+<meta charset="utf-8">
+<title>需求讨论 · 入选方案</title>
+<style>
+  :root {
+    --bg: #f3eee4; --panel: #fffaf1; --ink: #2a2520; --muted: #7a7066; --line: #e3d9c9;
+    --accent: #e8642c; --radius: 14px;
+    --font: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font); }
+  header { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  h1 { font-size: 16px; margin: 0 14px 0 0; }
+  nav { display: flex; gap: 8px; flex-wrap: wrap; }
+  nav button { font: inherit; font-size: 13px; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
+  nav button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #single { padding: 12px; }
+  iframe { width: 100%; height: calc(100vh - 130px); min-height: 700px; border: 0; border-radius: var(--radius); background: var(--panel); box-shadow: 0 0 0 1px var(--line); display: block; }
+  .hint { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>需求讨论 · 入选方案</h1>
+  <nav id="tabs">
+    <button data-src="B-checklist-form.html" aria-pressed="true">B 清单表单</button>
+    <button data-src="C-workbench.html" aria-pressed="false">C 双栏工作台</button>
+  </nav>
+  <span class="hint">页面内可点击试玩；每页右下角「方案说明」可展开取舍。</span>
+</header>
+<div id="single"><iframe id="main" src="B-checklist-form.html" title="方案预览"></iframe></div>
+<script>
+  const tabs = [...document.querySelectorAll('#tabs button[data-src]')];
+  const main = document.getElementById('main');
+  tabs.forEach((b) => b.addEventListener('click', () => {
+    if (main.getAttribute('src') !== b.dataset.src) main.src = b.dataset.src;
+    tabs.forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  }));
+</script>
+</body>
+</html>
