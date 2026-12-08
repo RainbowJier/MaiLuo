@@ -4,9 +4,14 @@
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount } from 'vue';
-import * as echarts from 'echarts';
+import * as echarts from 'echarts/core';
+import { GraphChart } from 'echarts/charts';
+import { TooltipComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
 import { S, currentBizFlow, currentFunctions, loadLayout, saveLayout, clearLayout } from '../store.js';
 import { buildAllGraph, buildBizFlowGraph, buildFnGraph, chartOption } from '../chain.js';
+
+echarts.use([GraphChart, TooltipComponent, CanvasRenderer]);
 
 const props = defineProps({
   mode: { type: String, default: 'apiFlow' }

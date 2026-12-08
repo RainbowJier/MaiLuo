@@ -1,4 +1,4 @@
-import { questionKey, mergeAutoFillRecords, locateDraftAnswer } from './feedback.js';
+import { normalizeDraft, draftText } from './draft.js';
 
 /** 需求工作流会话模型与载入归一（纯函数，与 Vue 无关，可单测）。 */
 
@@ -47,7 +47,7 @@ export function normalizeProfile(raw) {
   };
 }
 
-/** 引导式访谈步骤：MaiLuo 一步一步向用户提问，把答案整理后发给 agent 讨论 */
+/** 需求讨论的四个步骤：每一步是一份需求草稿（见 draft.js），question 是这一步要回答的问题。 */
 export const GUIDE_STEPS = [
   { key: 'goal',       title: '需求目标',   question: '这个需求要解决什么问题？希望达成什么效果？',
     placeholder: '例如：支持用户下单时叠加使用优惠券，并在库存不足时给出替代建议' },
@@ -58,6 +58,7 @@ export const GUIDE_STEPS = [
   { key: 'nonfunc',    title: '非功能约束', question: '有性能、安全、兼容性、合规等方面的要求吗？',
     placeholder: '例如：下单接口 P95 < 300ms；优惠计算需审计日志；兼容现有 Vue2 页面' },
 ];
+export const GUIDE_KEYS = GUIDE_STEPS.map(step => step.key);
 
 export function createEmptyGuide() {
   const g = {};
@@ -66,7 +67,7 @@ export function createEmptyGuide() {
 }
 
 /**
- * 需求讨论是否已完成：全部引导步骤都有非空草稿答案。
+ * 需求讨论是否已完成：全部引导步骤都有非空内容（每一步的草稿至少有一条）。
  * v1.2 起是「数据库表设计」的前置门禁（见 REQUIREMENTS.md FR-4a）；纯函数，供 store 与 UI 共用。
  */
 export function isDiscussionComplete(session) {
@@ -80,85 +81,6 @@ export function normalizeGuide(raw) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   for (const k of Object.keys(g)) g[k] = String(src[k] || '');
   return g;
-}
-
-/** 每一步最多允许的追问轮数：追问只补充细节，不把一步变成无限对话。 */
-export const MAX_FOLLOW_UPS = 2;
-
-/** 一键 AI 自动填充一次最多处理的待确认项，同时也是持久化上限。 */
-export const MAX_AUTO_FILLS = 10;
-
-function normalizeFillRecords(rows, limit) {
-  return (Array.isArray(rows) ? rows : [])
-    .filter(f => f && typeof f === 'object' && typeof f.text === 'string' && f.text.trim())
-    .slice(-limit)
-    .map(f => ({
-      question: String(f.question || '').trim(),
-      text: f.text.trim(),
-      updatedAt: typeof f.updatedAt === 'string' ? f.updatedAt : null,
-    }));
-}
-
-/** 批量填充时原位替换同题的首条记录，新题追加；由调用方一次写回。 */
-export function upsertAutoFillRecords(records, answers, updatedAt) {
-  const next = Array.isArray(records) ? [...records] : [];
-  const indexes = new Map();
-  next.forEach(({ question }, index) => {
-    if (!indexes.has(question)) indexes.set(question, index);
-  });
-  for (const { question, text } of answers) {
-    const index = indexes.get(question) ?? next.length;
-    next[index] = { question, text, updatedAt };
-    indexes.set(question, index);
-  }
-  return next.slice(-MAX_AUTO_FILLS);
-}
-
-export function normalizeReplies(raw) {
-  const replies = {};
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return replies;
-  for (const { key } of GUIDE_STEPS) {
-    const reply = raw[key];
-    if (!reply || typeof reply !== 'object' || typeof reply.text !== 'string' || !reply.text.trim()) continue;
-    const ignored = [...new Set((Array.isArray(reply.ignored) ? reply.ignored : [])
-      .map(x => String(x ?? '').trim()).filter(Boolean))];
-    replies[key] = {
-      text: reply.text.trim(), answer: String(reply.answer || ''),
-      updatedAt: typeof reply.updatedAt === 'string' ? reply.updatedAt : null,
-      followUps: normalizeFillRecords(reply.followUps, MAX_FOLLOW_UPS),
-      autoFills: normalizeFillRecords(reply.autoFills, MAX_AUTO_FILLS),
-      ignored,
-    };
-  }
-  return replies;
-}
-
-/** 逐题编辑与候选独立于主 AI 回复保存；旧填充记录只在首次迁移时导入。 */
-export function normalizeQuestionDrafts(raw, guide = {}, replies = {}) {
-  const result = {};
-  const hasStored = raw && typeof raw === 'object' && !Array.isArray(raw);
-  for (const { key } of GUIDE_STEPS) {
-    const rows = hasStored && raw[key] && typeof raw[key] === 'object' && !Array.isArray(raw[key])
-      ? Object.values(raw[key]) : [];
-    const entries = {};
-    for (const row of rows) {
-      if (!row || typeof row !== 'object' || typeof row.question !== 'string') continue;
-      const id = questionKey(row.question);
-      if (!id) continue;
-      const entry = { question: row.question.trim(), editing: !!row.editing };
-      if (typeof row.value === 'string') entry.value = row.value;
-      if (typeof row.candidate === 'string') entry.candidate = row.candidate;
-      entries[id] = entry;
-    }
-    if (!hasStored) {
-      for (const fill of mergeAutoFillRecords(replies[key])) {
-        if (locateDraftAnswer(guide[key], fill.question)?.answer === fill.text) continue;
-        entries[questionKey(fill.question)] = { question: fill.question, value: fill.text, candidate: fill.text, editing: true };
-      }
-    }
-    if (Object.keys(entries).length) result[key] = entries;
-  }
-  return result;
 }
 
 const LEGACY_GUIDE_KEYS = ['goal', 'background', 'roles', 'flow', 'exceptions', 'data', 'nonfunc'];
@@ -263,6 +185,7 @@ function mergeTwo(a, b) {
 /**
  * 载入时归一：丢弃旧版仅绑定 Vue 组件的历史会话，按 claudeId（或 id）去重，
  * 确保阶段结构完整且不把上次残留的 running 状态带进新会话。
+ * 需求讨论以 draft 为准：guide 是草稿的纯文本镜像，每次载入都由草稿回写。
  */
 export function canonicalizeSessions(list, { root = '', activeId = null } = {}) {
   const slots = new Map();
@@ -278,6 +201,9 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
     const stages = normalizeStages(raw.stages);
     const key = raw.claudeId ? `cid:${raw.claudeId}` : `id:${raw.id}`;
     const migratedDiscussion = migrateRemovedGuideSteps(raw);
+    const draft = normalizeDraft(raw.draft, { keys: GUIDE_KEYS, legacyGuide: migratedDiscussion.guide });
+    const guide = {};
+    for (const { key: stepKey } of GUIDE_STEPS) guide[stepKey] = draftText(draft[stepKey]);
     const session = {
       id: raw.id,
       isRequirement: true,
@@ -291,15 +217,14 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
       stage,
       stages,
       profile: migratedDiscussion.profile,
-      guide: migratedDiscussion.guide,
-      guideTextDrafts: Object.fromEntries(GUIDE_STEPS.filter(step => typeof raw.guideTextDrafts?.[step.key] === 'string')
-        .map(step => [step.key, raw.guideTextDrafts[step.key]])),
-      replies: normalizeReplies(raw.replies),
-      questionDrafts: normalizeQuestionDrafts(raw.questionDrafts, migratedDiscussion.guide, normalizeReplies(raw.replies)),
+      guide,
+      draft,
       guideStep: migratedDiscussion.guideStep,
       openQuestions: (Array.isArray(raw.openQuestions) ? raw.openQuestions : []).map(String).filter(Boolean),
       status: raw.status === 'running' ? 'idle' : (raw.status || 'idle'),
       runningStage: null,
+      runningDraft: null,
+      draftFailure: null,
     };
     const seen = slots.get(key);
     if (!seen) {

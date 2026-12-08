@@ -11,17 +11,12 @@
         <span class="detail-path">{{ subtitlePath }}</span>
       </div>
       <div class="detail-actions">
-        <button class="btn-icon" title="开发者工具（F12）" @click="window.api?.windowToggleDevTools?.()">
-          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-            <rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M5.5 8l2.5 2.5L5.5 13M10 13.5h4.5"/>
-          </svg>
-        </button>
-        <button class="btn-icon" title="清空当前需求全部内容" :disabled="S.analyzing || !session" @click="onReset">
+        <button type="button" class="btn-icon" title="清空当前需求全部内容" aria-label="清空当前需求全部内容" :disabled="S.analyzing || !session" @click="onReset">
           <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M16.5 8A6.5 6.5 0 1 0 17 12"/><path d="M17 4v4h-4"/>
           </svg>
         </button>
-        <button v-if="session && STEPS.length > 1" class="btn-primary" :disabled="(!S.analyzing && !canRun) || (stage === 'dbDesign' && !discussionComplete)" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
+        <button v-if="session && STEPS.length > 1 && (stage !== 'discuss' || S.analyzing)" type="button" class="btn-primary" :disabled="(!S.analyzing && !canRun) || (stage === 'dbDesign' && !discussionComplete)" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <path v-if="S.analyzing" d="M4 4l8 8M12 4l-8 8"/>
             <path v-else d="M4 3l9 5-9 5z"/>
@@ -82,7 +77,7 @@
 
       <!-- 阶段 2：数据库表设计（v1.2，第二个 Tab） -->
       <template v-else-if="stage === 'dbDesign'">
-        <DbDesignPanel ref="dbPanel" />
+        <DbDesignPanel ref="dbPanel" :key="`${session.id}:${session.claudeId}`" />
       </template>
 
       <!-- 阶段 3：业务流程（暂未开放，不渲染） -->
@@ -146,10 +141,10 @@
                 接口链路可视化 <span class="sub">{{ graphSubtitle }}</span>
               </h2>
               <div class="section-actions">
-                <button class="btn-icon-small" title="恢复默认布局" :disabled="!(S.layoutDirty || S.layoutHasSaved)" @click="$refs.graph.resetLayout()">
+                <button type="button" class="btn-icon-small" title="恢复默认布局" :disabled="!(S.layoutDirty || S.layoutHasSaved)" @click="$refs.graph?.resetLayout?.()">
                   <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 6.5A5.5 5.5 0 1 0 14 10"/><path d="M14 3.5v3h-3"/></svg>
                 </button>
-                <button class="btn-icon-small" title="保存当前布局" :disabled="!S.layoutDirty" @click="$refs.graph.saveLayout()">
+                <button type="button" class="btn-icon-small" title="保存当前布局" :disabled="!S.layoutDirty" @click="$refs.graph?.saveLayout?.()">
                   <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 2.5h8l2.5 2.5v8.5H3z"/><path d="M5.5 2.5V6h5V2.5"/><path d="M5.5 13.5V9.5h5v4"/></svg>
                 </button>
               </div>
@@ -308,7 +303,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, defineAsyncComponent, ref } from 'vue';
 import {
   S, activeSession, currentStage, currentBizFlow, currentApiFlow, currentFunctions,
   currentTasks, currentImplement, currentDbDesign, stats, graphSubtitle,
@@ -317,9 +312,11 @@ import {
 } from '../store.js';
 import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, GUIDE_STEPS, isDiscussionComplete } from '../session-key.js';
 import DiscussWorkbench from './DiscussWorkbench.vue';
-import ChainGraph from './ChainGraph.vue';
 import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
+
+// ECharts 仅用于 apiFlow / bizFlow 图谱，按需懒加载，避免启动首屏解析整包图谱引擎
+const ChainGraph = defineAsyncComponent(() => import('./ChainGraph.vue'));
 
 /** 阶段流程条只列出已开放的阶段 */
 const STEPS = WORKFLOW_STAGES.filter(key => ENABLED_STAGES.includes(key))
@@ -367,8 +364,8 @@ const primaryLabel = computed(() => {
 function runPrimary() {
   // 库表设计 Tab：讨论未完成时主按钮已置灰，这里防御式再拦一次（FR-4a）
   if (stage.value === 'dbDesign' && !discussionComplete.value) return;
-  // 库表设计 Tab：交给面板处理（重新生成时沿用其二次确认逻辑，避免覆盖手动修改）
-  if (stage.value === 'dbDesign') return dbPanel.value?.regenerate() ?? runStage('dbDesign');
+  // 库表设计 Tab：交给面板处理（regenerate() 返回 void，不能用 ?? 否则取消确认后仍会落入 runStage）
+  if (stage.value === 'dbDesign') return dbPanel.value ? dbPanel.value.regenerate() : runStage('dbDesign');
   return runStage(stage.value);
 }
 
@@ -396,7 +393,7 @@ const visibleFunctions = computed(() =>
 const graphKey = computed(() => `${S.activeId}|${stage.value}|${S.currentFn}|${S.dataRev}`);
 
 function onReset() {
-  if (window.confirm(`确定清空当前需求的全部内容吗？\n\n将清除：${GUIDE_STEPS.length} 步回答、AI 回复、需求画像、未决问题、自由备注和所有阶段产物，并开启一个全新的 Claude 会话。此操作不可撤销。`)) {
+  if (window.confirm(`确定清空当前需求的全部内容吗？\n\n将清除：${GUIDE_STEPS.length} 步需求草稿、需求画像、未决问题、需求备注和所有阶段产物，并开启一个全新的 Claude 会话。此操作不可撤销。`)) {
     resetWorkflow();
   }
 }

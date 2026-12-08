@@ -2,6 +2,23 @@ import { defineConfig } from 'electron-vite';
 import vue from '@vitejs/plugin-vue';
 import { resolve } from 'node:path';
 
+/**
+ * 生产包注入严格 CSP：渲染层只加载自身资源、不允许内联脚本，也不能被嵌入/换基址。
+ * 只在 build 阶段注入——开发模式下 Vite 的 HMR 客户端与样式热替换需要更宽松的策略，
+ * 而 dev 只在本机跑、且不会改端口以外的东西，安全边界由主进程的 IPC/导航校验负责。
+ * style-src 保留 'unsafe-inline'：Vue SFC 与 xterm 会在运行时写内联样式。
+ */
+function cspPlugin() {
+  const meta = '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'; style-src \'self\' \'unsafe-inline\'; img-src \'self\' data: blob:; font-src \'self\' data:; connect-src \'self\'; object-src \'none\'; base-uri \'self\'; form-action \'none\';">';
+  return {
+    name: 'mailuo-csp',
+    apply: 'build',
+    transformIndexHtml(html) {
+      return html.replace('</head>', `  ${meta}\n</head>`);
+    },
+  };
+}
+
 export default defineConfig({
   main: {
     build: {
@@ -26,6 +43,6 @@ export default defineConfig({
       emptyOutDir: true,
       rollupOptions: { input: { index: resolve(__dirname, 'src/index.html') } }
     },
-    plugins: [vue()]
+    plugins: [vue(), cspPlugin()]
   }
 });

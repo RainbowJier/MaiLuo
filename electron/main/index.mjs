@@ -1,18 +1,22 @@
 import { app, BrowserWindow, ipcMain, dialog, screen } from 'electron';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs';
-import { readJson, writeJson } from './persist.mjs';
+import { writeFile } from 'node:fs/promises';
+import { readJson, writeJson, flushWrites } from './persist.mjs';
 import { detectProjects } from './project.mjs';
 import { createTerminalHost, resolveClaudeExecutable } from './terminal-host.mjs';
 import nodePty from 'node-pty';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let win = null;
+let evalWatcher = null;
 
-/* 调试日志：渲染进程 console / 预加载错误 / 加载失败 统一落到 .verify/renderer.log */
-const LOG_FILE = path.join(app.getAppPath(), '.verify', 'renderer.log');
+/* 调试日志：开发期落到 .verify/renderer.log；打包后落到 userData/logs，避免写入只读 asar */
+const LOG_FILE = app.isPackaged
+  ? path.join(app.getPath('userData'), 'logs', 'renderer.log')
+  : path.join(app.getAppPath(), '.verify', 'renderer.log');
 try { mkdirSync(path.dirname(LOG_FILE), { recursive: true }); writeFileSync(LOG_FILE, ''); } catch {}
 function debugLog(line) {
   try { appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${line}\n`); } catch {}
@@ -37,21 +41,20 @@ function migrateOldUserData() {
 }
 migrateOldUserData();
 
-/** 开发期求值钩子：写入 .verify/eval.js 即在渲染进程执行，结果写入 .verify/eval.out */
-let evalHarnessReady = false;
+/** 开发期求值钩子：仅在显式设置 MAILUO_DEV_EVAL=1 且未打包时启用，避免 preview/日常开发无意执行本地脚本。 */
 function setupDevEvalHarness() {
-  if (app.isPackaged || evalHarnessReady) return;
-  evalHarnessReady = true;
+  if (app.isPackaged || process.env.MAILUO_DEV_EVAL !== '1' || evalWatcher) return;
   const dir = path.join(app.getAppPath(), '.verify');
   const inFile = path.join(dir, 'eval.js');
   const outFile = path.join(dir, 'eval.out');
   let timer = null;
   try {
-    watch(dir, (evt, fn) => {
+    mkdirSync(dir, { recursive: true });
+    evalWatcher = watch(dir, (_evt, fn) => {
       if (!win || win.isDestroyed()) return;
       if (fn === 'capture') {
         win.webContents.capturePage()
-          .then((img) => writeFileSync(path.join(dir, 'page.png'), img.toPNG()))
+          .then((img) => { try { writeFileSync(path.join(dir, 'page.png'), img.toPNG()); } catch {} })
           .catch((e) => debugLog(`capture failed: ${e.message}`));
         return;
       }
@@ -59,11 +62,12 @@ function setupDevEvalHarness() {
       // fs.watch 会对一次写入触发多次事件，防抖后只执行一次
       clearTimeout(timer);
       timer = setTimeout(() => {
+        if (!win || win.isDestroyed()) return;
         let code;
         try { code = readFileSync(inFile, 'utf8'); } catch { return; }
         win.webContents.executeJavaScript(code, true).then(
-          (v) => writeFileSync(outFile, JSON.stringify({ ok: true, value: v ?? null }, null, 2)),
-          (e) => writeFileSync(outFile, JSON.stringify({ ok: false, error: String(e?.stack || e) }, null, 2))
+          (v) => { try { writeFileSync(outFile, JSON.stringify({ ok: true, value: v ?? null }, null, 2)); } catch {} },
+          (e) => { try { writeFileSync(outFile, JSON.stringify({ ok: false, error: String(e?.stack || e) }, null, 2)); } catch {} }
         );
       }, 120);
     });
@@ -97,16 +101,49 @@ function createWindow() {
   });
   const wc = win.webContents;
   const sendWindowState = () => {
-    if (!wc.isDestroyed()) wc.send('window:state', { maximized: win.isMaximized() });
+    if (win && !win.isDestroyed() && !wc.isDestroyed()) wc.send('window:state', { maximized: win.isMaximized() });
   };
   win.on('maximize', sendWindowState);
   win.on('unmaximize', sendWindowState);
+  win.on('closed', () => { win = null; });
   wc.on('console-message', (_e, level, message, line, sourceId) =>
     debugLog(`console(${level}) ${message} @ ${sourceId}:${line}`));
   wc.on('preload-error', (_e, p, err) => debugLog(`preload-error ${p}: ${err?.stack || err}`));
   wc.on('did-fail-load', (_e, code, desc, url) => debugLog(`did-fail-load ${code} ${desc} ${url}`));
   wc.on('render-process-gone', (_e, d) => debugLog(`render-process-gone ${JSON.stringify(d)}`));
   wc.on('did-finish-load', () => debugLog(`did-finish-load ${wc.getURL()}`));
+  // 禁止打开外部新窗口；仅允许当前开发源或内置本地入口页的导航
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  // electron-vite v2 在 dev 模式注入 ELECTRON_RENDERER_URL
+  const devUrl = process.env.ELECTRON_RENDERER_URL || process.env.EVITE_DEV_SERVER_URL;
+  const rendererFile = path.join(__dirname, '../renderer/index.html');
+  const trustedOrigin = devUrl ? new URL(devUrl).origin : null;
+  const trustedFileUrl = pathToFileURL(rendererFile).href;
+  const isTrustedNavigation = (targetUrl) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.username || parsed.password) return false;
+      if (trustedOrigin) return parsed.origin === trustedOrigin;
+      if (parsed.protocol !== 'file:') return false;
+      parsed.hash = '';
+      parsed.search = '';
+      return process.platform === 'win32'
+        ? parsed.href.toLowerCase() === trustedFileUrl.toLowerCase()
+        : parsed.href === trustedFileUrl;
+    } catch {
+      return false;
+    }
+  };
+  const guardNavigation = (event, targetUrl) => {
+    if (!isTrustedNavigation(targetUrl)) {
+      debugLog(`blocked navigation to ${targetUrl}`);
+      event.preventDefault();
+    }
+  };
+  wc.on('will-navigate', guardNavigation);
+  wc.on('will-redirect', guardNavigation);
+
   // 开发者工具快捷键（自定义标题栏没有系统菜单，默认 F12 / Ctrl+Shift+I 不生效）
   wc.on('before-input-event', (_e, input) => {
     if (input.type !== 'keyDown') return;
@@ -115,17 +152,26 @@ function createWindow() {
     }
   });
 
-  // electron-vite v2 在 dev 模式注入 ELECTRON_RENDERER_URL
-  const devUrl = process.env.ELECTRON_RENDERER_URL || process.env.EVITE_DEV_SERVER_URL;
   if (devUrl) {
     debugLog(`loadURL ${devUrl}`);
     win.loadURL(devUrl);
   } else {
     debugLog('loadFile ../renderer/index.html');
-    win.loadFile(path.join(__dirname, '../renderer/index.html'));
+    win.loadFile(rendererFile);
   }
   win.setMenu(null);
   setupDevEvalHarness();
+}
+
+/** 统一校验 IPC 来源：仅接受当前主窗口主 Frame 的调用，避免子 Frame 或失效窗口越权触发主进程操作。 */
+function isTrustedEvent(event) {
+  return !!win && !win.isDestroyed() && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
+}
+function handleTrusted(channel, handler) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    if (!isTrustedEvent(event)) throw new Error(`不受信任的 IPC 请求: ${channel}`);
+    return handler(event, ...args);
+  });
 }
 
 /* 原生终端：PTY 里跑本机 claude TUI，会话 jsonl 用于分析结果提取。 */
@@ -137,47 +183,61 @@ const terminalHost = createTerminalHost({
   spawnPty: (file, args, options) => nodePty.spawn(file, args, options),
   debug: (line) => debugLog(line)
 });
-setInterval(() => terminalHost.tick(), 1000).unref();
+const tickTimer = setInterval(() => terminalHost.tick(), 1000);
+tickTimer.unref();
 for (const action of ['start', 'write', 'resize', 'stop', 'analyze', 'cancel', 'inject']) {
-  ipcMain.handle(`terminal:${action}`, async (event, data) => {
-    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame)
-      throw new Error('不受信任的终端请求');
+  handleTrusted(`terminal:${action}`, async (_event, data) => {
     try { return terminalHost[action](data || {}); }
     catch (e) { return { ok: false, error: e.message }; }
   });
 }
 let workspaceClosing = false;
-app.on('before-quit', (event) => {
+app.on('will-quit', (event) => {
   if (workspaceClosing) return;
   event.preventDefault();
   workspaceClosing = true;
+  clearInterval(tickTimer);
+  try { evalWatcher?.close(); } catch {}
+  evalWatcher = null;
   terminalHost.dispose();
-  app.quit();
+  // 所有窗口关闭并完成 beforeunload 同步入队写入后，等待在途原子落盘完成再退出
+  flushWrites(2000).finally(() => app.quit());
 });
 
 /* ---------------- IPC ---------------- */
 
-ipcMain.handle('dialog:selectFolder', async () => {
+handleTrusted('dialog:selectFolder', async () => {
   const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
   return r.canceled ? null : r.filePaths[0];
 });
 
-ipcMain.handle('project:detect', async (_e, root) => detectProjects(root));
+handleTrusted('project:detect', async (_e, root) => detectProjects(root));
 
-ipcMain.handle('config:get', async () => {
+handleTrusted('config:get', async () => {
   const c = await readJson('config.json', {});
   return { root: '', frontend: '', backend: '', ...c };
 });
-ipcMain.handle('config:save', async (_e, cfg) => { await writeJson('config.json', cfg); return true; });
+handleTrusted('config:save', async (_e, cfg) => { await writeJson('config.json', cfg); return true; });
 
-ipcMain.handle('sessions:load', async () => readJson('sessions.json', { sessions: [], activeId: null }));
-ipcMain.handle('sessions:save', async (_e, data) => { await writeJson('sessions.json', data); return true; });
+handleTrusted('sessions:load', async () => readJson('sessions.json', { sessions: [], activeId: null }));
+handleTrusted('sessions:save', async (_e, data) => { await writeJson('sessions.json', data); return true; });
+ipcMain.on('sessions:save-sync', (event, data) => {
+  if (!isTrustedEvent(event)) { event.returnValue = false; return; }
+  // beforeunload 同步排入主进程写入队列后立即返回，磁盘写入由 will-quit 等待落盘。
+  writeJson('sessions.json', data).catch(() => {});
+  event.returnValue = true;
+});
 
-ipcMain.handle('layouts:load', async () => readJson('layouts.json', {}));
-ipcMain.handle('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });
+handleTrusted('layouts:load', async () => readJson('layouts.json', {}));
+handleTrusted('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });
+ipcMain.on('layouts:save-sync', (event, data) => {
+  if (!isTrustedEvent(event)) { event.returnValue = false; return; }
+  writeJson('layouts.json', data).catch(() => {});
+  event.returnValue = true;
+});
 
-/* 库表设计导出（v1.2 FR-25）：系统保存对话框 + 写文件；取消返回 { ok: false, canceled: true } */
-ipcMain.handle('dbd:export', async (_e, payload = {}) => {
+/* 库表设计导出（v1.2 FR-25）：系统保存对话框 + 异步写文件；取消返回 { ok: false, canceled: true } */
+handleTrusted('dbd:export', async (_e, payload = {}) => {
   const name = path.basename(String(payload.name || 'export'));
   if (typeof payload.content !== 'string' || !name) return { ok: false, error: '参数无效' };
   const r = await dialog.showSaveDialog(win, {
@@ -185,11 +245,15 @@ ipcMain.handle('dbd:export', async (_e, payload = {}) => {
     filters: [...(Array.isArray(payload.filters) ? payload.filters : []), { name: '所有文件', extensions: ['*'] }],
   });
   if (r.canceled || !r.filePath) return { ok: false, canceled: true };
-  writeFileSync(r.filePath, payload.content, 'utf8');
-  return { ok: true, path: r.filePath };
+  try {
+    await writeFile(r.filePath, payload.content, 'utf8');
+    return { ok: true, path: r.filePath };
+  } catch (e) {
+    return { ok: false, error: e?.message || '写入文件失败' };
+  }
 });
 
-ipcMain.handle('claude:check', async () => {
+handleTrusted('claude:check', async () => {
   // 与终端走同一个解析器（原生 claude.exe，不经 shell）：状态栏显示「已检测到」时，
   // 终端就一定能启动；只认 PATH 里的 .cmd 垫片会让两边结论不一致。
   try {
@@ -203,11 +267,11 @@ ipcMain.handle('claude:check', async () => {
 });
 
 /* 窗口控制 */
-ipcMain.handle('window:minimize', () => { if (win && !win.isDestroyed()) win.minimize(); return true; });
-ipcMain.handle('window:maximize', () => { if (win && !win.isDestroyed()) win.isMaximized() ? win.unmaximize() : win.maximize(); return true; });
-ipcMain.handle('window:close', () => { if (win && !win.isDestroyed()) win.close(); return true; });
-ipcMain.handle('window:isMaximized', () => win && !win.isDestroyed() ? win.isMaximized() : false);
-ipcMain.handle('window:toggleDevTools', () => { if (win && !win.isDestroyed()) win.webContents.toggleDevTools(); return true; });
+handleTrusted('window:minimize', () => { win.minimize(); return true; });
+handleTrusted('window:maximize', () => { win.isMaximized() ? win.unmaximize() : win.maximize(); return true; });
+handleTrusted('window:close', () => { win.close(); return true; });
+handleTrusted('window:isMaximized', () => win.isMaximized());
+handleTrusted('window:toggleDevTools', () => { win.webContents.toggleDevTools(); return true; });
 
 app.whenReady().then(() => {
   createWindow();

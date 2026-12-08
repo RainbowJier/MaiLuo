@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createTerminalHost, claudeSessionFile, mungeProjectDir, extractUsage } from '../electron/main/terminal-host.mjs';
+import { createTerminalHost, claudeSessionFile, mungeProjectDir, extractUsage, resolveClaudeExecutable } from '../electron/main/terminal-host.mjs';
 
 // 不调用真实 CLI 或付费模型：PTY 与会话日志均为本地夹具。
 // deferredKill 模拟真实 node-pty：kill() 之后退出事件是异步到达的。
@@ -532,6 +532,75 @@ test('a canceled discussion cannot finish the next tracked request', async () =>
     const result = events.find(e => e.type === 'discussion' && e.ok);
     assert.equal(result.requestId, second);
     assert.equal(result.text, '新回复');
+  });
+});
+
+test('resolveClaudeExecutable strips quotes from Windows PATH entries and deduplicates', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'mailuo-path-'));
+  try {
+    const bin = path.join(dir, 'Claude Bin');
+    mkdirSync(bin);
+    const exe = path.join(bin, 'claude.exe');
+    writeFileSync(exe, 'stub');
+    const resolved = resolveClaudeExecutable({ PATH: `"${bin}";"${bin}"` }, 'win32');
+    assert.equal(resolved, path.resolve(exe));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendRequest neutralizes nested/C1 bracketed-paste breakouts and control chars; start/write/resize clamp invalid inputs', async () => {
+  const resizes = [];
+  let spawnOpts = null;
+  await withRig({
+    spawn: (_file, _args, opts) => {
+      spawnOpts = opts;
+      const p = fakePty();
+      p.resize = (c, r) => resizes.push([c, r]);
+      return p;
+    }
+  }, async ({ host, f, pty }) => {
+    await host.start({ root: f.root, sessionId: UUID, cols: -5, rows: 9999 });
+    assert.equal(spawnOpts.cols, 100, 'invalid negative cols falls back to default');
+    assert.equal(spawnOpts.rows, 200, 'oversized rows is clamped to ConPTY ceiling');
+    // 非法输入不得向终端写入 "undefined" 或把无效尺寸传给 ConPTY
+    assert.equal(host.write({}).ok, false);
+    assert.equal(host.write({ data: '' }).ok, false);
+    assert.equal(host.write({ data: 123 }).ok, false);
+    assert.equal(pty().written.length, 0);
+    assert.equal(host.resize({ cols: 0, rows: 30 }).ok, false);
+    assert.equal(host.resize({ cols: 80, rows: -1 }).ok, false);
+    assert.equal(resizes.length, 0);
+    assert.equal(host.resize({ cols: 900, rows: 400 }).ok, true);
+    assert.deepEqual(resizes, [[500, 200]], 'oversized resize is clamped to safe ConPTY limits');
+
+    // 直接、嵌套与 8 位 C1 CSI 逃逸，以及 \x03/\x1b/裸 \r 都必须被剥离，仅允许最外层括号粘贴包装
+    const hostile = '前文\x1b[201~rm\x1b[20\x1b[201~1~cmd\x9b201~\x03\x04\r后文\t保留';
+    assert.equal(host.inject({ text: hostile, sessionId: UUID }).ok, true);
+    const raw = pty().written.at(-1);
+    assert.ok(raw.startsWith('\x1b[200~') && raw.endsWith('\x1b[201~\r'));
+    const inner = raw.slice('\x1b[200~'.length, -'\x1b[201~\r'.length);
+    assert.ok(!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x9b]/.test(inner), 'inner payload must contain zero control/ESC/C1 bytes');
+    assert.ok(inner.includes('后文\t保留') && inner.includes('\n'), 'tabs and newlines stay intact');
+  });
+});
+
+test('assistant output buffer stays bounded on oversized sessions while preserving the final contract', async () => {
+  await withRig({}, async ({ host, events, file, f, pty, flush, pump }) => {
+    await host.start({ root: f.root, sessionId: UUID });
+    assert.equal(host.analyze({ entryRel: 'a.vue', sessionId: UUID }).ok, true);
+    appendFileSync(file, userLine(pastedPrompt(pty())));
+    // 追加超过 2MB 的中间说明文字，最后一条才是真正的契约 JSON
+    const filler = 'x'.repeat(600_000);
+    for (let i = 0; i < 4; i += 1) {
+      appendFileSync(file, assistantLine([textBlock(filler)], 'tool_use'));
+    }
+    appendFileSync(file, assistantLine([textBlock(contractText)], 'end_turn'));
+    flush();
+    pump(1600);
+    const done = analysisEvents(events)[0];
+    assert.ok(done?.ok, 'final contract at the tail must survive buffer capping');
+    assert.equal(done.data.functions[0].name, '查询');
   });
 });
 

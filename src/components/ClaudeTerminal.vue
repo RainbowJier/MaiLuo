@@ -22,7 +22,7 @@ const alive = ref(false);
 const starting = ref(false);
 const ended = ref(false);      // 终端起来过之后又退出了，才显示「会话已结束」
 const error = ref('');
-let term = null, fit = null, unsubscribe = null, observer = null, fitTimer = null, startSeq = 0;
+let term = null, fit = null, unsubscribe = null, observer = null, fitTimer = null, refitTimer = null, startSeq = 0, activeSessionKey = '';
 
 const session = () => activeSession();
 
@@ -32,6 +32,13 @@ async function start(s = session()) {
   // 后一次切换不能被前一次还没返回的 IPC 吞掉——否则终端停在旧会话上，而界面已经是新需求，
   // 之后的提问会注入到别的需求的对话里。
   const seq = ++startSeq;
+  const sessionId = ensureSessionUuid(s);
+  const nextKey = `${s.projectRoot}|${sessionId}`;
+  // 切换到不同的会话时清掉旧缓冲，避免上一个需求的屏幕输出留在新需求的终端里。
+  if (activeSessionKey && activeSessionKey !== nextKey) {
+    try { term.reset(); } catch { /* disposed */ }
+  }
+  activeSessionKey = nextKey;
   starting.value = true;
   ended.value = false;
   alive.value = false;
@@ -41,9 +48,9 @@ async function start(s = session()) {
   setTerminalState({ alive: false, error: '' });
   try {
     const result = await window.api.terminalStart({
-      root: s.projectRoot, sessionId: ensureSessionUuid(s), cols: term.cols, rows: term.rows
+      root: s.projectRoot, sessionId, cols: term.cols, rows: term.rows
     });
-    if (seq !== startSeq) return;   // 期间又切了会话：以最新一次为准
+    if (seq !== startSeq || !term) return;   // 期间又切了会话或已卸载：以最新一次为准
     if (!result?.ok) {
       error.value = result?.error || '无法启动原生 Claude Code 终端';
       setTerminalState({ alive: false, error: error.value });
@@ -76,12 +83,15 @@ function focusTerminal() { try { term?.focus(); } catch { /* disposed */ } }
  * 不再变化就没有人重试，终端会一直卡在默认 80×24。双 rAF + 延迟兜底。
  */
 function refit() {
-  requestAnimationFrame(() => requestAnimationFrame(() => { try { fit.fit(); } catch { /* disposed */ } }));
-  setTimeout(() => { try { fit?.fit(); } catch { /* disposed */ } }, 400);
+  requestAnimationFrame(() => requestAnimationFrame(() => { if (term && fit) try { fit.fit(); } catch { /* disposed */ } }));
+  clearTimeout(refitTimer);
+  refitTimer = setTimeout(() => { if (term && fit) try { fit.fit(); } catch { /* disposed */ } }, 400);
 }
 
 function handleEvent(event) {
   if (!event) return;
+  // IPC 队列里可能残留上一个需求的尾包 data / exit：按 sessionId 过滤，避免污染新会话状态或输出。
+  if (event.sessionId && event.sessionId !== session()?.claudeId) return;
   if (event.type === 'data' && term) {
     alive.value = true;
     setTerminalState({ alive: true, error: '' });
@@ -127,18 +137,26 @@ onMounted(() => {
 });
 
 watch(() => [S.activeId, session()?.claudeId, session()?.projectRoot], () => {
-  if (!session()?.projectRoot) { alive.value = false; return; }
+  if (!session()?.projectRoot) {
+    startSeq += 1;
+    alive.value = false;
+    setTerminalState({ alive: false, error: '' });
+    return;
+  }
   void start();
 });
 watch(() => S.terminalFocusNonce, () => { if (S.terminalOpen) focusTerminal(); });
 watch(alive, v => { if (v) refit(); });
 
 onBeforeUnmount(() => {
+  startSeq += 1;
   unsubscribe?.();
   observer?.disconnect();
   clearInterval(fitTimer);
+  clearTimeout(refitTimer);
   try { term?.dispose(); } catch { /* already gone */ }
   term = null;
+  fit = null;
 });
 </script>
 

@@ -7,8 +7,10 @@ const api = {
   saveConfig: (cfg) => ipcRenderer.invoke('config:save', cfg),
   loadSessions: () => ipcRenderer.invoke('sessions:load'),
   saveSessions: (data) => ipcRenderer.invoke('sessions:save', data),
+  saveSessionsSync: (data) => ipcRenderer.sendSync('sessions:save-sync', data),
   loadLayouts: () => ipcRenderer.invoke('layouts:load'),
   saveLayouts: (data) => ipcRenderer.invoke('layouts:save', data),
+  saveLayoutsSync: (data) => ipcRenderer.sendSync('layouts:save-sync', data),
   /* v1.2 FR-25：库表设计 DDL / Markdown 导出到指定文件 */
   saveExport: (p) => ipcRenderer.invoke('dbd:export', p),
   claudeCheck: () => ipcRenderer.invoke('claude:check'),

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Native Electron GUI regression runner for the 需求讨论 two-column workbench
- * (left outline tree + right single-node editor) and the bottom terminal layout
+ * Native Electron GUI regression runner for the 需求讨论 draft workbench
+ * (left step list + right requirement draft) and the bottom terminal layout
  * in MaiLuo.
  *
  * It launches `scripts/fixtures/ui-main.mjs` in a separate Electron process,
@@ -24,7 +24,6 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { draftFreeText } from '../src/feedback.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -246,10 +245,17 @@ class RpcClient {
   }
 
   call(cmd, args = {}, timeoutMs = 25000) {
+    // 夹具卡住一次之后，后面的命令也不会有人应答：直接失败，别让每个用例都再等一遍超时。
+    if (this.wedged) return Promise.reject(new Error(`fixture stopped responding (no reply to ${this.wedged.cmd})`));
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (!this.wedged) {
+          this.wedged = { cmd, at: new Date().toISOString() };
+          log(`fixture stopped responding to ${cmd}; stopping the run`);
+          try { this.child?.kill(); } catch { /* ignore */ }
+        }
         reject(new Error(`fixture RPC timeout: ${cmd}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
@@ -325,7 +331,13 @@ async function key(keyCode, modifiers = []) { return rpc.call('key', { keyCode, 
 async function selectAll() { return rpc.call('select-all'); }
 async function getState(callLimit = 600) { return rpc.call('state', { callLimit }); }
 async function shot(name) {
-  const info = await rpc.call('screenshot', { name });
+  // 夹具窗口是隐藏的：偶尔在页面重载后还没有可捕获的画面（"display surface not available"），稍等再试。
+  let info = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < 4 && !info; attempt++) {
+    try { info = await rpc.call('screenshot', { name }); } catch (e) { lastError = e; await sleep(350); }
+  }
+  if (!info) throw lastError;
   assert(info.nonEmpty, `screenshot appears empty: ${name}`, info);
   if (currentTest) currentTest.screenshots.push(info);
   return info;
@@ -370,15 +382,24 @@ function emptyStages() {
     implement: { data: null, confirmed: false, updatedAt: null },
   };
 }
-function emptyGuide(values = {}) {
-  return Object.fromEntries(GUIDE_KEYS.map((k) => [k, String(values[k] || '')]));
-}
 function emptyProfile(values = {}) {
   return {
     goal: String(values.goal || ''), background: String(values.background || ''),
     scope: String(values.scope || ''), constraints: String(values.constraints || ''),
     acceptance: Array.isArray(values.acceptance) ? values.acceptance : [],
   };
+}
+/** 四步草稿的夹具：给了文字的步骤一行一条，都是「来自你的回答」（不需要认可）；没给的步骤留空。 */
+function draftFromText(values = {}) {
+  return Object.fromEntries(GUIDE_KEYS.map((key) => {
+    const lines = String(values[key] || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    return [key, lines.length ? {
+      version: 1,
+      entries: lines.map((text, i) => ({ id: `e${i + 1}`, origin: 'me', confirmed: true, parts: [{ text }] })),
+      proposals: {}, objections: [],
+      log: [{ v: 1, at: '', text: '由你之前写下的回答整理而来' }],
+    } : { version: 0, entries: [], proposals: {}, objections: [], log: [] }];
+  }));
 }
 function makeSession(id, name, extra = {}) {
   return {
@@ -391,11 +412,11 @@ function makeSession(id, name, extra = {}) {
     backend: '',
     claudeId: extra.claudeId || randomUUID(),
     claudeError: '',
-    stage: 'discuss',
+    stage: extra.stage || 'discuss',
     stages: emptyStages(),
     profile: emptyProfile(extra.profile),
-    guide: emptyGuide(extra.guide),
-    guideTextDrafts: { ...extra.guideTextDrafts },
+    // 每一步的需求草稿：给一段文字就一行一条；也可以直接给 extra.draft。
+    draft: extra.draft || draftFromText(extra.guide),
     guideStep: Number(extra.guideStep || 0),
     openQuestions: Array.isArray(extra.openQuestions) ? extra.openQuestions : [],
     status: 'idle',
@@ -403,16 +424,12 @@ function makeSession(id, name, extra = {}) {
     runningRequestId: null,
   };
 }
-async function resetScenario(sessions) {
+async function resetScenario(sessions, config = {}) {
   // 让上一用例的防抖持久化先落地，避免它的迟到 save 覆盖本次 reset 的初始状态。
   await sleep(350);
   const activeId = sessions[0]?.id ?? null;
-  const first = sessions[0];
-  const key = GUIDE_KEYS[Math.max(0, Math.min(GUIDE_KEYS.length - 1, Number(first?.guideStep) || 0))];
-  const expectDraft = String(first?.guideTextDrafts?.[key] ?? draftFreeText(first?.guide?.[key]));
-  const expectEditor = first?.guideTextDrafts?.[key] !== undefined || !draftFreeText(first?.guide?.[key]);
   await rpc.call('reset', {
-    config: { root: PROJECT_ROOT, frontend: '', backend: '' },
+    config: { root: PROJECT_ROOT, frontend: '', backend: '', ...config },
     sessions: { sessions, activeId },
     layouts: {},
   });
@@ -424,18 +441,11 @@ async function resetScenario(sessions) {
       const title = String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).trim();
       return title === name;
     }, `reset to session ${name}`);
-    // 工作台默认选中 guideStep 指向步骤的基础节点：未答/有草稿时是输入框
-    // （或「开始回答」空状态 / 「填写回答…」占位），已答时是只读回看。
+    // 工作台停在 guideStep 指向的那一步：左栏选中它，右栏是这一步的草稿。
+    const key = GUIDE_KEYS[Math.max(0, Math.min(GUIDE_KEYS.length - 1, Number(sessions[0].guideStep) || 0))];
     await waitFor(() => evalJs(`(() => {
-      const active = document.querySelector('.wb-item.active')?.dataset.nodeId || '';
-      if (active !== ${JSON.stringify(`${key}:base`)}) return false;
-      const base = document.querySelector('.wb-node .qa-base');
-      const input = base?.querySelector('textarea.wb-area');
-      const read = base?.querySelector('.wb-read:not(.wb-read-empty)');
-      return ${expectEditor}
-        ? (!!input && input.value === ${JSON.stringify(expectDraft)})
-          || (!input && ${JSON.stringify(expectDraft === '')} && (!!document.querySelector('.wb-node .wb-empty') || !!base?.querySelector('.wb-read-empty')))
-        : !!read && !input && (read.textContent || '') === ${JSON.stringify(expectDraft)};
+      const step = document.querySelector('.dr-step[data-step=${JSON.stringify(key)}]');
+      return step?.getAttribute('aria-current') === 'true' && !!document.querySelector('.dr-col[data-step=${JSON.stringify(key)}]');
     })()`), 'fresh workbench state');
     await waitTerminalReady();
   }
@@ -446,200 +456,69 @@ const STEP_TITLES = { goal: '需求目标', flow: '主流程场景', exceptions:
 function stepKeyByTitle(title) {
   return Object.keys(STEP_TITLES).find((key) => STEP_TITLES[key] === title) || null;
 }
+/** 在页面里读一个选择器的文字（去首尾空白）。 */
+const textOf = (selector) => `String((document.querySelector(${JSON.stringify(selector)}) || {}).textContent || '').trim()`;
+const stepSel = (stepKey) => `.dr-step[data-step=${JSON.stringify(stepKey)}]`;
+const paneSel = (stepKey) => `.dr-col[data-step=${JSON.stringify(stepKey)}]`;
+const entrySel = (stepKey, entryId) => `${paneSel(stepKey)} .dr-entry[data-entry-id=${JSON.stringify(entryId)}]`;
+/** 等待中右栏的「停止等待」：起草、续写、改写或别处的请求都在这里停。 */
+const STOP_BUTTON = '.dr-write[data-mode="stop"]';
+const CONTINUE_BUTTON = '.dr-write[data-mode="continue"]';
+/** 一句草稿在页面里的片段：序号、整句、标签、方框、可用的操作。 */
+const ENTRY_SNAPSHOT = `(() => [...document.querySelectorAll(SCOPE + ' .dr-entry')].map((el) => ({
+  id: el.dataset.entryId, no: Number(el.dataset.no), text: el.querySelector('.dr-text')?.textContent || '',
+  tag: (el.querySelector('.dr-tag') || {}).textContent?.trim() || '',
+  slots: [...el.querySelectorAll('.dr-slot')].map((s) => s.textContent.trim()),
+  acts: [...el.querySelectorAll('.dr-act')].map((a) => a.dataset.act),
+  revising: el.classList.contains('dr-st-revise'),
+  old: el.querySelector('.dr-old')?.textContent || '', next: el.querySelector('.dr-new')?.textContent || '',
+})))()`;
+async function entriesDom(stepKey) {
+  return evalJs(`(() => { const SCOPE = ${JSON.stringify(paneSel(stepKey))}; return ${ENTRY_SNAPSHOT}; })()`);
+}
 async function activeTitle() {
-  return String(await evalJs(`(document.querySelector('.wb-stepbar-name') || {}).textContent || ''`)).trim();
+  return evalJs(textOf('.dr-h2'));
 }
 async function bodyText() {
   return String(await evalJs(`document.body.innerText || ''`));
 }
-/** 两个正文编辑器（基础回答 / 问答）都有「失焦自动保存」语义，失焦后输入框必然收起。 */
-const WB_BODY_EDITOR = '.wb-node .qa-base textarea.wb-area, .wb-node .qa-item textarea.wb-area';
-
-/**
- * 让正在编辑的正文失焦并保存。
- * 优先用真实鼠标点击步骤栏触发原生 blur；夹具的点击会先给窗口聚焦，窗口未聚焦时
- * 文档焦点可能被静默重置到 body（不触发 blur），残留时再用「聚焦 → 失焦」补一刀，
- * 保证走的仍是同一条 blur 保存路径。
- */
-async function blurActiveEditor(ms = 250) {
-  const editor = JSON.stringify(WB_BODY_EDITOR);
-  const open = () => evalJs(`!!document.querySelector(${editor})`);
-  if (!(await open())) return;
-  // 未答追问的空输入框按设计在失焦后保留（给用户留填写入口），不必等待收起。
-  const idleEmpty = await evalJs(`(() => {
-    const t = document.querySelector(${editor});
-    if (!t || t.value.trim()) return false;
-    const item = t.closest('.qa-item');
-    if (!item) return false;
-    return !item.querySelector('.wb-read:not(.wb-read-empty)') && !item.querySelector('.qa-suggestion');
-  })()`);
-  if (idleEmpty) return;
-  // 最后一招：真实聚焦/失焦仍偶尔受夹具窗口焦点影响，直接派发一次 blur 事件，
-  // 走的仍是组件自己的失焦保存处理器。
-  const forceBlur = () => evalJs(`(() => {
-    const t = document.querySelector(${editor});
-    if (!t) return true;
-    if (document.activeElement !== t) t.focus();
-    t.blur();
-    if (t.isConnected) t.dispatchEvent(new FocusEvent('blur'));
-    return true;
-  })()`);
-  for (let attempt = 0; attempt < 3 && await open(); attempt++) {
-    if (attempt === 0) {
-      try {
-        await click('.wb-stepbar-name');
-        await sleep(ms);
-        continue;
-      } catch {
-        // 备注/画像视图没有步骤栏；这些输入框走 @input 即时持久化，程序化失焦即可。
-      }
-    }
-    await forceBlur();
-    await sleep(ms);
-  }
-  if (await open()) log('WARNING: blurActiveEditor could not settle the node editor (textarea still open)');
-}
-async function openStep(stepKey) {
-  const isOpen = await evalJs(`!!document.querySelector('.wb-step[data-step=${JSON.stringify(stepKey)}].open')`);
-  if (!isOpen) {
-    await blurActiveEditor();
-    await click(`.wb-step[data-step=${JSON.stringify(stepKey)}] .wb-step-head`);
-  }
-  await waitFor(() => evalJs(`(() => {
-    const step = document.querySelector('.wb-step[data-step=${JSON.stringify(stepKey)}]');
-    return !!step?.classList.contains('open') && !!step.querySelector('.wb-item');
-  })()`), `step ${stepKey} opens with its nodes`);
-}
-/** 选中大纲树节点（幂等）：未答节点会重新聚焦输入框，已答节点保持只读回看。 */
-async function clickNode(stepKey, nodeId) {
-  await openStep(stepKey);
-  const sel = `.wb-step[data-step=${JSON.stringify(stepKey)}] .wb-item[data-node-id=${JSON.stringify(nodeId)}]`;
-  await blurActiveEditor();
-  const p = await click(sel);
-  // 树节点在备注/画像视图下也带 active（它跟随选中态），必须等到真正回到节点视图。
-  await waitFor(() => evalJs(`(() => {
-    const item = document.querySelector(${JSON.stringify(sel)});
-    if (!item?.classList.contains('active')) return false;
-    return ${JSON.stringify(nodeId === 'notes' || nodeId === 'profile')} || !!document.querySelector('.wb-stepbar-name');
-  })()`), `node ${nodeId} becomes active`);
-  return p;
-}
-/** 选中某一步的基础回答节点（旧版「点卡片」的等价操作）。 */
-async function clickCardByTitle(title) {
-  const key = stepKeyByTitle(title);
-  assert(key, `unknown guide step title: ${title}`);
-  return clickNode(key, `${key}:base`);
-}
-/** 按问题文本找到该步骤下的问答树节点并选中（节点 id 由归一化 questionKey 拼成）。 */
-async function clickQuestionNode(stepKey, question) {
-  await openStep(stepKey);
-  const nodeId = await evalJs(`(() => {
-    const step = document.querySelector('.wb-step[data-step=${JSON.stringify(stepKey)}]');
-    const item = [...(step?.querySelectorAll('.wb-item') || [])].find((n) =>
-      ((n.querySelector('.wb-item-label') || {}).textContent || '').includes(${JSON.stringify(question)}));
-    return item?.dataset.nodeId || '';
-  })()`);
-  assert(nodeId, `tree node for question ${JSON.stringify(question)} not found in step ${stepKey}`);
-  return clickNode(stepKey, nodeId);
-}
-async function currentSelectedNodeId() {
-  return String(await evalJs(`document.querySelector('.wb-item.active')?.dataset.nodeId || ''`));
-}
 async function currentStepKey() {
-  const key = String(await currentSelectedNodeId()).split(':')[0];
-  if (STEP_TITLES[key]) return key;
-  const data = await readMockSessions();
-  const idx = Math.max(0, Math.min(GUIDE_KEYS.length - 1, Number(data.sessions?.[0]?.guideStep) || 0));
-  return GUIDE_KEYS[idx];
+  return String(await evalJs(`document.querySelector('.dr-step[aria-current="true"]')?.dataset.step || ''`));
 }
-/** 当前步骤的 base 节点一定被选中且处于节点视图；否则先点树节点切过去。 */
-async function ensureBaseSelected(stepKeyArg) {
-  const key = stepKeyArg || await currentStepKey();
-  const state = await evalJs(`(() => ({
-    active: document.querySelector('.wb-item.active')?.dataset.nodeId || '',
-    notes: !!document.querySelector('.wb-notes'),
-    profile: !!document.querySelector('.wb-profile'),
-  }))()`);
-  if (state.notes || state.profile || state.active !== `${key}:base`) await clickNode(key, `${key}:base`);
-  return key;
+/** 选中左栏的一步（幂等）：右栏换成这一步的草稿；从备注 / 画像视图回来也走这里。 */
+async function openStep(stepKey) {
+  const showing = () => evalJs(`document.querySelector(${JSON.stringify(stepSel(stepKey))})?.getAttribute('aria-current') === 'true'
+    && !!document.querySelector(${JSON.stringify(paneSel(stepKey))})`);
+  if (await showing()) return;
+  await click(stepSel(stepKey));
+  await waitFor(showing, `step ${stepKey} opens`);
 }
-async function editBaseAnswer(stepKeyArg) {
-  const key = await ensureBaseSelected(stepKeyArg);
-  const input = '.wb-node .qa-base textarea.wb-area';
-  // 点击只读卡/占位按钮偶发不打开编辑器（窗口焦点时序），重试两次。
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (await evalJs(`!!document.querySelector(${JSON.stringify(input)})`)) break;
-    if (await evalJs(`!!document.querySelector('.wb-node .wb-empty button')`)) {
-      await click('.wb-node .wb-empty button');
-    } else {
-      await click('.wb-node .qa-base .wb-read');
-    }
-    await sleep(150);
-  }
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(input)})`), 'base answer editor opens');
-  await click(input);
-  return key;
-}
-async function currentBaseAnswer() {
-  return String(await evalJs(`(() => {
-    const base = document.querySelector('.wb-node .qa-base');
-    return base?.querySelector('textarea.wb-area')?.value ?? base?.querySelector('.wb-read')?.textContent ?? '';
-  })()`));
-}
-async function typeCurrent(text, stepKeyArg) {
-  await editBaseAnswer(stepKeyArg);
-  await typeText(text);
-  await sleep(120);
+/** 等左栏某一步显示指定的条数说明，例如「2 条 · 待确认 1」。 */
+async function waitStepCount(stepKey, label) {
+  return waitFor(() => evalJs(`${textOf(`${stepSel(stepKey)} .dr-step-count`)} === ${JSON.stringify(label)}`), `step ${stepKey} shows ${label}`);
 }
 async function openNotes() {
-  await blurActiveEditor();
-  await click('.wb-fixed .wb-item[data-node-id="notes"]');
-  await waitFor(() => evalJs(`!!document.querySelector('.wb-notes textarea.wb-area')`), 'notes editor opens');
+  await click('.dr-docbtn[data-view="notes"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-notes textarea.dr-area')`), 'notes editor opens');
 }
-function questionSelector(question) {
-  return `.wb-node .qa-item[data-question=${JSON.stringify(question)}]`;
-}
-async function editCardQuestion(point) {
-  // 与 editBaseAnswer 相同的偶发点击丢失问题，重试两次。
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (await evalJs(`!!document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})`)) break;
-    await click(`${point} .wb-read`);
-    await sleep(150);
-  }
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})`), 'question answer editor opens');
-  await click(`${point} textarea.wb-area`);
-}
-async function reaskCardQuestion(point) {
-  const before = (await pendingRequests('inject')).length;
-  await click(`${point} .wb-read-actions button`, { text: '重新问答' });
-  const request = await waitNewPending('inject', before);
-  assert(await evalJs(`(document.querySelector(${JSON.stringify(point + ' .qa-status')}) || {}).textContent?.includes?.('正在重新回答')`),
-    're-answer must show the busy status on the question');
-  return request;
-}
-async function clickSubmit() {
-  // 空基础回答在确认前禁用 AI 提问；先真实失焦保存，再点击已启用的「AI 提问」。
-  if (await evalJs(`document.activeElement?.matches('.wb-node textarea.wb-area')`)) {
-    await blurActiveEditor();
-    await waitFor(() => evalJs(`!document.querySelector('.wb-node .qa-base textarea.wb-area')`),
-      'base answer saved before asking AI');
-  }
-  return click('.wb-stepbar .wb-ask');
+async function openProfile() {
+  await click('.dr-docbtn[data-view="profile"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-profile')`), 'profile view opens');
 }
 async function clickDigest() {
-  return click('.wb-tree-foot .wb-digest');
+  return click('.dr-side-foot .dr-digest');
 }
 async function digestEnabled() {
   return evalJs(`(() => {
-    const btn = document.querySelector('.wb-tree-foot .wb-digest');
+    const btn = document.querySelector('.dr-side-foot .dr-digest');
     return !!btn && !btn.disabled;
   })()`);
 }
 async function busyHasCancel() {
-  return evalJs(`!!document.querySelector('.wb-stepbar .wb-cancel')`);
+  return evalJs(`!!document.querySelector(${JSON.stringify(STOP_BUTTON)})`);
 }
 async function clickBusyCancel() {
-  return click('.wb-stepbar .wb-cancel');
+  return click(STOP_BUTTON);
 }
 async function pendingRequests(kind) {
   const state = await getState();
@@ -654,9 +533,16 @@ async function waitNewPending(kind, countBefore, timeoutMs = 7000) {
 function isUuid(v) {
   return typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 }
+const json = (value) => JSON.stringify(value);
 async function completeDiscussion(request, text) {
   return rpc.call('complete', {
     kind: 'discussion', requestId: request?.requestId, text, ok: true,
+  });
+}
+/** 模型或终端失败：按 ok:false 回给渲染进程。 */
+async function failDiscussion(request, error) {
+  return rpc.call('complete', {
+    kind: 'discussion', requestId: request?.requestId, ok: false, error,
   });
 }
 async function completeAnalysis(request, data) {
@@ -664,18 +550,86 @@ async function completeAnalysis(request, data) {
     kind: 'analysis', requestId: request?.requestId, stage: request?.stage, data, ok: true,
   });
 }
-async function waitFeedback(text, timeoutMs = 6000) {
-  // AI 回复不再进入右侧抽屉：理解行落在当前选中基础节点的折叠面板里（收起时
-  // innerText 不可见，必须用 textContent），追问/缺口成为大纲树的新节点，另有 toast。
-  return waitFor(async () => {
-    const found = await evalJs(`(() => {
-      const needle = ${JSON.stringify(text)};
-      const scopes = [...document.querySelectorAll('.wb-node, .wb-tree, .toast-stack')];
-      const el = scopes.find((n) => (n.textContent || '').includes(needle));
-      return el ? (el.textContent || '') : '';
-    })()`);
-    return found || null;
-  }, `workbench containing ${JSON.stringify(text)}`, timeoutMs);
+
+/* ---------------- 需求草稿 helpers ---------------- */
+/** 等一步里出现指定数量的条目，并且不在等待 MaiLuo。 */
+async function waitEntries(stepKey, count) {
+  return waitFor(() => evalJs(`(() => {
+    const entries = document.querySelectorAll(${JSON.stringify(`${paneSel(stepKey)} .dr-entry`)}).length;
+    return entries === ${count} && !document.querySelector(${JSON.stringify(STOP_BUTTON)});
+  })()`), `step ${stepKey} shows ${count} entries`);
+}
+/** 等落盘的草稿满足条件。 */
+const waitDraft = (predicate, label) => waitPersisted((data) => {
+  const s = data.sessions?.[0];
+  return !!s?.draft && predicate(s.draft, s);
+}, label);
+/** 让 MaiLuo 起草一步（步骤必须为空），返回挂起的注入请求。 */
+async function startSeed(stepKey) {
+  await openStep(stepKey);
+  const before = (await pendingRequests('inject')).length;
+  await click('.dr-empty button[data-act="draft"]');
+  return waitNewPending('inject', before);
+}
+/** 起草并回一封信封，等条目出现。 */
+async function seedStep(stepKey, entries, summary = '初始草稿') {
+  const request = await startSeed(stepKey);
+  await completeDiscussion(request, json({ entries, summary }));
+  await waitEntries(stepKey, entries.length);
+}
+/** 让 MaiLuo 续写一步，返回挂起的注入请求。 */
+async function startContinue(stepKey) {
+  await openStep(stepKey);
+  const before = (await pendingRequests('inject')).length;
+  await click(CONTINUE_BUTTON);
+  return waitNewPending('inject', before);
+}
+/** 对某一条说「不对」：写下原因发给 MaiLuo，返回挂起的改写请求。 */
+async function startRewrite(stepKey, entryId, reason) {
+  const entry = entrySel(stepKey, entryId);
+  await click(`${entry} .dr-act[data-act="wrong"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} textarea.dr-ta`)})`), `the rewrite editor opens on ${entryId}`);
+  await click(`${entry} textarea.dr-ta`);
+  await typeText(reason);
+  const before = (await pendingRequests('inject')).length;
+  await click(`${entry} [data-act="send-wrong"]`);
+  return waitNewPending('inject', before);
+}
+/**
+ * 点开一个方框并确定：choice 是 { option } （按文字选一项）、{ other }（自己填）或 null（用预选的建议）。
+ */
+async function confirmSlot(stepKey, entryId, index, choice = null) {
+  const pop = `${entrySel(stepKey, entryId)} .dr-pop`;
+  await click(`${entrySel(stepKey, entryId)} .dr-slot[data-index="${index}"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(pop)})`), `the slot popover opens on ${entryId}[${index}]`);
+  if (choice?.option != null) await click(`${pop} .dr-opt`, { text: choice.option });
+  if (choice?.other != null) {
+    await click(`${pop} .dr-input`);
+    await selectAll();
+    await typeText(choice.other);
+  }
+  await click(`${pop} [data-popact="confirm"]`);
+}
+/** 空步骤里「自己写」：一行一条，保存为草稿。 */
+async function writeOwn(stepKey, text) {
+  await openStep(stepKey);
+  await click('.dr-empty button[data-act="self"]');
+  await waitFor(() => evalJs(`!!document.querySelector('#dr-self')`), 'the self-write editor opens');
+  await click('#dr-self');
+  await typeText(text);
+  await click('button[data-act="save-self"]');
+}
+/** 左栏与流程条上的全部计数。 */
+async function readGates() {
+  return evalJs(`(() => {
+    const text = (sel) => String((document.querySelector(sel) || {}).textContent || '').trim();
+    return {
+      pill: text('.wf-count'), num: text('.dr-prog-label'), badge: text('.dr-count'), hint: text('.dr-hint'),
+      segs: document.querySelectorAll('.dr-prog-segs i.on').length,
+      digestDisabled: document.querySelector('.dr-digest')?.disabled ?? null,
+      dbDisabled: document.querySelectorAll('.wf-step')[1]?.disabled ?? null,
+    };
+  })()`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -834,7 +788,9 @@ async function testRequirementCrud(record) {
   await dblclick('.req-card.active .req-name');
   await waitFor(async () => evalJs(`!!document.querySelector('.g-rename')`), 'rename input via double click');
   await selectAll();
-  await typeText('回归-需求B-改');
+  // 分两次输入：防止行内重命名的函数 ref 在每次重渲染时重新 select() 导致后续击键覆盖前面字符
+  await typeText('回归-需求B');
+  await typeText('-改');
   await key('Enter');
   await waitFor(async () => (await names()).includes('回归-需求B-改'), 'renamed requirement B');
 
@@ -852,711 +808,704 @@ async function testRequirementCrud(record) {
 
 async function testDraftProgressLabel(record) {
   await resetScenario([makeSession(1, '草稿进度')]);
-  // 覆盖口径统一读三处：流程条 wf-count、树底 wb-progress-num、大纲节点状态。
-  const readProgress = () => evalJs(`(() => ({
-    pill: String((document.querySelector('.wf-count') || {}).textContent || '').trim(),
-    num: String((document.querySelector('.wb-progress-num') || {}).textContent || '').trim(),
-    hint: String((document.querySelector('.wb-hint') || {}).textContent || '').trim(),
-    count: String((document.querySelector('.wb-count') || {}).textContent || '').trim(),
-  }))()`);
-  const before = await readProgress();
-  assert(before.pill === '0/4' && before.num.replace(/\s+/g, ' ').startsWith('0 /'),
-    'an empty requirement must report 0 of 5 covered', before);
-  await typeCurrent('草稿目标：先填但不提交');
-  await sleep(180);
-  const after = await readProgress();
-  record.notes.push(`progress before=${JSON.stringify(before)} after=${JSON.stringify(after)}`);
-  assert(after.pill === '0/4' && after.num.replace(/\s+/g, ' ').startsWith('0 /'),
-    'an unsaved draft must NOT count as covered in any counter', { before, after });
-  assert(await evalJs(`document.querySelector('.wb-item[data-node-id="goal:base"]')?.classList.contains('is-filling')`),
-    'drafting must mark the base node as is-filling');
-  const persisted = await waitPersisted((data) => data.sessions?.[0]?.guideTextDrafts?.goal === '草稿目标：先填但不提交', 'base draft persisted before blur');
-  assert(persisted.sessions[0].guide.goal === '', 'typing must not confirm the base guide before blur');
-  assert(persisted.sessions[0].guideStep === 0, 'typing a draft must not advance the guide step', persisted.sessions[0]);
-  assert(!await digestEnabled(), 'a draft alone must not unlock 提炼画像');
-  await blurActiveEditor();
-  await waitPersisted(data => data.sessions?.[0]?.guide?.goal === '草稿目标：先填但不提交' && data.sessions?.[0]?.guideTextDrafts?.goal === undefined, 'blur confirms base guide and clears draft');
-  const saved = await readProgress();
-  assert(saved.pill === '1/4' && saved.num.replace(/\s+/g, ' ').startsWith('1 /'),
-    'a saved answer must count as 1 / 5 covered', { saved });
-  assert(await evalJs(`[...document.querySelectorAll('.wb-blocks i')].filter((i) => i.classList.contains('on')).length === 1`),
-    'per-step coverage blocks must follow the same covered rule');
-  assert(await evalJs(`document.querySelector('.wb-item[data-node-id="goal:base"]')?.classList.contains('is-done')`),
-    'the saved base node must be is-done');
+  let g = await readGates();
+  assert(g.pill === '0/4' && g.num.replace(/\s+/g, ' ') === '0 / 4 步' && g.segs === 0 && g.badge === '4 步未起草'
+    && g.digestDisabled === true && g.hint.includes('4 个步骤都定稿后解锁'),
+    'an empty requirement must report 0 of 4 drafted in every counter', g);
+  // 输入框里写了但还没保存的文字不算起草。
+  await click('.dr-empty button[data-act="self"]');
+  await click('#dr-self');
+  await typeText('草稿目标：先写但不保存');
+  await sleep(300);
+  g = await readGates();
+  assert(g.pill === '0/4' && g.segs === 0 && g.digestDisabled === true, 'an unsaved text must not count as drafted', g);
+  let persisted = await readMockSessions();
+  assert(persisted.sessions[0].draft.goal.entries.length === 0 && persisted.sessions[0].guide.goal === '',
+    'typing must not write into the draft before it is saved', persisted.sessions[0].draft.goal);
+  await click('button[data-act="save-self"]');
+  persisted = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '1. 草稿目标：先写但不保存', 'own entry saved');
+  assert(persisted.sessions[0].draft.goal.entries[0].origin === 'me' && persisted.sessions[0].guideStep === 0,
+    'a saved entry is the user\'s own and must not move the selected step', persisted.sessions[0]);
+  g = await readGates();
+  assert(g.pill === '1/4' && g.num.replace(/\s+/g, ' ') === '1 / 4 步' && g.segs === 1 && g.badge === '3 步未起草'
+    && g.digestDisabled === true && g.hint.includes('「主流程场景」「异常与边界」「非功能约束」还没有草稿'),
+    'a saved entry must count as 1 of 4 drafted and name the steps still missing', g);
+  record.notes.push(`progress ${JSON.stringify(g)}`);
   await shot('04-draft-progress');
 }
 
 async function testOutOfOrderStep(record) {
   await resetScenario([makeSession(1, '乱序引导')]);
-  await typeCurrent('第一问回答');
-  // 切换前先让输入框失焦完成保存/重渲染，避免 mousedown 触发的失焦回流
-  // 导致 mouseup 命中坐标偏移到错误元素。
-  await blurActiveEditor();
-  await clickCardByTitle('主流程场景');
-  await waitFor(async () => (await activeTitle()).includes('主流程场景'), 'selecting the flow node moves the editor');
-  const switched = await evalJs(`(() => {
-    const goalItem = document.querySelector('.wb-item[data-node-id="goal:base"]');
-    const flowItem = document.querySelector('.wb-item[data-node-id="flow:base"]');
-    return {
-      goal: { done: goalItem?.classList.contains('is-done'), active: goalItem?.classList.contains('active') },
-      flow: { active: flowItem?.classList.contains('active'), todo: flowItem?.classList.contains('is-todo') },
-      editorLabel: document.querySelector('.wb-node textarea.wb-area')?.getAttribute('aria-label') || '',
-      emptyTitle: (document.querySelector('.wb-node .wb-empty h3') || {}).textContent || '',
-      editorCount: document.querySelectorAll('.wb-node').length,
-      stepbar: (document.querySelector('.wb-stepbar-name') || {}).textContent || '',
-    };
-  })()`);
-  assert(switched.goal.done && !switched.goal.active && switched.flow.active && switched.flow.todo
-    && (switched.editorLabel === '主流程场景' || switched.emptyTitle.includes('主流程场景'))
-    && switched.editorCount === 1 && switched.stepbar.includes('主流程场景'),
-    'switching steps must move the single editor to the selected node and keep the answered step marked done', switched);
-  // 已答步骤回看：切回去只读展示，答案不丢、也没有第二个输入框。
-  await clickNode('goal', 'goal:base');
-  const review = await evalJs(`(() => ({
-    read: document.querySelector('.wb-node .qa-base .wb-read:not(.wb-read-empty)')?.textContent || '',
-    textarea: !!document.querySelector('.wb-node textarea.wb-area'),
+  await writeOwn('goal', '第一问回答');
+  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '1. 第一问回答', 'goal saved');
+  await openStep('flow');
+  assert((await activeTitle()).includes('主流程场景'), 'selecting a step moves the right pane to it');
+  const moved = await evalJs(`(() => ({
+    panes: document.querySelectorAll('.dr-col').length,
+    key: document.querySelector('.dr-col')?.dataset.step || '',
+    goalCount: ${textOf('.dr-step[data-step="goal"] .dr-step-count')},
+    goalCurrent: document.querySelector('.dr-step[data-step="goal"]').getAttribute('aria-current'),
+    flowCurrent: document.querySelector('.dr-step[data-step="flow"]').getAttribute('aria-current'),
   }))()`);
-  assert(review.read === '第一问回答' && !review.textarea,
-    'the answered step keeps a read-only answer preview in the editor', review);
-  await clickNode('flow', 'flow:base');
-  await typeCurrent('第二问回答');
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', before);
+  assert(moved.panes === 1 && moved.key === 'flow' && moved.goalCount === '1 条' && moved.goalCurrent === 'false' && moved.flowCurrent === 'true',
+    'switching steps must show exactly one pane for the selected step and keep the drafted step counted', moved);
+  await writeOwn('flow', '第二问回答');
+  await waitPersisted((data) => data.sessions?.[0]?.guide?.flow === '1. 第二问回答', 'flow saved');
+  const req = await startContinue('flow');
   const prompt = String(req.payload?.text || '');
-  assert(prompt.includes('第二问回答'), 'injected prompt did not include the flow answer', { prompt });
-  assert(prompt.includes('主流程场景'), 'injected prompt did not identify the flow step', { prompt });
-  await completeDiscussion(req, '理解：已收到主流程场景的回答。\n缺口：无\n追问：无');
-  await sleep(350);
-  const persisted = await readMockSessions();
-  const s = persisted.sessions.find((x) => x.id === 1);
-  assert(s.guide.goal === '第一问回答' && s.guide.flow === '第二问回答', 'guide answers were not persisted', s.guide);
-  assert(s.guideStep === 1, 'submitting must keep the current step until the user selects another node', { guideStep: s.guideStep });
-  record.notes.push(`guideStep after out-of-order submit: ${s.guideStep}`);
-  // 步骤只随大纲树节点选择移动：选中「异常与边界」基础节点后 guideStep 才前进。
-  await clickNode('exceptions', 'exceptions:base');
-  await waitFor(async () => (await activeTitle()).includes('异常与边界'), 'selecting the exceptions node moves the editor');
-  const advanced = await waitPersisted((data) => data.sessions?.find((x) => x.id === 1)?.guideStep === 2, 'selecting a node in another step advances');
-  assert(advanced.sessions.find((x) => x.id === 1).guideStep === 2, 'node selection should move guideStep to that step', advanced);
+  assert(prompt.startsWith('【需求草稿 · 主流程场景 · 续写】') && prompt.includes('【需求目标】\n1. 第一问回答')
+    && prompt.includes('【主流程场景】\n1. 第二问回答') && prompt.includes('【异常与边界】\n（未起草）'),
+    'a continuation must carry the drafts of all four steps, not only the current one', { prompt: prompt.slice(0, 420) });
+  await completeDiscussion(req, json({ entries: ['MaiLuo 补充的一条'], summary: '补充' }));
+  await waitEntries('flow', 2);
+  const persisted = await waitDraft((d) => d.flow.entries.length === 2, 'continuation persisted');
+  assert(persisted.sessions[0].guide.goal === '1. 第一问回答' && persisted.sessions[0].guide.flow === '1. 第二问回答\n2. MaiLuo 补充的一条',
+    'the guide mirror must follow both steps', persisted.sessions[0].guide);
+  assert(persisted.sessions[0].guideStep === 1, 'staying on a step must not move guideStep', { guideStep: persisted.sessions[0].guideStep });
+  // 步骤只随左栏的选择移动：选中「异常与边界」后 guideStep 才前进。
+  await openStep('exceptions');
+  const advanced = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 2, 'selecting another step advances guideStep');
+  record.notes.push(`guideStep ${persisted.sessions[0].guideStep} -> ${advanced.sessions[0].guideStep}`);
   await shot('05-out-of-order');
-}
-
-async function testWorkbenchNavigation(record) {
-  // 旧版「AI 回复抽屉」已移除：回复落进大纲树 + 基础节点的理解行，导航全在树里完成。
-  await resetScenario([makeSession(1, '工作台导航')]);
-  const base = '导出扫描仪配置到 Excel';
-  await typeCurrent(base);
-  await blurActiveEditor();
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', before);
-  // 等待态在 .wb-stepbar：忙碌标签 + 取消按钮。
-  const busy = await evalJs(`(() => ({
-    label: (document.querySelector('.wb-stepbar .wb-busy') || {}).textContent || '',
-    cancel: !!document.querySelector('.wb-stepbar .wb-cancel'),
-  }))()`);
-  assert(busy.cancel && busy.label.includes('需求目标'), 'busy label and cancel button must appear in the stepbar while waiting', busy);
-  const reply = '理解：把当前租户的扫描仪配置导出成 Excel。\n缺口：导出范围未定\n追问：导出的是配置本身还是扫描文件清单？';
-  await completeDiscussion(req, reply);
-  await waitFeedback('导出成 Excel');
-  await waitFor(() => evalJs(`!document.querySelector('.wb-stepbar .wb-cancel') && !document.querySelector('.wb-stepbar .wb-busy')`),
-    'busy state clears when the reply lands');
-  // 回复变成基础节点下的新问答树节点。
-  const tree = await evalJs(`(() => {
-    const step = document.querySelector('.wb-step[data-step="goal"]');
-    return {
-      items: [...(step?.querySelectorAll('.wb-item') || [])].map((n) => n.dataset.nodeId),
-      texts: [...(step?.querySelectorAll('.wb-item .wb-item-label') || [])].map((n) => n.textContent),
-    };
-  })()`);
-  assert(tree.items.length === 3 && tree.items[0] === 'goal:base'
-    && tree.texts.some((t) => t.includes('导出范围未定')) && tree.texts.some((t) => t.includes('扫描文件清单')),
-    'AI reply must land as new question nodes under the answered step', tree);
-  // 理解行只在基础节点上，默认折叠，展开后可读。
-  await clickNode('goal', 'goal:base');
-  assert(await evalJs(`!!document.querySelector('.wb-understanding') && !document.querySelector('.wb-understanding[open]')`),
-    'the understanding panel renders collapsed on the base node');
-  await click('.wb-understanding summary');
-  const understanding = String(await evalJs(`(document.querySelector('.wb-understanding p') || {}).textContent || ''`));
-  assert(understanding.includes('导出成 Excel'), 'opening the panel reveals the AI understanding line', { understanding });
-  // 编辑器永远只有当前选中节点的一份正文（输入框或只读卡二选一，不重复）。
-  const editors = await evalJs(`(() => ({
-    nodes: document.querySelectorAll('.wb-node').length,
-    areas: document.querySelectorAll('.wb-editor textarea.wb-area').length,
-    reads: document.querySelectorAll('.wb-editor .wb-read').length,
-  }))()`);
-  assert(editors.nodes === 1 && editors.areas + editors.reads === 1,
-    'the editor must show exactly one body for the selected node', editors);
-
-  // 逐题在编辑器里作答（旧抽屉链接跳转的等价操作 = 在树里点节点）。
-  for (const [q, answer] of [['导出范围未定', '范围仅限当前租户'], ['导出的是配置本身还是扫描文件清单？', '导出配置本身']]) {
-    await clickQuestionNode('goal', q);
-    const point = questionSelector(q);
-    await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})`),
-      'unanswered question opens its editor');
-    await click(`${point} textarea.wb-area`);
-    await typeText(answer);
-    await key('Enter', ['control']);
-    await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes(`问题：${q}\n回答：${answer}`),
-      'question answer saved from the editor');
-  }
-  // 待确认数量归零 = 该步骤的树上节点全部 is-done（总计数含其它步骤的基础节点）。
-  const counts = await evalJs(`(() => ({
-    count: (document.querySelector('.wb-count') || {}).textContent || '',
-    items: [...document.querySelectorAll('.wb-step[data-step="goal"] .wb-item')].map((n) => n.dataset.nodeId + ':' + n.className),
-  }))()`);
-  assert(counts.count.trim().startsWith('3/6') && counts.items.length === 3 && counts.items.every((c) => c.includes('is-done')),
-    'answering every pending question must zero the pending count in the tree', counts);
-
-  // 候选永不自动确认；只有「采用」写入，「保留原答案」只丢弃建议。
-  const q1 = '导出范围未定';
-  const point = questionSelector(q1);
-  await clickQuestionNode('goal', q1);
-  const confirmedAnswer = '范围仅限当前租户';
-  const request = await reaskCardQuestion(point);
-  assert(String(request.payload?.text || '').includes('重新问答') && String(request.payload?.text || '').includes(`问题：${q1}`),
-    're-answer must target the question', request);
-  await completeDiscussion(request, '仅导出当前租户的配置');
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(point + ' .qa-suggestion p')})?.textContent === '仅导出当前租户的配置'`),
-    'AI suggestion visible on the question editor');
-  assert(await evalJs(`!document.querySelector(${JSON.stringify(point + ' textarea.wb-area')}) && document.querySelector(${JSON.stringify(point + ' .wb-read')})?.textContent === ${JSON.stringify(confirmedAnswer)}`),
-    'candidate must not create an editor or replace the confirmed answer');
-  const candidate = await waitPersisted((data) => data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围未定']?.candidate === '仅导出当前租户的配置', 'candidate persisted');
-  assert(candidate.sessions[0].guide.goal.includes(`回答：${confirmedAnswer}`), 'candidate must not auto-confirm into the guide');
-  await click(`${point} .qa-suggestion-actions button`, { text: '保留原答案' });
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(point + ' .qa-suggestion')})`), 'keep removes the candidate');
-  const kept = await waitPersisted((data) => data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围未定']?.candidate === undefined, 'keep persisted');
-  assert(kept.sessions[0].guide.goal.includes(`回答：${confirmedAnswer}`), 'keep must preserve the confirmed answer');
-  const retry = await reaskCardQuestion(point);
-  await completeDiscussion(retry, '仅导出当前租户已配置的项');
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(point + ' .qa-suggestion p')})?.textContent === '仅导出当前租户已配置的项'`),
-    'candidate ready for explicit adoption');
-  await click(`${point} .qa-suggestion-actions button`, { text: '采用' });
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes('回答：仅导出当前租户已配置的项')
-    && data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围未定']?.candidate === undefined, 'adopt writes the suggestion into the guide');
-  record.notes.push('Tree navigation drives the single editor; busy/cancel live in the stepbar; the understanding panel opens on the base node; candidates need explicit adopt or keep.');
-  await shot('05-workbench-navigation');
 }
 
 async function testEmptyStepStays(record) {
   await resetScenario([makeSession(1, '空答停留')]);
-  // 从未开始的步骤显示空状态，没有输入框；「AI 提问」禁用。
-  assert(await evalJs(`!!document.querySelector('.wb-node .wb-empty') && !document.querySelector('.wb-node textarea.wb-area')`),
-    'a never-started step shows the empty hint without an editor');
-  const askDisabled = await evalJs(`document.querySelector('.wb-stepbar .wb-ask')?.disabled === true`);
-  assert(askDisabled, 'an empty step must disable the AI 提问 button');
-  const before = (await pendingRequests('inject')).length;
-  await click('.wb-stepbar .wb-ask').catch(() => {});
+  const empty = await evalJs(`(() => ({
+    card: !!document.querySelector('.dr-empty'),
+    textarea: !!document.querySelector('.dr-col textarea'),
+    buttons: [...document.querySelectorAll('.dr-empty button')].map((b) => b.textContent.trim()),
+    continueButton: !!document.querySelector(${JSON.stringify(CONTINUE_BUTTON)}),
+  }))()`);
+  assert(empty.card && !empty.textarea && empty.buttons.includes('让 MaiLuo 先起草') && empty.buttons.includes('自己写') && !empty.continueButton,
+    'a never-started step shows the empty card with both ways to start and no editor', empty);
+  // 没配置项目根路径时「让 MaiLuo 先起草」置灰并说明原因；点了也不发请求。
+  await resetScenario([makeSession(1, '空答停留')], { root: '' });
+  const blocked = await evalJs(`(() => {
+    const b = document.querySelector('.dr-empty button[data-act="draft"]');
+    return { disabled: b?.disabled, title: b?.title || '', selfDisabled: document.querySelector('.dr-empty button[data-act="self"]')?.disabled };
+  })()`);
+  assert(blocked.disabled === true && blocked.title.includes('请先配置项目根路径') && blocked.selfDisabled !== true,
+    'without a project root the AI draft button is disabled with a reason, while writing yourself stays available', blocked);
+  await click('.dr-empty button[data-act="draft"]').catch(() => {});
   await sleep(400);
-  const injects = await pendingRequests('inject');
-  record.notes.push(`empty-step inject before=${before} after=${injects.length}`);
-  assert(injects.length === before, 'empty answer must not send a discussion request', { before, after: injects.length });
+  assert((await pendingRequests('inject')).length === 0, 'a blocked draft button must not send a request');
   const persisted = await readMockSessions();
-  const s = persisted.sessions[0];
-  assert(s.guideStep === 0, 'empty-step submission must not advance the guide step', { guideStep: s.guideStep });
+  assert(persisted.sessions[0].draft.goal.entries.length === 0 && persisted.sessions[0].guideStep === 0, 'nothing is written or advanced', persisted.sessions[0]);
   await shot('06-empty-step-stays');
 }
 
 async function testEmptyStepHint(record) {
   await resetScenario([makeSession(1, '空步骤提示')]);
   const hint = await evalJs(`(() => {
-    const el = document.querySelector('.wb-node .wb-empty');
-    return el ? { title: el.querySelector('h3')?.textContent || '',
-      question: el.querySelector('p')?.textContent || '',
+    const el = document.querySelector('.dr-empty');
+    return el ? {
+      title: el.querySelector('h3')?.textContent || '',
+      question: el.querySelector('.dr-empty-q')?.textContent || '',
+      lead: el.querySelector('.dr-empty-sub')?.textContent || '',
       textarea: !!el.querySelector('textarea'),
-      hasStart: !!el.querySelector('button') } : null;
+    } : null;
   })()`);
-  assert(hint && hint.title.includes('需求目标') && hint.question.includes('这个需求要解决什么问题') && !hint.textarea && hint.hasStart,
-    'a never-started step must show the empty hint with its guide question and no textarea', hint);
-  await click('.wb-node .wb-empty button');
-  await waitFor(() => evalJs(`(() => {
-    const t = document.querySelector('.wb-node .qa-base textarea.wb-area');
-    return !!t && document.activeElement === t && t.getAttribute('aria-label') === '需求目标';
-  })()`), '开始回答 opens and focuses the base editor');
-  assert(await evalJs(`!document.querySelector('.wb-node .wb-empty')`), 'the empty hint disappears once started');
-  assert(await evalJs(`!!document.querySelector('.wb-node .wb-tip')`), 'the editing tips appear with the opened editor');
+  assert(hint && hint.title.includes('需求目标') && hint.question.includes('这个需求要解决什么问题') && !hint.textarea,
+    'a never-started step names itself and the question it answers, without an editor', hint);
+  await click('.dr-empty button[data-act="self"]');
+  await waitFor(() => evalJs(`document.activeElement === document.querySelector('#dr-self')`), '自己写 opens and focuses the editor');
+  assert(await evalJs(`!document.querySelector('.dr-empty')`), 'the empty card makes way for the editor');
+  // Esc 收起编辑器，空卡片回来，草稿仍是空的。
+  await key('Escape');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-empty') && !document.querySelector('#dr-self')`), 'Esc puts the empty card back');
+  // 空内容保存不了。
+  await click('.dr-empty button[data-act="self"]');
+  await click('button[data-act="save-self"]');
+  await sleep(300);
+  assert(await evalJs(`!!document.querySelector('#dr-self') && !document.querySelector('.dr-entry')`), 'saving nothing keeps the editor and writes no entry');
   await shot('05-empty-step-hint');
 }
 
-async function testWorkbenchNodeNav(record) {
-  await resetScenario([makeSession(1, '节点导航')]);
-  const selId = () => currentSelectedNodeId();
-  const posNum = () => evalJs(`(document.querySelector('.wb-pos b') || {}).textContent || ''`);
-  assert(await selId() === 'goal:base', 'a fresh requirement must select the first base node');
-  assert(String(await posNum()) === '1', 'wb-pos must report the first node');
-  // 逐项填写，用「跳到下一个未答」前进（应按节点顺序推进，不跨过未答节点）。
-  for (const step of GUIDE_KEYS.slice(0, -1)) {
-    await typeCurrent(`${step} 的导航回答`);
-    await blurActiveEditor();
-    await waitPersisted(data => data.sessions?.[0]?.guide?.[step] === `${step} 的导航回答`, `${step} saved`);
-    await click('.wb-nav button', { text: '跳到下一个未答' });
-    const expected = GUIDE_KEYS[GUIDE_KEYS.indexOf(step) + 1];
-    await waitFor(async () => (await selId()) === `${expected}:base`, `nav jumps to ${expected}`);
-    assert(String(await posNum()) === String(GUIDE_KEYS.indexOf(step) + 2), 'wb-pos follows the jump');
-  }
-  // 全部已答：在最后一个节点上 Ctrl+Enter 触发跳转 → 无未答项 → 弹 toast 且选择保持不动。
-  // （按钮本身在全部已答后会禁用，toast 只能由保存后的跳转触发。）
-  const before = await selId();
-  const posBefore = await posNum();
-  await typeCurrent('nonfunc 的导航回答（最后一条）');
-  await key('Enter', ['control']);
-  await waitPersisted(data => data.sessions?.[0]?.guide?.nonfunc === 'nonfunc 的导航回答（最后一条）', 'nonfunc saved');
-  await waitFor(async () => (await bodyText()).includes('全部条目已回答'), 'all-answered toast appears');
-  assert(await selId() === before && await posNum() === posBefore, 'all-answered jump must keep the current selection');
-  // 上一项回退一格。
-  await click('.wb-nav button', { text: '上一项' });
-  await waitFor(async () => (await selId()) === 'exceptions:base', '上一项 moves back one node');
-  assert(String(await posNum()) === '3', 'wb-pos updates to the third node');
-  // 第一个节点上「上一项」禁用。
-  await clickNode('goal', 'goal:base');
-  assert(await evalJs(`[...document.querySelectorAll('.wb-nav button')].find((b) => (b.textContent || '').includes('上一项'))?.disabled === true`),
-    '上一项 must be disabled on the first node');
-  record.notes.push('Node navigation: jump visits every unanswered node in order, stays with a toast when all answered, and 上一项 steps back.');
-  await shot('05-workbench-node-nav');
-}
+/** 一条带方框的典型起草回复：一句结论 + 一句中间留了一个决定的句子。 */
+const SEED_WITH_SLOT = {
+  entries: [
+    '下单可以叠加优惠券',
+    { parts: ['单笔订单最多用 ', {
+      question: '最多用几张券？', why: '影响优惠计算的复杂度', value: '3 张',
+      options: [{ label: '3 张', desc: '最稳妥，计算最快', suggested: true }, { label: '5 张', desc: '更灵活，计算更慢' }],
+    }, ' 张券'] },
+  ],
+  summary: '初始草稿',
+};
 
-async function testWorkbenchShortcuts(record) {
-  await resetScenario([makeSession(1, '快捷键A'), makeSession(2, '快捷键B')]);
-  // Ctrl+Enter 保存并跳到下一个未答节点。
-  await typeCurrent('快捷键目标回答');
-  await key('Enter', ['control']);
-  const saved = await waitPersisted(data => data.sessions?.[0]?.guide?.goal === '快捷键目标回答', 'Ctrl+Enter saves the base answer');
-  await waitFor(() => evalJs(`document.querySelector('.wb-item.active')?.dataset.nodeId === 'flow:base'`), 'Ctrl+Enter jumps to the next unanswered node');
-  assert(saved.sessions[0].guideStep === 1, 'the jump must move guideStep to flow', saved.sessions[0]);
-  // 在主流程里先存一版，再验证 Esc 回到最近一次保存的值。
-  await typeCurrent('快捷键流程草稿');
-  await key('Enter', ['control']);
-  await waitPersisted(data => data.sessions?.[0]?.guide?.flow === '快捷键流程草稿', 'Ctrl+Enter saves the flow answer');
-  await waitFor(() => evalJs(`document.querySelector('.wb-item.active')?.dataset.nodeId === 'exceptions:base'`), 'Ctrl+Enter advances past flow');
-  await clickNode('flow', 'flow:base');
-  await typeCurrent('被 Esc 撤销的修改');
-  await key('Escape');
-  await waitPersisted(data => data.sessions?.[0]?.guideTextDrafts?.flow === undefined, 'Esc clears the draft');
-  assert(await evalJs(`document.querySelector('.wb-node .qa-base .wb-read:not(.wb-read-empty)')?.textContent === '快捷键流程草稿'`),
-    'Esc must revert the editor to the last saved value');
-  // 切换节点先把正在编辑的内容提交到正确的步骤（替换刚才保存过的值）。
-  await editBaseAnswer('flow');
-  await selectAll();
-  await typeText('跨步提交验证');
-  await clickNode('goal', 'goal:base');
-  const committed = await waitPersisted(data => data.sessions?.[0]?.guide?.flow === '跨步提交验证', 'switching nodes commits the edit to its own step');
-  assert(committed.sessions[0].guide.goal === '快捷键目标回答' && !committed.sessions[0].guide.exceptions,
-    'the commit must not bleed into other steps', committed.sessions[0].guide);
-  assert(await evalJs(`document.querySelector('.wb-node .qa-base .wb-read:not(.wb-read-empty)')?.textContent === '快捷键目标回答'`),
-    'the goal node keeps its own saved answer');
-  // 切换需求同样先提交，且不污染另一个需求。
-  await clickNode('exceptions', 'exceptions:base');
-  await typeCurrent('需求A的异常草稿');
-  await waitPersisted(data => data.sessions?.[0]?.guideTextDrafts?.exceptions === '需求A的异常草稿', 'exceptions draft persisted');
-  await blurActiveEditor();
-  await click('.req-card', { text: '快捷键B' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('快捷键B'), 'switch to requirement B');
-  const switched = await waitPersisted(data => data.sessions?.[0]?.guide?.exceptions === '需求A的异常草稿', 'switching requirements commits the draft to requirement A');
-  const sb = switched.sessions.find(x => x.id === 2);
-  assert(String(sb.guide?.goal || '') === '' && String(sb.guide?.exceptions || '') === '', 'requirement B must stay untouched', sb);
-  record.notes.push('Ctrl+Enter saves and jumps; Esc reverts to the last saved value; node/requirement switches commit into the right owner only.');
-  await shot('05-workbench-shortcuts');
-}
-
-async function testWorkbenchDeleteNode(record) {
-  await resetScenario([makeSession(1, '删除节点')]);
-  // 让 AI 提出两条追问，答一条、留一条待答。
-  await typeCurrent('导出扫描仪配置');
-  await blurActiveEditor();
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', before);
-  await completeDiscussion(req, '理解：导出配置\n缺口：无\n追问：范围？\n追问：格式？');
-  await waitFor(() => evalJs(`document.querySelectorAll('.wb-step[data-step="goal"] .wb-item').length === 3`), 'AI questions land in the tree');
-  await clickQuestionNode('goal', '范围？');
-  const answered = questionSelector('范围？');
-  await click(`${answered} textarea.wb-area`);
-  await typeText('当前租户');
-  await key('Enter', ['control']);
-  const saved = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes('问题：范围？\n回答：当前租户'), 'first question answered');
-  assert(saved.sessions[0].guide.goal === '导出扫描仪配置\n\n问题：范围？\n回答：当前租户',
-    'the first answer is saved next to the base text', saved.sessions[0].guide.goal);
-  // 基础回答节点没有删除按钮；待答追问在编辑器里给出「删除这条追问」。
-  const tree = '.wb-step[data-step="goal"]';
-  assert(await evalJs(`document.querySelectorAll(${JSON.stringify(tree + ' .wb-item-del')}).length === 2`), 'only question nodes offer a delete button in the tree');
-  assert(await evalJs(`!!document.querySelector(${JSON.stringify(questionSelector('格式？') + ' .wb-row-actions .wb-delete')})`),
-    'an unanswered AI question offers delete in the editor');
-  // 1) 大纲树里删除已答节点：问答块从该步回答里移除，AI 的追问记为忽略，提示条提供撤销。
-  await click(`${tree} .wb-item-del[aria-label="删除：范围？"]`);
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(tree + ' .wb-item[data-node-id="goal:q:范围"]')})`), 'answered node removed from the tree');
-  const removed = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '导出扫描仪配置', 'block removed from the step answer');
-  assert(JSON.stringify(removed.sessions[0].replies.goal.ignored) === JSON.stringify(['范围？']),
-    'the AI question is ignored so it does not return as pending', removed.sessions[0].replies.goal);
-  await waitFor(() => evalJs(`!!document.querySelector('.toast-item .toast-action')`), 'the toast offers undo');
-  // 2) 撤销：问答块与追问一起回来，并回到该节点。
-  await click('.toast-item .toast-action');
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes('问题：范围？\n回答：当前租户')
-    && Array.isArray(data.sessions?.[0]?.replies?.goal?.ignored) && data.sessions[0].replies.goal.ignored.length === 0, 'undo restores the answer and the AI item');
-  await waitFor(() => evalJs(`(() => {
-    const item = document.querySelector(${JSON.stringify(tree + ' .wb-item[data-node-id="goal:q:范围"]')});
-    return !!item && item.classList.contains('is-done') && item.classList.contains('active');
-  })()`), 'undo brings the node back and selects it');
-  // 3) 编辑器卡片上的「删除」：删除当前节点后选区落回该步基础回答。
-  await click(`${answered} .wb-read-actions .wb-delete`);
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '导出扫描仪配置', 'editor delete removes the block');
-  await waitFor(async () => (await currentSelectedNodeId()) === 'goal:base', 'selection falls back to the step base node');
-  // 4) 删除待答的 AI 追问：不改回答内容，只记为忽略；树上只剩基础回答。
-  await clickQuestionNode('goal', '格式？');
-  await click(`${questionSelector('格式？')} .wb-row-actions .wb-delete`);
-  const ignored = await waitPersisted((data) => data.sessions?.[0]?.replies?.goal?.ignored?.includes('格式？'), 'pending question ignored');
-  assert(ignored.sessions[0].guide.goal === '导出扫描仪配置', 'deleting an unanswered question must not change the answer', ignored.sessions[0].guide.goal);
-  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(tree + ' .wb-item')}).length === 1`), 'only the base node remains');
-  assert(await evalJs(`!document.querySelector(${JSON.stringify(tree + ' .wb-item-del')})`), 'the base node cannot be deleted');
-  record.notes.push('Question nodes can be deleted from the tree hover control or the editor; confirmed blocks leave the step answer, AI items are ignored, and the toast undoes both.');
-  await shot('05-workbench-delete-node');
-}
-
-async function testWorkbenchAutoFill(record) {
-  await resetScenario([makeSession(1, '自动填充回答')]);
-  await typeCurrent('导出扫描仪配置');
-  await blurActiveEditor();
-  // 还没有 AI 追问时按钮禁用，并说明原因。
-  const button = '.wb-stepbar .wb-autofill';
-  const early = await evalJs(`(() => {
-    const b = document.querySelector(${JSON.stringify(button)});
-    return b ? { disabled: b.disabled, title: b.getAttribute('title') || '' } : null;
-  })()`);
-  assert(early && early.disabled === true && early.title.includes('先点击「AI 提问」'),
-    'auto-fill must be disabled until the AI has asked follow-up questions', early);
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', before);
-  await completeDiscussion(req, '理解：导出配置\n缺口：无\n追问：范围？\n追问：格式？');
-  await waitFor(() => evalJs(`document.querySelectorAll('.wb-step[data-step="goal"] .wb-item').length === 3`), 'AI questions land in the tree');
-  // 两条待答追问 → 按钮可用并带数量。
-  const ready = await evalJs(`(() => {
-    const b = document.querySelector(${JSON.stringify(button)});
-    return b ? { disabled: b.disabled, text: (b.textContent || '').trim(), title: b.getAttribute('title') || '' } : null;
-  })()`);
-  assert(ready && ready.disabled === false && ready.text.includes('AI 自动填充') && ready.text.includes('2')
-    && ready.title.includes('2 条追问'), 'auto-fill offers the count of unanswered questions', ready);
-  // 触发批量起草：请求带编号问题，等待态落在步骤栏，两条追问各自呼吸灯。
-  const beforeFill = (await pendingRequests('inject')).length;
-  await click(button);
-  const fillReq = await waitNewPending('inject', beforeFill);
-  const prompt = String(fillReq.payload?.text || '');
-  assert(prompt.includes('一键 AI 自动填充') && prompt.includes('1. 范围？') && prompt.includes('2. 格式？'),
-    'the batch request lists the pending questions in order', prompt);
-  const busy = await evalJs(`(() => ({
-    label: (document.querySelector('.wb-stepbar .wb-busy') || {}).textContent || '',
-    cancel: !!document.querySelector('.wb-stepbar .wb-cancel'),
-    running: [...document.querySelectorAll('.wb-step[data-step="goal"] .wb-item.is-running')].map((n) => n.dataset.nodeId),
-  }))()`);
-  assert(busy.cancel && busy.label.includes('起草 2 条建议'), 'the stepbar reports the drafting state', busy);
-  assert(busy.running.length === 2 && !busy.running.includes('goal:base'),
-    'the pending questions (not the base answer) show the running state', busy);
-  await completeDiscussion(fillReq, '1. 仅当前租户\n2. 配置本身');
-  await waitFor(() => evalJs(`[...document.querySelectorAll('.wb-step[data-step="goal"] .wb-item')].filter((n) => n.classList.contains('is-sugg')).length === 2`),
-    'both answers wait as suggestions');
-  // 建议不会自动写入草稿：计数不变，回答内容仍是基础回答。
-  const afterFill = await readMockSessions();
-  assert(afterFill.sessions[0].guide.goal === '导出扫描仪配置', 'auto-fill must not write answers into the step answer', afterFill.sessions[0].guide.goal);
-  const counter = await evalJs(`(() => {
-    const el = document.querySelector('.wb-count');
-    return { text: el ? el.textContent : null,
-      items: [...document.querySelectorAll('.wb-step[data-step="goal"] .wb-item')].map((n) => n.dataset.nodeId + '|' + n.className) };
-  })()`);
-  assert(counter.text && counter.text.replace(/\s+/g, '').startsWith('1/6'), 'suggestions do not count as answered', counter);
-  await waitFor(async () => (await bodyText()).includes('已生成 2 条建议'), 'the toast explains the suggestions');
-  // 采用第一条：写入问答块，节点变为已答。
-  const range = questionSelector('范围？');
-  await clickQuestionNode('goal', '范围？');
-  assert(await evalJs(`document.querySelector(${JSON.stringify(range + ' .qa-suggestion p')})?.textContent === '仅当前租户'`),
-    'the suggestion opens on its own node');
-  await click(`${range} .qa-suggestion-actions button`, { text: '采用' });
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes('问题：范围？\n回答：仅当前租户'), 'adopting writes the answer');
-  // 保留原答案：只丢弃建议，草稿不变，节点回到待答并可继续填写。
-  const format = questionSelector('格式？');
-  await clickQuestionNode('goal', '格式？');
-  await click(`${format} .qa-suggestion-actions button`, { text: '保留原答案' });
-  const kept = await waitPersisted((data) => data.sessions?.[0]?.questionDrafts?.goal?.['q:格式']?.candidate === undefined, 'keeping drops the suggestion');
-  assert(!String(kept.sessions[0].guide.goal).includes('格式？'), 'keeping must not write the suggestion into the answer');
-  assert(await evalJs(`!!document.querySelector(${JSON.stringify(format + ' textarea.wb-area')})`),
-    'an unanswered question reopens its editor after keeping the old answer');
-  // 被保留的追问重新计入待答，按钮再次可用。
-  const again = await evalJs(`(() => {
-    const b = document.querySelector(${JSON.stringify(button)});
-    return { disabled: b?.disabled ?? null, text: (b?.textContent || '').trim() };
-  })()`);
-  assert(again.disabled === false && again.text.includes('1'), 'kept questions become pending again', again);
-  record.notes.push('AI 自动填充 drafts numbered answers for the pending questions, shows breathing lights on them, and each answer waits for adopt or keep.');
-  await shot('05-workbench-autofill');
-}
-
-async function testWorkbenchQuickAnswers(record) {
-  await resetScenario([makeSession(1, '快捷回答')]);
-  await typeCurrent('导出扫描仪配置');
-  await blurActiveEditor();
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', before);
-  await completeDiscussion(req, '理解：导出配置\n缺口：无\n追问：范围？；格式？\n候选：当前租户/全部租户；Excel/CSV');
-  await waitFor(() => evalJs(`document.querySelectorAll('.wb-step[data-step="goal"] .wb-item').length === 3`), 'AI questions land in the tree');
-  // 追问下的快捷回答按 AI 给的顺序渲染。
-  const range = questionSelector('范围？');
-  await clickQuestionNode('goal', '范围？');
-  const chips = await evalJs(`[...document.querySelectorAll(${JSON.stringify(range + ' .wb-chip-option')})].map((b) => b.textContent)`);
-  assert(JSON.stringify(chips) === JSON.stringify(['当前租户', '全部租户']),
-    'AI options render as quick answers under their own question', chips);
-
-  await shot('05-workbench-quick-answers-options');
-  // 点选只填入输入框，不会直接写进回答。
-  await click(`${range} .wb-chip-option`, { text: '全部租户' });
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(range + ' textarea.wb-area')})?.value === '全部租户'`),
-    'clicking a quick answer fills the editor');
-  const beforeSave = await readMockSessions();
-  assert(!String(beforeSave.sessions[0].guide.goal).includes('全部租户'),
-    'a quick answer stays in the editor until the user saves', beforeSave.sessions[0].guide.goal);
-  await key('Enter', ['control']);
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes('问题：范围？\n回答：全部租户'), 'quick answer saved');
-  // 保存后跳到下一条追问；它带着自己的快捷回答。
-  await waitFor(async () => (await currentSelectedNodeId()) === 'goal:q:格式', 'jump lands on the next unanswered question');
-  const format = questionSelector('格式？');
-  const formatChips = await evalJs(`[...document.querySelectorAll(${JSON.stringify(format + ' .wb-chip-option')})].map((b) => b.textContent)`);
-  assert(JSON.stringify(formatChips) === JSON.stringify(['Excel', 'CSV']),
-    'each question keeps its own options', formatChips);
-  await click(`${format} .wb-chip-option`, { text: 'CSV' });
-  await key('Enter', ['control']);
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal?.includes('问题：格式？\n回答：CSV'), 'second quick answer saved');
-  // 已回答的问题不再显示快捷回答。
-  await clickQuestionNode('goal', '范围？');
-  assert(await evalJs(`document.querySelectorAll(${JSON.stringify(range + ' .wb-chip-option')}).length === 0`),
-    'answered questions no longer offer quick answers');
-  record.notes.push('Quick answers come from the AI reply (fourth line), fill the editor on click, and require a save like typed text.');
-  await shot('05-workbench-quick-answers');
-}
-
-async function testWorkbenchNoDuplicateQuestions(record) {
-  await resetScenario([makeSession(1, '不重复提问', {
-    guide: { goal: '导出扫描仪配置\n\n问题：是否需要指定部门负责人并参与审批\n回答：需要，部门负责人审批' },
-  })]);
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', before);
+async function testEmptyStepAiDraft(record) {
+  await resetScenario([makeSession(1, 'MaiLuo 起草')]);
+  const req = await startSeed('goal');
   const prompt = String(req.payload?.text || '');
-  assert(prompt.includes('不要重复提问') && prompt.includes('尚未回答'),
-    'the prompt tells the AI to skip answered questions', prompt.slice(0, 260));
-  // AI 仍然把已答问题重复问了一遍：树上只保留原来那条已答节点，不再多出一个。
-  await completeDiscussion(req, '理解：导出配置\n缺口：审批人范围未定\n追问：是否需要指定部门负责人并参与审批？；审批人能否转交？');
-  await waitFor(() => evalJs(`document.querySelectorAll('.wb-step[data-step="goal"] .wb-item').length === 4`),
-    'the repeated question does not create a second node');
-  const labels = await evalJs(`[...document.querySelectorAll('.wb-step[data-step="goal"] .wb-item')]
-    .map((n) => ({ text: (n.querySelector('.wb-item-label') || {}).textContent || '', cls: n.className }))`);
-  const repeated = labels.filter((n) => n.text.includes('指定部门负责人'));
-  assert(repeated.length === 1 && repeated[0].cls.includes('is-done'),
-    'an answered question stays a single done node when the AI repeats it', labels);
-  record.notes.push('Repeated questions: the prompt forbids re-asking answered questions, and exact repeats never create a second tree node.');
-  await shot('05-workbench-no-duplicate-questions');
+  assert(prompt.startsWith('【需求草稿 · 需求目标 · 起草】') && prompt.includes('这个需求要解决什么问题') && prompt.includes('【四步草稿】'),
+    'the seed request states the step, its question and the whole draft context', { prompt: prompt.slice(0, 300) });
+  const busy = await evalJs(`(() => ({
+    label: ${textOf('.dr-busy-line')},
+    skeletons: document.querySelectorAll('.dr-busy .sk-line').length,
+    ring: !!document.querySelector('.dr-busy .dr-breathe'),
+    stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
+    running: document.querySelector('.dr-step[data-step="goal"]').classList.contains('running'),
+    empty: !!document.querySelector('.dr-empty'),
+  }))()`);
+  assert(busy.label.includes('MaiLuo 正在起草') && busy.skeletons === 2 && busy.ring && busy.stop && busy.running && !busy.empty,
+    'seeding shows the breathing light, a skeleton and a stop button in place of the empty card', busy);
+  await shot('05-seed-busy');
+  await completeDiscussion(req, '```json\n' + json(SEED_WITH_SLOT) + '\n```');
+  await waitEntries('goal', 2);
+  const entries = await entriesDom('goal');
+  assert(entries[0].id === 'e1' && entries[0].no === 1 && entries[0].text === '下单可以叠加优惠券' && entries[0].tag === 'AI 新增 · 待确认'
+    && entries[0].slots.length === 0 && ['wrong', 'add', 'ok', 'edit', 'delete'].every((a) => entries[0].acts.includes(a)),
+    'a conclusion without boxes waits for approval and offers every entry action', entries[0]);
+  assert(entries[1].id === 'e2' && entries[1].text === '单笔订单最多用3 张张券' && entries[1].tag === 'AI 推断' && entries[1].slots.length === 1
+    && entries[1].slots[0].includes('3 张') && !entries[1].acts.includes('edit') && !entries[1].acts.includes('ok'),
+    'a sentence with an open box shows the inferred value as a dashed box and cannot be edited in place', entries[1]);
+  await waitStepCount('goal', '2 条 · 待确认 2');
+  const after = await evalJs(`(() => ({
+    badge: ${textOf('.dr-count')}, version: ${textOf('.dr-ver')},
+    stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}), continue: !!document.querySelector(${JSON.stringify(CONTINUE_BUTTON)}),
+  }))()`);
+  assert(after.badge === '待确认 2' && after.version === '草稿 v1' && !after.stop && after.continue, 'the waiting state clears and the header offers a continuation', after);
+  const persisted = await waitDraft((d) => d.goal.version === 1, 'seeded draft persisted');
+  assert(persisted.sessions[0].guide.goal === '1. 下单可以叠加优惠券\n2. 单笔订单最多用3 张（待确认）张券',
+    'the guide mirror spells open boxes out as 待确认', persisted.sessions[0].guide.goal);
+  assert(!(await digestEnabled()), 'two open entries must not unlock 提炼画像');
+  await shot('05-seeded-draft-light');
+}
+
+async function testSlotPopover(record) {
+  await resetScenario([makeSession(1, '点方框')]);
+  await seedStep('goal', SEED_WITH_SLOT.entries);
+  const entry = entrySel('goal', 'e2');
+  const pop = `${entry} .dr-pop`;
+  await click(`${entry} .dr-slot[data-index="1"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(pop)})`), 'the slot popover opens');
+  const opened = await evalJs(`(() => {
+    const el = document.querySelector(${JSON.stringify(pop)});
+    const checked = el.querySelector('input[type="radio"]:checked');
+    return {
+      question: el.querySelector('.dr-pop-q')?.textContent || '',
+      why: el.querySelector('.dr-pop-why')?.textContent || '',
+      options: [...el.querySelectorAll('.dr-opt-name')].map((n) => n.textContent.trim()),
+      suggested: [...el.querySelectorAll('.dr-sug')].map((n) => n.textContent.trim()),
+      checked: checked ? checked.closest('.dr-opt').querySelector('.dr-opt-name').textContent.replace('MaiLuo 建议', '').trim() : null,
+      confirmDisabled: el.querySelector('[data-popact="confirm"]')?.disabled,
+      expanded: document.querySelector(${JSON.stringify(`${entry} .dr-slot`)})?.getAttribute('aria-expanded'),
+    };
+  })()`);
+  assert(opened.question === '最多用几张券？' && opened.why.includes('优惠计算的复杂度') && opened.options.length === 2
+    && opened.options[0].includes('3 张') && opened.options[1].includes('5 张') && opened.suggested.length === 1
+    && opened.checked === '3 张' && opened.confirmDisabled === false && opened.expanded === 'true',
+    'the popover asks the question, explains why, lists the options with costs and pre-selects MaiLuo\'s suggestion', opened);
+  await shot('05-slot-popover-open');
+  // 先放着：什么都不改。
+  await click(`${pop} [data-popact="dismiss"]`);
+  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(pop)}) && !!document.querySelector(${JSON.stringify(`${entry} .dr-slot`)})`), '先放着 closes the popover and keeps the box open');
+  let persisted = await waitDraft((d) => d.goal.entries[1].parts[1].slot.answer === null, 'nothing confirmed');
+  assert(persisted.sessions[0].guide.goal.includes('3 张（待确认）'), '先放着 must not change the draft', persisted.sessions[0].guide.goal);
+
+  // 选第二项：方框变成句子的一部分，这一条不再待确认。
+  await confirmSlot('goal', 'e2', 1, { option: '5 张' });
+  persisted = await waitDraft((d) => d.goal.entries[1].parts[1].slot.answer === '5 张', 'slot answer persisted');
+  let entries = await entriesDom('goal');
+  assert(entries[1].slots.length === 0 && entries[1].text === '单笔订单最多用5 张张券' && entries[1].tag === '已确认',
+    'a confirmed box reads as its answer and the entry is confirmed', entries[1]);
+  assert(await evalJs(`!!document.querySelector(${JSON.stringify(`${entry} .dr-set.dr-justset`)})`), 'the confirmed value flashes once');
+  assert(persisted.sessions[0].guide.goal === '1. 下单可以叠加优惠券\n2. 单笔订单最多用5 张张券', 'the mirror reads the confirmed value', persisted.sessions[0].guide.goal);
+  await waitStepCount('goal', '2 条 · 待确认 1');
+  await waitFor(async () => (await bodyText()).includes('已更新第 2 条'), 'the toast names the updated entry');
+
+  // 没有方框的 AI 条目点「没问题」即认可。
+  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
+  await waitDraft((d) => d.goal.entries[0].confirmed === true, 'entry approved');
+  entries = await entriesDom('goal');
+  assert(entries[0].tag === '已确认' && !entries[0].acts.includes('ok'), 'an approved entry is 已确认 and no longer offers 没问题', entries[0]);
+  await waitStepCount('goal', '2 条');
+
+  // 没有选项、只有推断值：推断值放进「其他」，Esc 收起。
+  await seedStep('flow', [{ parts: ['删除入口为 ', { question: '删除入口放在哪里？', value: '节点右键菜单' }, '，支持批量删除。'] }]);
+  const flowEntry = entrySel('flow', 'e1');
+  await click(`${flowEntry} .dr-slot[data-index="1"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${flowEntry} .dr-pop`)})`), 'popover for an optionless box');
+  const optionless = await evalJs(`(() => {
+    const el = document.querySelector(${JSON.stringify(`${flowEntry} .dr-pop`)});
+    return { radios: el.querySelectorAll('input[type="radio"]').length, value: el.querySelector('.dr-input').value, confirmDisabled: el.querySelector('[data-popact="confirm"]').disabled };
+  })()`);
+  assert(optionless.radios === 0 && optionless.value === '节点右键菜单' && optionless.confirmDisabled === false,
+    'without options the inferred value sits in the free-text field', optionless);
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${flowEntry} .dr-pop`)})`), 'Esc closes the popover');
+  // 自己填：替换推断值。
+  await confirmSlot('flow', 'e1', 1, { other: '工具栏按钮' });
+  persisted = await waitDraft((d) => d.flow.entries[0].parts[1].slot.answer === '工具栏按钮', 'own answer persisted');
+  assert((await entriesDom('flow'))[0].text === '删除入口为工具栏按钮，支持批量删除。', 'the own answer becomes part of the sentence');
+
+  // 点浮层和方框以外的位置也收起。
+  await seedStep('exceptions', [{ parts: ['部门下还有员工时，删除请求会被 ', { question: '拒绝删除时要如何提示？', value: '直接拒绝并提示原因', options: ['直接拒绝并提示原因', '拒绝并列出未处理的员工'] }, '。'] }]);
+  const exEntry = entrySel('exceptions', 'e1');
+  await click(`${exEntry} .dr-slot[data-index="1"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${exEntry} .dr-pop`)})`), 'third popover opens');
+  await click('.dr-h2');
+  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${exEntry} .dr-pop`)})`), 'clicking outside closes the popover');
+  // 同一条里换一个方框：上一个方框里填过的内容不能跟过来。
+  await seedStep('nonfunc', [{ parts: ['订单超过 ', { question: '每单最多几件？', value: '99 件' }, ' 件时拆单，', { question: '拆单后运费怎么算？', options: [{ label: '按单收', desc: '每单都算一次' }, { label: '合并收', desc: '只算一次', suggested: true }] }, '。'] }]);
+  const multi = entrySel('nonfunc', 'e1');
+  await click(`${multi} .dr-slot[data-index="1"]`);
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(`${multi} .dr-pop`)})?.querySelector('.dr-input')?.value === '99 件'`), 'the first box puts its inferred value into the free-text field');
+  await click(`${multi} .dr-slot[data-index="3"]`);
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(`${multi} .dr-pop`)})?.querySelector('.dr-pop-q')?.textContent === '拆单后运费怎么算？'`), 'the popover follows the second box');
+  const switched = await evalJs(`(() => {
+    const el = document.querySelector(${JSON.stringify(`${multi} .dr-pop`)});
+    const checked = el.querySelector('input[type="radio"]:checked');
+    return { other: el.querySelector('.dr-input').value, checked: checked ? checked.closest('.dr-opt').querySelector('.dr-opt-name').textContent.replace('MaiLuo 建议', '').trim() : null };
+  })()`);
+  assert(switched.other === '' && switched.checked === '合并收', 'switching boxes starts from the new box, not the previous answer', switched);
+  await click(`${multi} .dr-pop [data-popact="confirm"]`);
+  await waitDraft((d) => d.nonfunc.entries[0].parts[3].slot.answer === '合并收', 'the second box takes its own answer');
+  record.notes.push('Slot popover: switching boxes inside one entry starts from the new box.');
+
+  record.notes.push('Slot popover: suggestion pre-selected, 先放着 keeps the box, options and own answers confirm the entry, Esc and outside clicks close it.');
+}
+
+async function testRewriteAcceptReject(record) {
+  await resetScenario([makeSession(1, '说不对')]);
+  await seedStep('goal', [
+    '提供部门的停用功能',
+    { parts: ['部门树默认展开到 ', { question: '默认展开几层？', why: '树很深时全部展开会让首屏变慢', value: '第 1 层', options: ['只展开第 1 层', '展开到第 2 层'] }, '，节点按创建时间排序。'] },
+  ]);
+  await confirmSlot('goal', 'e2', 1, { option: '只展开第 1 层' });
+  await waitDraft((d) => d.goal.entries[1].parts[1].slot.answer === '只展开第 1 层' && d.goal.version === 2, 'slot confirmed first');
+  const entry = entrySel('goal', 'e1');
+  // 空原因发不出去。
+  await click(`${entry} [data-act="wrong"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} textarea.dr-ta`)})`), 'the 不对 editor opens');
+  const beforeEmpty = (await pendingRequests('inject')).length;
+  await click(`${entry} [data-act="send-wrong"]`);
+  await sleep(300);
+  assert((await pendingRequests('inject')).length === beforeEmpty && await evalJs(`!!document.querySelector(${JSON.stringify(`${entry} textarea.dr-ta`)})`),
+    'an empty reason sends nothing and keeps the editor');
+  await click(`${entry} textarea.dr-ta`);
+  await typeText('停用会让历史单据对不上部门');
+  await click(`${entry} [data-act="send-wrong"]`);
+  const req = await waitNewPending('inject', beforeEmpty);
+  const prompt = String(req.payload?.text || '');
+  assert(prompt.startsWith('【需求草稿 · 需求目标 · 改写】') && prompt.includes('我认为「需求目标」第 1 条不对。')
+    && prompt.includes('原条目：提供部门的停用功能') && prompt.includes('哪里不对：停用会让历史单据对不上部门')
+    && prompt.includes('2. 部门树默认展开到只展开第 1 层，节点按创建时间排序。'),
+    'the rewrite request quotes the entry, the reason and the rest of the step', { prompt: prompt.slice(0, 420) });
+  const rewriting = await evalJs(`(() => ({
+    text: ${textOf(`${entry} .dr-busy-line`)}, ring: !!document.querySelector(${JSON.stringify(`${entry} .dr-breathe`)}),
+    tag: !!document.querySelector(${JSON.stringify(`${entry} .dr-tag`)}), stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
+  }))()`);
+  assert(rewriting.text.includes('MaiLuo 正在改写第 1 条') && rewriting.ring && !rewriting.tag && rewriting.stop,
+    'while rewriting only this entry turns into a breathing status line', rewriting);
+  await shot('05-rewrite-busy');
+  await completeDiscussion(req, json({ entries: ['删除部门前必须先转移或删除它的全部子部门和员工'], summary: '改写' }));
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entry)})?.classList.contains('dr-st-revise')`), 'the rewrite shows as a comparison');
+  let entries = await entriesDom('goal');
+  assert(entries[0].old === '提供部门的停用功能' && entries[0].next === '删除部门前必须先转移或删除它的全部子部门和员工' && entries[0].tag === 'AI 改写 · 待你确认',
+    'the old text is struck through above MaiLuo\'s new wording', entries[0]);
+  let persisted = await waitDraft((d) => !!d.goal.proposals.e1, 'proposal persisted');
+  assert(persisted.sessions[0].draft.goal.entries[0].parts[0].text === '提供部门的停用功能' && persisted.sessions[0].draft.goal.version === 2
+    && persisted.sessions[0].guide.goal.startsWith('1. 提供部门的停用功能'),
+    'a proposal never changes the entry or the version until it is accepted', persisted.sessions[0].draft.goal);
+  await waitStepCount('goal', '2 条 · 待确认 1');
+  await shot('05-rewrite-compare');
+  // 还原：原文不动，这次改写记为否决。
+  await click(`${entry} [data-act="reject"]`);
+  persisted = await waitDraft((d) => !d.goal.proposals.e1 && d.goal.objections.length === 1, 'rejection persisted');
+  entries = await entriesDom('goal');
+  assert(!entries[0].revising && entries[0].text === '提供部门的停用功能', 'rejecting restores the original sentence', entries[0]);
+  assert(persisted.sessions[0].draft.goal.objections[0].reason === '停用会让历史单据对不上部门'
+    && persisted.sessions[0].draft.goal.objections[0].proposalText === '删除部门前必须先转移或删除它的全部子部门和员工'
+    && persisted.sessions[0].draft.goal.version === 2, 'the rejected wording is remembered as an objection', persisted.sessions[0].draft.goal);
+  // 再说一次不对，这回认可。
+  const second = await startRewrite('goal', 'e1', '还是太绝对');
+  await completeDiscussion(second, json({ entries: ['一般不允许删除部门；确需删除时先转移或删除它的全部子部门和员工'] }));
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entry)})?.classList.contains('dr-st-revise')`), 'second comparison');
+  await click(`${entry} [data-act="accept"]`);
+  persisted = await waitDraft((d) => d.goal.entries[0].parts[0].text === '一般不允许删除部门；确需删除时先转移或删除它的全部子部门和员工', 'accepted rewrite persisted');
+  entries = await entriesDom('goal');
+  assert(!entries[0].revising && entries[0].tag === '已确认' && !entries[0].acts.includes('ok'), 'the accepted wording becomes the entry and counts as confirmed', entries[0]);
+  assert(persisted.sessions[0].draft.goal.version === 3 && persisted.sessions[0].draft.goal.log[0].text === '你指出问题，改写了第 1 条'
+    && persisted.sessions[0].guide.goal.startsWith('1. 一般不允许删除部门'), 'accepting records a version and a revision entry', persisted.sessions[0].draft.goal);
+  await waitFor(async () => (await bodyText()).includes('第 1 条已更新'), 'the toast confirms the update');
+  // 修订记录可展开，最新一版在前。
+  await click('.dr-log summary');
+  await waitFor(() => evalJs(`document.querySelector('.dr-log')?.open === true`), 'the revision log opens');
+  const log = await evalJs(`[...document.querySelectorAll('.dr-log li')].map((li) => li.textContent.replace(/\\s+/g, ' ').trim())`);
+  assert(log.length === 3 && log[0].includes('v3') && log[0].includes('你指出问题，改写了第 1 条') && log[2].includes('v1') && log[2].includes('MaiLuo 起草了'),
+    'the revision log lists every version, newest first', log);
+  // 之后的请求都带着这条否决。
+  const next = await startContinue('goal');
+  const carried = String(next.payload?.text || '');
+  assert(carried.includes('【用户否决过的改写】') && carried.includes('- 需求目标：停用会让历史单据对不上部门（被否决的改写：删除部门前必须先转移或删除它的全部子部门和员工）'),
+    'later requests carry the rejected rewrite so MaiLuo does not propose it again', { carried: carried.slice(-400) });
+  await completeDiscussion(next, json({ entries: [] }));
+  record.notes.push('不对 → comparison → 还原 keeps the original and records an objection; 认可 replaces the entry, bumps the version and logs it.');
+}
+
+async function testContinueDedupes(record) {
+  await resetScenario([makeSession(1, '续写去重')]);
+  await seedStep('goal', ['下单可以叠加优惠券']);
+  const req = await startContinue('goal');
+  await completeDiscussion(req, json({ entries: [
+    '下单可以叠加优惠券！',
+    '库存不足时推荐替代商品', '库存不足时推荐替代商品',
+    '优惠按到期时间从近到远使用',
+  ] }));
+  await waitEntries('goal', 3);
+  const entries = await entriesDom('goal');
+  assert(entries.map((e) => e.text).join('|') === '下单可以叠加优惠券|库存不足时推荐替代商品|优惠按到期时间从近到远使用'
+    && entries.slice(1).every((e) => e.tag === 'AI 新增 · 待确认' && e.acts.includes('ok')),
+    'a continuation drops what the step already says and in-reply repeats, and appends the rest as AI 新增', entries);
+  let persisted = await waitDraft((d) => d.goal.version === 2, 'continuation recorded');
+  assert(persisted.sessions[0].draft.goal.log[0].text === 'MaiLuo 新增了第 2–3 条，待你认可', 'the log names the appended range', persisted.sessions[0].draft.goal.log[0]);
+  await waitStepCount('goal', '3 条 · 待确认 3');
+  await waitFor(async () => (await bodyText()).includes('MaiLuo 新增了 2 条'), 'the toast reports how many were added');
+  await click(`${entrySel('goal', 'e2')} [data-act="ok"]`);
+  persisted = await waitDraft((d) => d.goal.entries[1].confirmed === true, 'entry approved');
+  await waitStepCount('goal', '3 条 · 待确认 2');
+  // 没有要补的：草稿和版本都不动。
+  const again = await startContinue('goal');
+  await completeDiscussion(again, json({ entries: [], summary: '没有要补充的' }));
+  await waitFor(async () => (await bodyText()).includes('这一步 MaiLuo 没有要补充的'), 'the toast says there was nothing to add');
+  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'nothing added');
+  assert(persisted.sessions[0].draft.goal.version === 3 && persisted.sessions[0].draft.goal.log[0].text === '你认可了第 2 条'
+    && !(await evalJs(`document.querySelector('.dr-step[data-step="goal"]').classList.contains('running')`)),
+    'an empty continuation leaves the draft and the version untouched', persisted.sessions[0].draft.goal);
+  // 全是重复也一样。
+  const dup = await startContinue('goal');
+  await completeDiscussion(dup, json({ entries: ['库存不足时推荐替代商品。'] }));
+  await waitFor(async () => (await busyHasCancel()) === false, 'busy clears after a duplicated continuation');
+  persisted = await waitDraft((d) => d.goal.entries.length === 3 && d.goal.version === 3, "duplicates dropped");
+  record.notes.push('Continuation appends only new conclusions as unconfirmed AI entries; empty or repeated replies change nothing.');
+}
+
+async function testOwnEntries(record) {
+  await resetScenario([makeSession(1, '自己写')]);
+  await writeOwn('goal', '第一条\n第二条');
+  let persisted = await waitDraft((d) => d.goal.entries.length === 2, 'two own entries saved');
+  let entries = await entriesDom('goal');
+  assert(entries.map((e) => e.text).join('|') === '第一条|第二条' && entries.every((e) => e.tag === '来自你的回答'),
+    '自己写 turns each line into one of your own entries', entries);
+  assert(persisted.sessions[0].guide.goal === '1. 第一条\n2. 第二条', 'the mirror numbers them', persisted.sessions[0].guide.goal);
+  // 在某一条后面补充。
+  await click(`${entrySel('goal', 'e1')} [data-act="add"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})`), 'the 补充 editor opens');
+  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
+  await typeText('插在第一条之后');
+  await key('Enter');
+  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'supplement saved');
+  entries = await entriesDom('goal');
+  assert(entries.map((e) => [e.id, e.text]).join('|') === 'e1,第一条|e3,插在第一条之后|e2,第二条', 'the supplement lands right after its anchor', entries);
+  assert(persisted.sessions[0].draft.goal.log[0].text === '你补充了第 2 条', 'the log names the added entry', persisted.sessions[0].draft.goal.log[0]);
+  // Esc 收起，不保存。
+  await click(`${entrySel('goal', 'e1')} [data-act="add"]`);
+  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
+  await typeText('不会保存的一条');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})`), 'Esc closes the 补充 editor');
+  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'nothing saved from the canceled editor');
+  // 列表末尾也能补一条。
+  await click('.dr-addbtn');
+  await click('#dr-add');
+  await typeText('最后一条');
+  await click('[data-act="send-add"]');
+  persisted = await waitDraft((d) => d.goal.entries.length === 4, 'trailing supplement saved');
+  assert((await entriesDom('goal')).at(-1).text === '最后一条', 'the trailing supplement goes to the end');
+  // 编辑一条没有方框的条目。
+  await click(`${entrySel('goal', 'e1')} [data-act="edit"]`);
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})?.value === '第一条'`), 'the edit editor opens with the current text');
+  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
+  await selectAll();
+  await typeText('改过的第一条');
+  await key('Enter');
+  persisted = await waitDraft((d) => d.goal.entries[0].parts[0].text === '改过的第一条', 'edit saved');
+  assert(persisted.sessions[0].draft.goal.log[0].text === '你修改了第 1 条', 'the log records the edit', persisted.sessions[0].draft.goal.log[0]);
+  // 编辑后按 Esc：保持已保存的措辞。
+  await click(`${entrySel('goal', 'e1')} [data-act="edit"]`);
+  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
+  await selectAll();
+  await typeText('被放弃的修改');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})`), 'Esc closes the edit editor');
+  assert((await entriesDom('goal'))[0].text === '改过的第一条', 'a canceled edit keeps the saved wording');
+  // 删除可撤销。
+  const versionBefore = (await waitDraft((d) => d.goal.entries.length === 4, 'four entries')).sessions[0].draft.goal.version;
+  await click(`${entrySel('goal', 'e3')} [data-act="delete"]`);
+  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'entry deleted');
+  entries = await entriesDom('goal');
+  assert(entries.map((e) => e.text).join('|') === '改过的第一条|第二条|最后一条' && persisted.sessions[0].draft.goal.log[0].text === '你删除了第 2 条',
+    'deleting removes the entry and logs it', { entries, log: persisted.sessions[0].draft.goal.log[0] });
+  await waitFor(() => evalJs(`!!document.querySelector('.toast-item .toast-action')`), 'the toast offers undo');
+  await click('.toast-item .toast-action');
+  persisted = await waitDraft((d) => d.goal.entries.length === 4, 'undo restores the entry');
+  entries = await entriesDom('goal');
+  assert(entries.map((e) => e.text).join('|') === '改过的第一条|插在第一条之后|第二条|最后一条'
+    && persisted.sessions[0].draft.goal.log[0].text === '你撤销了删除' && persisted.sessions[0].draft.goal.version === versionBefore + 2,
+    'undo puts the entry back where it was and records both versions', entries);
+  // 带方框的条目不能直接编辑，只能走「不对」。
+  await seedStep('flow', [SEED_WITH_SLOT.entries[1]]);
+  const boxed = (await entriesDom('flow'))[0];
+  assert(boxed.acts.includes('wrong') && !boxed.acts.includes('edit') && boxed.acts.includes('delete'), 'a boxed entry offers 不对 but no 编辑', boxed);
+  await shot('05-own-entries');
+}
+
+async function testPendingFilter(record) {
+  await resetScenario([makeSession(1, '只看待确认')]);
+  await seedStep('goal', SEED_WITH_SLOT.entries);
+  await click('[data-filter="open"]');
+  await waitFor(() => evalJs(`document.querySelector('[data-filter="open"]').getAttribute('aria-pressed') === 'true'`), 'the filter switches');
+  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
+  await waitDraft((d) => d.goal.entries[0].confirmed === true, 'entry approved under the filter');
+  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 1`), 'the filter hides the approved entry');
+  let entries = await entriesDom('goal');
+  assert(entries[0].id === 'e2' && entries[0].no === 2, 'a filtered entry keeps its number in the whole step', entries);
+  await confirmSlot('goal', 'e2', 1);
+  await waitFor(() => evalJs(`${textOf('.dr-nopending')}.includes(${JSON.stringify('没有待确认的条目')})`), 'the filter explains when nothing is left');
+  assert(await evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 0`), 'no entry is shown when nothing is pending');
+  await click('[data-filter="all"]');
+  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 2`), '全部 shows the whole draft again');
+  // 有一条改写建议等着的条目也算待确认。
+  const req = await startRewrite('goal', 'e1', '想要一个更明确的说法');
+  await completeDiscussion(req, json({ entries: ['下单时可以叠加使用多张优惠券'] }));
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entrySel('goal', 'e1'))})?.classList.contains('dr-st-revise')`), 'the comparison appears');
+  await waitStepCount('goal', '2 条 · 待确认 1');
+  await click('[data-filter="open"]');
+  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 1`), 'only the entry awaiting a decision remains');
+  await shot('05-pending-filter');
+}
+
+async function testDraftErrorRetry(record) {
+  await resetScenario([makeSession(1, '出错重试')]);
+  const errorState = () => evalJs(`(() => {
+    const el = document.querySelector('.dr-error');
+    return {
+      shown: !!el, title: el?.querySelector('.dr-error-title')?.textContent || '', message: el?.querySelector('.dr-error-msg')?.textContent || '',
+      retryDisabled: el?.querySelector('[data-erract="retry"]')?.disabled, stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
+      flagged: !!document.querySelector('.dr-step.has-error'), empty: !!document.querySelector('.dr-empty'),
+    };
+  })()`);
+  // 模型没有返回可解析的草稿：内容不变，出错条可重试。
+  let req = await startSeed('goal');
+  await completeDiscussion(req, '抱歉，我无法完成这个请求。');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-error')`), 'the error bar appears');
+  let err = await errorState();
+  assert(err.title === 'MaiLuo 起草失败' && err.message.includes('模型没有返回可解析的草稿') && err.message.includes('v0') && err.retryDisabled === false
+    && !err.stop && err.flagged && err.empty, 'an unparsable reply explains itself, leaves the step empty and offers a retry', err);
+  await shot('05-draft-error');
+  await click('.dr-error [data-erract="retry"]');
+  req = await waitNewPending('inject', 0);
+  assert(String(req.payload?.text || '').startsWith('【需求草稿 · 需求目标 · 起草】'), 'retry resends the same kind of request', req.payload?.text?.slice(0, 60));
+  err = await errorState();
+  assert(!err.shown && !err.flagged && err.stop, 'a new request clears the error bar', err);
+  await completeDiscussion(req, json({ entries: ['重试后起草的一条'], summary: '重试' }));
+  await waitEntries('goal', 1);
+  // 传输失败落在出错条上；取消只去掉提示。
+  req = await startContinue('goal');
+  await failDiscussion(req, '等待回复超时');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-error')`), 'the transport error shows on the bar');
+  err = await errorState();
+  assert(err.title === 'MaiLuo 续写失败' && err.message === '等待回复超时' && err.flagged && !err.stop, 'a failed request names the step type and the reason', err);
+  await click('.dr-error [data-erract="cancel"]');
+  await waitFor(() => evalJs(`!document.querySelector('.dr-error') && !document.querySelector('.dr-step.has-error')`), '取消 removes the bar and the flag');
+  let persisted = await waitDraft((d) => d.goal.entries.length === 1, 'draft untouched');
+  assert(persisted.sessions[0].draft.goal.entries[0].parts[0].text === '重试后起草的一条', 'errors never change the draft', persisted.sessions[0].draft.goal);
+  // 改写失败：重试仍带着原来的那一条和原因。
+  const failed = await startRewrite('goal', 'e1', '太笼统');
+  await completeDiscussion(failed, json({ entries: [] }));
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-error')`), 'the rewrite error shows on the bar');
+  err = await errorState();
+  assert(err.title === 'MaiLuo 改写失败' && err.message.includes('第 1 条没有变化'), 'a rewrite that returns nothing says which entry is unchanged', err);
+  await click('.dr-error [data-erract="retry"]');
+  const retried = await waitNewPending('inject', 0);
+  const prompt = String(retried.payload?.text || '');
+  assert(prompt.includes('原条目：重试后起草的一条') && prompt.includes('哪里不对：太笼统'), 'the retry carries the same entry and reason', { prompt: prompt.slice(0, 300) });
+  await completeDiscussion(retried, json({ entries: ['一条更具体的规则：每笔订单最多叠加三张券'] }));
+  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entrySel('goal', 'e1'))})?.classList.contains('dr-st-revise')`), 'the retried rewrite lands as a comparison');
+  persisted = await waitDraft((d) => !!d.goal.proposals.e1 && d.goal.version === 1, 'proposal persisted, version untouched');
+  record.notes.push('Unparsable replies, transport failures and empty rewrites all land on one error bar; retry resends the same request, cancel only hides it.');
 }
 
 async function testGateCoverage(record) {
-  await resetScenario([makeSession(1, '覆盖口径')]);
-  const gate = () => evalJs(`(() => ({
-    pill: String((document.querySelector('.wf-count') || {}).textContent || '').trim(),
-    num: String((document.querySelector('.wb-progress-num') || {}).textContent || '').trim(),
-    blocks: [...document.querySelectorAll('.wb-blocks i')].filter((i) => i.classList.contains('on')).length,
-    digestDisabled: document.querySelector('.wb-digest')?.disabled ?? null,
-    hint: String((document.querySelector('.wb-hint') || {}).textContent || '').trim(),
-    count: String((document.querySelector('.wb-count') || {}).textContent || '').trim(),
-  }))()`);
-  let g = await gate();
-  assert(g.pill === '0/4' && g.num.replace(/\s+/g, ' ').startsWith('0 /') && g.blocks === 0
-    && g.digestDisabled === true && g.hint.includes('还差 4 步'),
-    'an empty requirement must report 0 of 5 covered in every gate', g);
-  // 未失焦的草稿不算覆盖。
-  await typeCurrent('目标草稿未失焦');
-  await sleep(200);
-  g = await gate();
-  assert(g.pill === '0/4' && g.blocks === 0 && g.digestDisabled === true, 'an unsaved draft must not count as covered', g);
-  assert(await evalJs(`document.querySelector('.wb-item[data-node-id="goal:base"]')?.classList.contains('is-filling')`),
-    'drafting marks the node is-filling');
-  await blurActiveEditor();
-  await waitPersisted(data => data.sessions?.[0]?.guide?.goal === '目标草稿未失焦', 'blur saves the goal answer');
-  g = await gate();
-  assert(g.pill === '1/4' && g.blocks === 1 && g.digestDisabled === true && g.hint.includes('还差 3 步'),
-    'a saved answer counts as covered', g);
-  // 只有问答块的步骤同样算覆盖（基础回答留空）。
-  await resetScenario([makeSession(1, '覆盖口径', { guide: { goal: '目标已答', flow: '问题：导出范围？\n回答：当前租户' } })]);
-  g = await gate();
-  assert(g.pill === '2/4' && g.blocks === 2 && g.digestDisabled === true, 'a Q&A-only step counts as covered', g);
-  assert(g.count === '2/5 已答', 'the answered counter follows node answers, not step coverage', g);
-  // 补齐其余三步后「提炼画像」解锁，步进器满格。
-  for (const step of ['exceptions', 'nonfunc']) {
-    await clickNode(step, `${step}:base`);
-    await typeCurrent(`${step} 覆盖回答`);
-    await key('Enter', ['control']);
-    await waitPersisted(data => data.sessions?.[0]?.guide?.[step] === `${step} 覆盖回答`, `${step} covered`);
-  }
-  g = await gate();
-  assert(g.pill === '4/4' && g.blocks === 4 && g.digestDisabled === false && g.hint.includes('全部步骤已覆盖'),
-    'covering all five steps must unlock 提炼画像 and fill every gate', g);
+  await resetScenario([makeSession(1, '两道门禁')]);
+  let g = await readGates();
+  assert(g.pill === '0/4' && g.segs === 0 && g.digestDisabled === true && g.dbDisabled === true && g.hint.includes('4 个步骤都定稿后解锁'),
+    'an empty requirement locks both the database design and the profile', g);
+  await writeOwn('goal', '目标已定');
+  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '1. 目标已定', 'goal saved');
+  g = await readGates();
+  assert(g.pill === '1/4' && g.segs === 1 && g.dbDisabled === true && g.hint.includes('「主流程场景」「异常与边界」「非功能约束」还没有草稿'),
+    'one drafted step is reported everywhere and the missing steps are named', g);
+  // 其余三步：主流程由 MaiLuo 起草（还没认可），另外两步自己写。
+  await seedStep('flow', ['在部门树上新增、修改、删除部门']);
+  await writeOwn('exceptions', '有子部门或员工时不能删除');
+  await writeOwn('nonfunc', '下单接口 P95 在 300ms 以内');
+  await waitPersisted((data) => ['flow', 'exceptions', 'nonfunc'].every((k) => data.sessions?.[0]?.draft?.[k]?.entries?.length > 0), 'all four steps drafted');
+  g = await readGates();
+  assert(g.pill === '4/4' && g.segs === 4 && g.num.replace(/\s+/g, ' ') === '4 / 4 步' && g.dbDisabled === false,
+    'four drafted steps open the database design gate even though one entry is unconfirmed', g);
+  assert(g.digestDisabled === true && g.hint.includes('还有 1 条等你确认'), '提炼画像 still waits for the unconfirmed entry', g);
+  await openStep('flow');
+  await click(`${entrySel('flow', 'e1')} [data-act="ok"]`);
+  await waitDraft((d) => d.flow.entries[0].confirmed === true, 'flow entry approved');
+  await waitFor(() => digestEnabled(), 'digest unlocks once every step is finalized');
+  g = await readGates();
+  assert(g.badge === '已全部定稿' && g.hint.includes('四步草稿已全部定稿'), 'the hint and the button agree with the gate', g);
+  // 新出现一个方框，门禁重新关上。
+  const req = await startContinue('goal');
+  await completeDiscussion(req, json({ entries: [{ parts: ['优惠按 ', { question: '按什么顺序用券？', value: '到期时间从近到远', options: ['到期时间从近到远', '面额从大到小'] }, ' 使用'] }] }));
+  await waitEntries('goal', 2);
+  g = await readGates();
+  assert(g.digestDisabled === true && g.dbDisabled === false && g.hint.includes('还有 1 条等你确认'),
+    'an open box closes the profile gate again but leaves the database design open', g);
   await shot('05-gate-coverage');
 }
 
-async function testHistoricalQuestionAnswers(record) {
-  const goal = '支持导出配置\n\n问题：导出范围？\n回答：当前租户\n包含子组织';
-  await resetScenario([makeSession(1, '历史问答可重答', { guide: { goal } })]);
-  const point = questionSelector('导出范围？');
-  assert(await currentBaseAnswer() === '支持导出配置', 'base answer must exclude structured question blocks');
-  // 历史多行问答：选中节点后是只读回看，不是输入框。
-  await clickQuestionNode('goal', '导出范围？');
-  assert(await evalJs(`document.querySelector(${JSON.stringify(point + ' .wb-read')})?.textContent === ${JSON.stringify('当前租户\n包含子组织')} && !document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})`),
-    'historical multiline answer must be read-only without a main reply');
-  await clickNode('goal', 'goal:base');
-  await typeCurrent('撤销基础修改'); await key('Escape');
-  assert(await currentBaseAnswer() === '支持导出配置', 'Esc restores confirmed base answer');
-  await editBaseAnswer(); await selectAll(); await typeText('支持按权限导出配置'); await key('Enter', ['control']);
-  const baseSaved = await waitPersisted(data => data.sessions?.[0]?.guide?.goal?.startsWith('支持按权限导出配置') && data.sessions?.[0]?.guideTextDrafts?.goal === undefined, 'base Ctrl+Enter saves and clears draft');
-  assert(baseSaved.sessions[0].guide.goal.endsWith('回答：当前租户\n包含子组织'), 'base edits must preserve structured answers');
-  const confirmed = baseSaved.sessions[0].guide.goal;
-  // Ctrl+Enter 会跳到下一个未答（主流程基础节点）；修订历史问答要重新在树里选中它。
-  await clickQuestionNode('goal', '导出范围？');
-  await editCardQuestion(point); await selectAll(); await typeText('用户修订：仅导出当前组织');
-  const draft = await waitPersisted(data => data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围']?.value === '用户修订：仅导出当前组织', 'manual historical draft persisted');
-  assert(draft.sessions[0].guide.goal === confirmed, 'drafting a question revision must not confirm it', { confirmed });
-  assert(draft.sessions[0].guideStep === 0 && String(await currentSelectedNodeId()).startsWith('goal:'),
-    'editing a question must not navigate away from its step');
-  await rpc.call('reload', {}, 30000);
-  await waitRenderer(); await shimConfirm(); await waitTerminalReady();
-  await waitFor(() => evalJs(`document.querySelector('.wb-item[data-node-id="goal:q:导出范围"]')?.classList.contains('is-filling')`),
-    'refresh restores the manual draft on the tree node');
-  await clickQuestionNode('goal', '导出范围？');
-  // 手工修订草稿刷新后直接回到输入框（新工作台不再经过「只读答案再点击」一步）。
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})?.value === '用户修订：仅导出当前组织'`),
-    'refresh restores manual draft into the editor');
-  await editCardQuestion(point);
-  assert(await evalJs(`document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})?.value === '用户修订：仅导出当前组织'`), 'click keeps the restored manual draft in the editor');
-  await key('Escape');
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(point + ' .wb-read')})?.textContent === ${JSON.stringify('当前租户\n包含子组织')}`), 'Esc restores full historical answer');
-  await editCardQuestion(point); await selectAll(); await typeText('用户修订：仅导出当前组织'); await key('Enter', ['control']);
-  const updated = await waitPersisted(data => data.sessions?.[0]?.guide?.goal?.includes('回答：用户修订：仅导出当前组织'), 'Ctrl+Enter saves historical edit');
-  assert(!updated.sessions[0].guide.goal.includes('包含子组织') && updated.sessions[0].guide.goal.split('问题：导出范围？').length === 2, 'save replaces full multiline answer without duplicate question');
-  await clickQuestionNode('goal', '导出范围？');
-  await editCardQuestion(point); await selectAll(); await typeText('失焦确认的答案');
-  await blurActiveEditor();
-  const blurred = await waitPersisted(data => data.sessions?.[0]?.guide?.goal?.includes('回答：失焦确认的答案'), 'blur saves historical edit');
-  const request = await reaskCardQuestion(point);
-  assert(String(request.payload?.text || '').includes('已确认答案：失焦确认的答案') && String(await currentSelectedNodeId()).startsWith('goal:'),
-    're-answer includes the confirmed answer without navigating');
-  await editCardQuestion(point); await selectAll(); await typeText('等待时的新修改');
-  await completeDiscussion(request, '重新生成的新建议');
-  const candidate = await waitPersisted(data => data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围']?.candidate === '重新生成的新建议', 'historical candidate persisted');
-  assert(candidate.sessions[0].guide.goal === blurred.sessions[0].guide.goal, 'AI output must not confirm itself');
-  assert(await evalJs(`document.querySelector(${JSON.stringify(point + ' textarea.wb-area')})?.value === '等待时的新修改' && !document.querySelector(${JSON.stringify(point + ' .qa-suggestion')})`), 'AI must preserve the active manual editor');
-  await key('Escape');
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(point + ' .qa-suggestion p')})?.textContent === '重新生成的新建议'`), 'Esc reveals separate AI suggestion');
-  await click(`${point} .qa-suggestion-actions button`, { text: '保留原答案' });
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(point + ' .qa-suggestion')})`), 'keep removes candidate');
-  const kept = await waitPersisted(data => data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围']?.candidate === undefined, 'keep persisted');
-  assert(kept.sessions[0].guide.goal === blurred.sessions[0].guide.goal, 'keep preserves confirmed historical answer');
-  const retry = await reaskCardQuestion(point);
-  await completeDiscussion(retry, '仅导出当前组织，不含子组织');
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(point + ' .qa-suggestion p')})?.textContent === '仅导出当前组织，不含子组织'`), 'candidate ready for explicit adopt');
-  await shot('05c-history-question-candidate');
-  await click(`${point} .qa-suggestion-actions button`, { text: '采用' });
-  const adopted = await waitPersisted(data => data.sessions?.[0]?.guide?.goal?.includes('回答：仅导出当前组织，不含子组织') && data.sessions?.[0]?.questionDrafts?.goal?.['q:导出范围']?.candidate === undefined, 'explicit adopt confirms historical AI answer');
-  assert(adopted.sessions[0].guide.goal.startsWith('支持按权限导出配置') && adopted.sessions[0].guide.goal.split('问题：导出范围？').length === 2, 'adopt preserves base text and one question block');
-  await shot('05d-history-question-confirmed');
+async function testDraftDarkNarrowLong(record) {
+  const long = '当前组织与已授权的子组织可以导出扫描仪配置，导出前按权限、脱敏与审计规则逐项校验，任何一项不满足都整单拒绝并写明原因；'.repeat(6);
+  await resetScenario([makeSession(1, '长条目')]);
   try {
-    // 长答案在窄窗口/暗色下的工作台编辑器里不得溢出。
-    await editCardQuestion(point); await selectAll();
-    await typeText('长答案：当前组织与已授权的子组织可以导出。\n' + '权限、脱敏与审计规则均需确认；'.repeat(30));
-    await blurActiveEditor();
+    await seedStep('goal', [
+      long,
+      { parts: ['导出范围默认为 ', { question: '默认导出哪个范围？', why: '范围决定数据量，也决定导出耗时', value: '当前组织', options: [{ label: '当前组织', desc: '数据量最小' }, { label: '当前组织及子组织', desc: '数据量大，导出慢' }] }, '，可在导出前调整。'] },
+      { parts: [long.slice(0, 120), { question: '导出文件保留多久？', value: '7 天', options: [{ label: '7 天', desc: '够下载，不长期占空间' }, { label: '30 天', desc: '方便回查，占空间多' }] }, '后自动清理END'] },
+    ]);
+    await shot('05-long-entries-light');
     await evalJs(`document.documentElement.dataset.theme = 'dark'`);
     await rpc.call('resize-window', { width: 1000, height: 720 });
-    await clickQuestionNode('goal', '导出范围？');
+    const entry = entrySel('goal', 'e2');
+    await click(`${entry} .dr-slot[data-index="1"]`);
+    await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} .dr-pop`)})`), 'the popover opens in the narrow window');
     const layout = await evalJs(`(() => {
-      const item = document.querySelector(${JSON.stringify(point)});
-      const answer = item.querySelector('.wb-read').getBoundingClientRect();
-      const actions = item.querySelector('.wb-read-actions').getBoundingClientRect();
-      const node = document.querySelector('.wb-node').getBoundingClientRect();
-      return { width: item.clientWidth, scrollWidth: item.scrollWidth, answerLeft: answer.left,
-        answerRight: answer.right, actionsRight: actions.right, left: node.left, right: node.right };
+      const pane = document.querySelector('.dr-col');
+      const entries = [...pane.querySelectorAll('.dr-entry')];
+      const pop = pane.querySelector('.dr-pop');
+      const rect = (el) => { const b = el.getBoundingClientRect(); return { left: Math.round(b.left), right: Math.round(b.right), top: Math.round(b.top), bottom: Math.round(b.bottom) }; };
+      const small = ['.dr-tag', '.dr-act', '.dr-step-count', '.dr-hint', '.dr-count', '.dr-prog-label', '.dr-log summary', '.dr-busy-line', '.dr-slot', '.dr-opt-desc', '.dr-sug', '.dr-error-msg']
+        .map((sel) => { const el = document.querySelector(sel); return el ? [sel, parseFloat(getComputedStyle(el).fontSize)] : null; }).filter(Boolean);
+      const first = entries[0];
+      const meta = first.querySelector('.dr-meta').getBoundingClientRect();
+      const text = first.querySelector('.dr-text').getBoundingClientRect();
+      return {
+        inner: window.innerWidth, docScroll: document.documentElement.scrollWidth,
+        paneOverflow: pane.scrollWidth - pane.clientWidth,
+        entryOverflow: entries.map((el) => el.scrollWidth - el.clientWidth),
+        pop: rect(pop), sideRight: rect(document.querySelector('.dr-side')).right,
+        scroller: rect(pane.querySelector('.dr-scroll')), under: rect(entries[2].querySelector('.dr-stmain')),
+        metaBelowText: meta.top >= text.bottom - 1,
+        small,
+      };
     })()`);
-    assert(layout.scrollWidth <= layout.width + 1 && layout.answerLeft >= layout.left && layout.answerRight <= layout.right + 1 && layout.actionsRight <= layout.right + 1, 'long answers and actions fit the narrow workbench editor', layout);
-    await shot('05e-history-question-dark-narrow');
+    assert(layout.docScroll <= layout.inner + 1 && layout.paneOverflow <= 1 && layout.entryOverflow.every((v) => v <= 1),
+      'long entries must not overflow the narrow window', layout);
+    assert(layout.pop.left >= layout.sideRight && layout.pop.right <= layout.inner + 1, 'the popover stays inside the right column', layout);
+    assert(layout.pop.top >= layout.scroller.top - 1 && layout.pop.bottom <= layout.scroller.bottom + 1,
+      'the popover is fully visible inside the scroll area', layout);
+    assert(layout.pop.left <= layout.under.left + 1 && layout.pop.right >= layout.under.right - 1,
+      'in a narrow column the popover covers the sentence underneath instead of leaving its line ends showing', layout);
+    assert(layout.metaBelowText, 'in a narrow column the tag and actions drop below the sentence', layout);
+    assert(layout.small.every(([, size]) => size >= 12), 'no text in the draft is smaller than 12px', layout.small);
+    await shot('05-dark-narrow-long');
+
+    // 最后一条上的方框：浮层开在列表末尾，下面的空间不够，要自动滚进可视区。
+    // 这里直接在页面里触发点击：夹具的 click 会先把目标滚到滚动区中间，就把这个场景滚没了。
+    await key('Escape');
+    await waitFor(() => evalJs(`!document.querySelector('.dr-pop')`), 'Escape closes the popover');
+    const last = entrySel('goal', 'e3');
+    await evalJs(`(() => {
+      const sc = document.querySelector('.dr-scroll');
+      sc.scrollTop = sc.scrollHeight;
+      window.__scrollBefore = sc.scrollTop;
+      document.querySelector(${JSON.stringify(`${last} .dr-slot[data-index="1"]`)}).click();
+    })()`);
+    await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${last} .dr-pop`)})`), 'the popover opens on the last entry');
+    const low = await evalJs(`(() => {
+      const sc = document.querySelector('.dr-scroll');
+      const pop = document.querySelector('.dr-pop').getBoundingClientRect(), v = sc.getBoundingClientRect();
+      return { top: Math.round(pop.top), bottom: Math.round(pop.bottom), viewTop: Math.round(v.top), viewBottom: Math.round(v.bottom),
+        before: Math.round(window.__scrollBefore), scrollTop: Math.round(sc.scrollTop),
+        // 自动滚之前浮层底边的位置：现在的位置加上滚过的距离
+        cutBy: Math.round(pop.bottom + sc.scrollTop - window.__scrollBefore - v.bottom) };
+    })()`);
+    // cutBy > 0：不自动滚的话浮层会露出滚动区底边这么多。
+    assert(low.cutBy > 0 && low.scrollTop > low.before && low.top >= low.viewTop - 1 && low.bottom <= low.viewBottom + 1,
+      'a box on the last entry scrolls the popover fully into view', low);
+    await shot('05-dark-narrow-popover-last');
   } finally {
     await evalJs(`document.documentElement.dataset.theme = 'light'`);
     await rpc.call('resize-window', { width: 1320, height: 860 });
   }
-  record.notes.push('Historical manual drafts survive refresh; Esc/Ctrl+Enter/blur, tree re-answer, concurrent edits and explicit keep/adopt covered.');
 }
 
-async function testFinalStepDiscussionAndDigest(record) {
-  // 提炼画像要四步全部覆盖才解锁：先预置前三步，最后一步在 UI 里作答。
-  await resetScenario([makeSession(1, '末步讨论', { guide: { goal: '目标已定', flow: '流程已定', exceptions: '异常已定' } })]);
-  await clickCardByTitle('非功能约束');
-  await waitFor(async () => (await activeTitle()).includes('非功能约束'), 'selecting the final step node moves the editor');
-  await typeCurrent('最终非功能回答');
-  const beforeInject = (await pendingRequests('inject')).length;
-  const beforeAnalyze = (await pendingRequests('analyze')).length;
-
-  await clickSubmit();
-  await sleep(500);
-  const injects = await pendingRequests('inject');
-  const analyzes = await pendingRequests('analyze');
-  assert(injects.length === beforeInject + 1, 'final step text should be submitted as a discussion request', { injects: injects.length, analyzes: analyzes.length });
-  assert(analyzes.length === beforeAnalyze, 'the final step submit must NOT trigger the digest analysis', { injects: injects.length, analyzes: analyzes.length });
-  const req = injects[injects.length - 1];
-  const prompt = String(req.payload?.text || '');
-  assert(prompt.includes('最终非功能回答'), 'discussion prompt did not include the final step answer', { prompt });
-  assert(!String(req.payload?.stage || '').includes('digest'), 'discussion request must not be tagged digest', req.payload);
-  await completeDiscussion(req, '理解：已收到最后的非功能约束');
-  await waitFeedback('已收到最后的非功能约束');
-
-  const analyzeBeforeDigest = (await pendingRequests('analyze')).length;
+async function testFinalStepAndDigest(record) {
+  // 提炼画像要四步全部定稿：先预置前三步，最后一步在界面里自己写。
+  await resetScenario([makeSession(1, '末步定稿', { guide: { goal: '目标已定', flow: '流程已定', exceptions: '异常已定' } })]);
+  assert(!(await digestEnabled()), 'three steps out of four must not unlock 提炼画像');
+  await writeOwn('nonfunc', '最终非功能回答');
+  await waitPersisted((data) => data.sessions?.[0]?.guide?.nonfunc === '1. 最终非功能回答', 'final step saved');
+  await sleep(450);
+  assert((await pendingRequests('analyze')).length === 0, 'finishing the last step must not start the digest by itself');
+  await waitFor(() => digestEnabled(), 'digest unlocks once the fourth step is finalized');
+  const analyzeBefore = (await pendingRequests('analyze')).length;
   await clickDigest();
-  const digestReq = await waitNewPending('analyze', analyzeBeforeDigest);
-  assert(digestReq.stage === 'digest', 'digest button should start a digest analysis request', digestReq);
-  assert(digestReq.requestIdProvided === true, 'analysis request should carry an explicit requestId from the renderer', digestReq);
+  const digestReq = await waitNewPending('analyze', analyzeBefore);
+  assert(digestReq.stage === 'digest' && digestReq.requestIdProvided === true, 'the digest button starts a digest analysis with its own requestId', digestReq);
+  const notes = String(digestReq.payload?.context?.notes || '');
+  assert(notes.includes('【非功能约束】1. 最终非功能回答') && notes.includes('【需求目标】1. 目标已定'), 'the digest prompt carries all four steps', { notes: notes.slice(0, 300) });
+  await shot('07-digest-busy');
   await completeAnalysis(digestReq, {
     goal: '目标X', background: '背景X', scope: '范围X', constraints: '约束X',
     acceptance: ['验收X'], openQuestions: ['问题X'],
   });
-  await waitFor(() => evalJs(`!!document.querySelector('.wb-fixed .wb-item[data-node-id="profile"]')`), 'digest profile renders as a tree node');
-  await click('.wb-fixed .wb-item[data-node-id="profile"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`), 'digest adds the profile to the left column');
+  await openProfile();
   await waitFor(async () => (await bodyText()).includes('目标X'), 'digest profile rendered');
+  assert((await bodyText()).includes('验收X') && (await bodyText()).includes('问题X'), 'acceptance criteria and open questions render in the profile');
   await shot('07-final-discussion-and-digest');
 }
 
 async function testDuplicateClickBusyCancel(record) {
   await resetScenario([makeSession(1, '重复点击')]);
-  await typeCurrent('重复点击问题的回答');
-  const before = (await pendingRequests('inject')).length;
-  await clickSubmit();
+  let before = (await pendingRequests('inject')).length;
+  await click('.dr-empty button[data-act="draft"]');
   await sleep(60);
-  await clickSubmit();
-  await sleep(700);
-  const injects = await pendingRequests('inject');
-  assert(injects.length === before + 1, 'rapid duplicate submit should send exactly one discussion request', { count: injects.length - before });
-  const hasCancel = await busyHasCancel();
-  assert(hasCancel, 'a cancel control should appear in .wb-stepbar while the discussion request is busy');
-  await editBaseAnswer();
-  const textareaLocked = await evalJs(`(() => { const t = document.querySelector('.wb-node .qa-base textarea.wb-area'); return !!t && (t.disabled || t.readOnly); })()`);
-  assert(!textareaLocked, 'waiting for AI should not prevent editing the next draft');
-  const askLocked = await evalJs(`document.querySelector('.wb-stepbar .wb-ask')?.disabled`);
-  assert(askLocked, 'AI 提问 must remain disabled until this request finishes or is canceled');
-  const persisted = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '重复点击问题的回答', 'draft persisted during discussion');
-  assert(persisted.sessions[0].status === 'idle' && !persisted.sessions[0].runningRequestId,
-    'in-flight operations are transient and must not survive a reload', persisted.sessions[0]);
-  await typeCurrent('等待期间填写的下一步草稿');
-  await shot('08a-discussion-busy');
+  await click('.dr-empty button[data-act="draft"]').catch(() => {});
+  await sleep(500);
+  assert((await pendingRequests('inject')).length === before + 1, 'a rapid double click on the draft button sends exactly one request', { before, after: (await pendingRequests('inject')).length });
+  assert(await busyHasCancel(), 'the stop control appears while waiting');
+  const persisted = await waitPersisted((data) => data.sessions?.[0]?.status === 'idle' && !data.sessions?.[0]?.runningRequestId && data.sessions?.[0]?.draft?.goal?.entries?.length === 0,
+    'an in-flight draft request is never persisted as running');
+  assert(!('runningDraft' in persisted.sessions[0]) && !('draftFailure' in persisted.sessions[0]), 'transient draft state stays out of the saved session', Object.keys(persisted.sessions[0]));
+  await shot('08a-seed-busy');
   await clickBusyCancel();
-  await sleep(450);
+  await waitFor(async () => !(await busyHasCancel()), 'stop clears the waiting state');
   const state = await getState();
   const cancels = state.calls.filter((c) => c.channel === 'terminal:cancel');
-  assert(cancels.length >= 1, 'cancel in .wb-stepbar should call terminal:cancel', { calls: state.calls.slice(-10) });
-  const persisted2 = await readMockSessions();
-  assert(!persisted2.sessions[0].runningRequestId, 'runningRequestId should clear after cancel', persisted2.sessions[0]);
-  await editBaseAnswer();
-  const lockedNow = await evalJs(`(() => { const t = document.querySelector('.wb-node .qa-base textarea.wb-area'); return !!t && (t.disabled || t.readOnly); })()`);
-  assert(!lockedNow, 'textarea should be editable again after cancel');
-  await shot('08-duplicate-busy-cancel');
+  assert(cancels.length >= 1, 'stop must call terminal:cancel', { calls: state.calls.slice(-10) });
+  assert(await evalJs(`!!document.querySelector('.dr-empty') && !document.querySelector('.dr-error') && !document.querySelector('.dr-step.has-error')`),
+    'stopping brings the empty step back and is not an error');
+  const afterCancel = await waitPersisted((data) => !data.sessions?.[0]?.runningRequestId && data.sessions?.[0]?.draft?.goal?.entries?.length === 0, 'nothing lands after stop');
+  assert(afterCancel.sessions[0].guide.goal === '', 'a stopped request leaves the step empty', afterCancel.sessions[0].guide);
+  // 续写同样防重复；等待中条目仍在，末尾是呼吸灯加骨架。
+  await seedStep('goal', ['已经起草的一条']);
+  before = (await pendingRequests('inject')).length;
+  await click(CONTINUE_BUTTON);
+  await sleep(60);
+  await click(CONTINUE_BUTTON).catch(() => {});
+  await sleep(500);
+  assert((await pendingRequests('inject')).length === before + 1, 'a rapid double click on the continuation button sends exactly one request');
+  const busy = await evalJs(`(() => ({
+    entries: document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length,
+    skeletons: document.querySelectorAll('.dr-busy .sk-line').length, stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
+  }))()`);
+  assert(busy.entries === 1 && busy.skeletons === 2 && busy.stop, 'while continuing the entries stay and a skeleton waits at the end', busy);
+  await shot('08b-continue-busy');
+  await clickBusyCancel();
+  await waitFor(async () => !(await busyHasCancel()), 'stop clears the continuation');
+  const kept = await waitDraft((d) => d.goal.entries.length === 1, 'the drafted entry survives the stop');
+  assert(kept.sessions[0].draft.goal.version === 1 && !kept.sessions[0].claudeError, 'stopping changes nothing', kept.sessions[0]);
 }
 
 async function testWorkflowRunningMotion(record) {
@@ -1587,8 +1536,8 @@ async function testWorkflowRunningMotion(record) {
     await resetScenario([makeSession(1, '等待动效')]);
     const idle = await sample('idle', 250);
     assert(idle.every(f => f.text === '1' && f.name === 'none'), 'idle step must keep its number without a breathing light');
-    await typeCurrent('确认等待时灯光缓缓亮起、暗下，文字静止');
-    await clickSubmit();
+    // 让 MaiLuo 起草第一步：等待期间流程条上的「需求讨论」亮起呼吸灯。
+    await click('.dr-empty button[data-act="draft"]');
     await waitNewPending('inject', 0);
     await waitFor(() => evalJs(`document.querySelector('.wf-step.running .wf-num')?.textContent.trim() === '…'`), 'running ellipsis');
     for (const [theme, preference] of [['light', 'no-preference'], ['dark', 'no-preference'], ['dark', 'reduce']]) {
@@ -1611,7 +1560,7 @@ async function testWorkflowRunningMotion(record) {
       assert(frames.every(f => f.name === 'wfBreathe' && f.ring === 'none' && f.text === '…' &&
         f.center === 'none' && f.centerOpacity === '1' && f.after === 'none' &&
         Math.abs(f.x - first.x) < 0.1 && Math.abs(f.y - first.y) < 0.1 && f.w === first.w && f.h === first.h),
-      'breathing must change light only, never rotate, scale, fade the text or shift the layout', detail);
+        'breathing must change light only, never rotate, scale, fade the text or shift the layout', detail);
       assert(frames.every(f => f.shadow !== 'none'), 'breathing light must include a soft outer glow');
       if (preference === 'no-preference') {
         for (const [phase, condition] of [['bright', '> 0.95'], ['dim', '< 0.20']]) {
@@ -1620,8 +1569,23 @@ async function testWorkflowRunningMotion(record) {
         }
       }
     }
+    // 左栏正在起草的那一步用同一款呼吸灯：只变亮度，序号不动。
+    const side = await evalJs(`new Promise(resolve => {
+      const badge = document.querySelector('.dr-step.running .dr-stepno');
+      const rect0 = badge.getBoundingClientRect();
+      const seen = { min: 1, max: 0, same: true, text: badge.textContent.trim(), name: getComputedStyle(badge, '::before').animationName };
+      const start = performance.now();
+      (function tick(now) {
+        const r = badge.getBoundingClientRect();
+        const o = Number(getComputedStyle(badge, '::before').opacity);
+        seen.min = Math.min(seen.min, o); seen.max = Math.max(seen.max, o);
+        seen.same = seen.same && Math.abs(r.x - rect0.x) < 0.1 && Math.abs(r.y - rect0.y) < 0.1 && r.width === rect0.width && badge.textContent.trim() === seen.text;
+        if (now - start < 1600) requestAnimationFrame(tick); else resolve(seen);
+      })(performance.now());
+    })`);
+    assert(side.name === 'wfBreathe' && side.same && side.text === '1', 'the step being drafted shows the same breathing ring around its number without moving it', side);
     await clickBusyCancel();
-    await waitFor(() => evalJs(`!document.querySelector('.wf-step.running')`), 'cancel removes the running state');
+    await waitFor(() => evalJs(`!document.querySelector('.wf-step.running') && !document.querySelector('.dr-step.running')`), 'cancel removes the running state');
     const canceled = await sample('canceled', 250);
     assert(canceled.every(f => f.name === 'none' && f.currentTime === null && f.text === '1' && f.shadow === 'none'),
       'cancel must stop the breathing light and restore the number without residual glow');
@@ -1632,57 +1596,47 @@ async function testWorkflowRunningMotion(record) {
 }
 
 async function testStaleCrossSessionDiscussion(record) {
-  // 提炼画像要四步覆盖：预置 B 之外的三步，让第一步讨论完成后 digest 可用。
   const a = makeSession(1, '会话A', { guide: { flow: '流程A', exceptions: '异常A', nonfunc: '约束A' } });
   const b = makeSession(2, '会话B');
   await resetScenario([a, b]);
-  await typeCurrent('会话A的回答');
-  await clickSubmit();
-  const completed = await waitNewPending('inject', 0);
-  await completeDiscussion(completed, '仅A可见的已完成回复');
-  await waitFeedback('仅A可见的已完成回复');
-  await waitFor(() => digestEnabled(), 'first discussion completed');
-
-  // A already has a durable reply. A second, unfinished request is canceled by switching.
-  await clickSubmit();
-  const canceled = await waitNewPending('inject', 0);
-  assert(canceled.sessionId === a.claudeId, 'discussion request was not bound to session A', { canceled });
-  await blurActiveEditor();
+  await seedStep('goal', ['仅A可见的草稿条目']);
+  // A 已经有了一条落盘的草稿；第二个没完成的请求会因切换需求而取消。
+  const canceled = await startContinue('goal');
+  assert(canceled.sessionId === a.claudeId, 'the draft request must be bound to session A', { canceled });
   await click('.req-card', { text: '会话B' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('会话B'), 'switch to session B');
   const cancellation = (await getState()).calls.find((c) => c.channel === 'terminal:cancel' && c.payload.requestId === canceled.requestId);
   assert(cancellation, 'switching must cancel the exact pending request');
   await rpc.call('event', { event: {
     type: 'discussion', sessionId: a.claudeId, requestId: canceled.requestId,
-    ok: true, text: '取消后的迟到回复',
+    ok: true, text: json({ entries: ['取消后的迟到条目'] }),
   } });
   await sleep(400);
   const bText = await bodyText();
-  assert(!bText.includes('仅A可见的已完成回复') && !bText.includes('取消后的迟到回复'), 'session A replies must not render in B');
+  assert(!bText.includes('仅A可见的草稿条目') && !bText.includes('取消后的迟到条目'), 'session A entries must not render in B');
   const persistedB = await readMockSessions();
   const sb = persistedB.sessions.find((x) => x.id === 2);
-  assert(String(sb.guide?.goal || '') === '' && !sb.replies?.goal, 'session A result must not mutate B', sb);
-
+  assert(sb.draft.goal.entries.length === 0 && sb.guide.goal === '', 'session A result must not mutate B', sb.draft.goal);
   await click('.req-card', { text: '会话A' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('会话A'), 'switch back to session A');
-  await clickNode('goal', 'goal:base');
-  await waitFeedback('仅A可见的已完成回复');
-  assert(!(await bodyText()).includes('取消后的迟到回复'), 'late canceled reply must not replace A’s completed reply');
-  await waitPersisted((data) => data.sessions.find((x) => x.id === 1)?.replies?.goal?.text === '仅A可见的已完成回复', 'completed reply persisted');
+  await waitEntries('goal', 1);
+  assert(!(await bodyText()).includes('取消后的迟到条目'), 'a late canceled reply must not be appended to A');
+  const persistedA = await waitPersisted((data) => data.sessions.find((x) => x.id === 1)?.draft?.goal?.entries?.length === 1, 'A keeps its landed entry');
+  assert(persistedA.sessions.find((x) => x.id === 1).draft.goal.entries[0].parts[0].text === '仅A可见的草稿条目', 'the completed entry is what stays', persistedA.sessions[0].draft.goal);
   await rpc.call('reload', {}, 30000);
   await waitRenderer();
   await shimConfirm();
-  await clickNode('goal', 'goal:base');
-  await waitFeedback('仅A可见的已完成回复');
-  assert(!(await bodyText()).includes('取消后的迟到回复'), 'canceled reply must stay discarded after reload');
+  await waitEntries('goal', 1);
+  assert(!(await bodyText()).includes('取消后的迟到条目'), 'the canceled reply must stay discarded after a reload');
   await shot('09-stale-cross-session-discussion');
 }
 
 async function testStaleCrossSessionAnalysis(record) {
-  // 提炼画像要四步覆盖：两个会话都预置全部回答。
+  // 提炼画像要四步定稿：两个会话都预置全部步骤。
   const a = makeSession(1, '分析会话A', { guide: { goal: '目标A', flow: '流程A', exceptions: '异常A', nonfunc: '约束A' } });
   const b = makeSession(2, '分析会话B', { guide: { goal: '目标B', flow: '流程B', exceptions: '异常B', nonfunc: '约束B' } });
   await resetScenario([a, b]);
+  await waitFor(() => digestEnabled(), 'digest available for session A');
   await clickDigest();
   const req = await waitNewPending('analyze', 0);
   assert(req.sessionId === a.claudeId && req.stage === 'digest', 'digest analysis should be bound to session A', { req });
@@ -1696,14 +1650,15 @@ async function testStaleCrossSessionAnalysis(record) {
   assert(!(await bodyText()).includes('已取消的A端目标'), 'stale analysis result must not render in B');
   await click('.req-card', { text: '分析会话A' });
   await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('分析会话A'), 'switch back to analysis A');
-  assert(!(await bodyText()).includes('已取消的A端目标'), 'canceled analysis must not mutate its original session either');
+  assert(!(await bodyText()).includes('已取消的A端目标') && !(await evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`)),
+    'a canceled analysis must not mutate its original session either');
   await waitFor(() => digestEnabled(), 'digest is retryable');
   await clickDigest();
   const fresh = await waitNewPending('analyze', 0);
   assert(fresh.requestId !== req.requestId, 'retry must get a new identity');
   await completeAnalysis(fresh, { goal: 'A端新目标', background: '', scope: '', constraints: '', acceptance: [], openQuestions: ['A端新问题'] });
-  await waitFor(() => evalJs(`!!document.querySelector('.wb-fixed .wb-item[data-node-id="profile"]')`), 'profile node appears after the retry');
-  await click('.wb-fixed .wb-item[data-node-id="profile"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`), 'the profile appears after the retry');
+  await openProfile();
   await waitFor(async () => (await bodyText()).includes('A端新目标'), 'new analysis completed');
   assert((await bodyText()).includes('A端新问题'), 'new analysis open question was not rendered');
   await shot('10-stale-cross-session-analysis');
@@ -1711,34 +1666,31 @@ async function testStaleCrossSessionAnalysis(record) {
 
 async function testDigestEmptyArraysClear(record) {
   await resetScenario([makeSession(1, '画像清空', { guide: { goal: '目标0', flow: '流程0', exceptions: '异常0', nonfunc: '约束0' } })]);
-  const before1 = (await pendingRequests('analyze')).length;
+  let before = (await pendingRequests('analyze')).length;
   await clickDigest();
-  const req1 = await waitNewPending('analyze', before1);
+  const req1 = await waitNewPending('analyze', before);
   await completeAnalysis(req1, {
     goal: 'G1', background: 'B1', scope: 'S1', constraints: 'C1',
     acceptance: ['旧验收项'], openQuestions: ['旧问题项'],
   });
-  await waitFor(() => evalJs(`!!document.querySelector('.wb-fixed .wb-item[data-node-id="profile"]')`), 'profile node appears');
-  await click('.wb-fixed .wb-item[data-node-id="profile"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`), 'profile appears');
+  await openProfile();
   await waitFor(async () => (await bodyText()).includes('旧问题项'), 'old unresolved question rendered');
-  assert(await evalJs(`!!document.querySelector('.wb-sub-title.oq')`), 'the unresolved-questions block renders before the empty digest');
+  assert(await evalJs(`!!document.querySelector('.dr-sub-title.oq')`), 'the unresolved-questions block renders before the empty digest');
   await waitFor(() => digestEnabled(), 'digest idle again');
-
-  const before2 = (await pendingRequests('analyze')).length;
+  before = (await pendingRequests('analyze')).length;
   await clickDigest();
-  const req2 = await waitNewPending('analyze', before2);
+  const req2 = await waitNewPending('analyze', before);
   await completeAnalysis(req2, {
     goal: 'G2', background: 'B2', scope: 'S2', constraints: 'C2',
     acceptance: [], openQuestions: [],
   });
-  await click('.wb-fixed .wb-item[data-node-id="profile"]');
   await waitFor(async () => (await bodyText()).includes('G2'), 'second digest applied');
   await sleep(350);
   const text = await bodyText();
   assert(!text.includes('旧问题项'), 'an empty openQuestions array from digest should clear the old unresolved questions');
   assert(!text.includes('旧验收项'), 'an empty acceptance array from digest should clear the old acceptance list');
-  const hasOqBlock = await evalJs(`!!document.querySelector('.wb-sub-title.oq')`);
-  assert(!hasOqBlock, 'the unresolved-questions block should disappear after an empty digest result');
+  assert(!(await evalJs(`!!document.querySelector('.dr-sub-title.oq')`)), 'the unresolved-questions block should disappear after an empty digest result');
   await shot('11-digest-clears-arrays');
 }
 
@@ -2108,17 +2060,42 @@ async function testSidebarPhysicalCollapse(record) {
 
 async function testPersistenceReloadDrafts(record) {
   await resetScenario([makeSession(1, '草稿持久化')]);
-  // 新工作台在「切换节点/视图」时先提交正在编辑的内容，所以先写备注、最后写基础草稿：
-  // 这样刷新前基础草稿保持未确认状态。
+  await seedStep('goal', [
+    '建设懒加载的树形部门管理，支持多级子部门',
+    { parts: ['部门树默认展开到 ', { question: '默认展开几层？', value: '第 1 层', options: ['只展开第 1 层', '展开到第 2 层'] }, '，节点按创建时间排序。'] },
+  ]);
+  // 这个槽位没有建议项：没选之前「确定」不可用，选了一项才能确定。
+  const pop = `${entrySel('goal', 'e2')} .dr-pop`;
+  await click(`${entrySel('goal', 'e2')} .dr-slot[data-index="1"]`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(pop)})`), 'the slot popover opens');
+  const unchosen = await evalJs(`(() => {
+    const el = document.querySelector(${JSON.stringify(pop)});
+    return { checked: !!el.querySelector('input[type="radio"]:checked'), confirmDisabled: el.querySelector('[data-popact="confirm"]')?.disabled };
+  })()`);
+  assert(unchosen.checked === false && unchosen.confirmDisabled === true, 'without a suggestion nothing is pre-selected and 确定 stays disabled', unchosen);
+  await click(`${pop} .dr-opt`, { text: '只展开第 1 层' });
+  assert(await evalJs(`document.querySelector(${JSON.stringify(`${pop} [data-popact="confirm"]`)})?.disabled === false`), 'picking an option enables 确定');
+  await click(`${pop} [data-popact="confirm"]`);
+  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
+  await waitDraft((d) => d.goal.entries[0].confirmed === true && d.goal.entries[1].parts[1].slot.answer === '只展开第 1 层', 'approval and slot answer saved');
+  await click('.dr-addbtn');
+  await click('#dr-add');
+  await typeText('自己补的一条');
+  await click('[data-act="send-add"]');
+  await waitDraft((d) => d.goal.entries.length === 3, 'own entry saved');
+  // 一条改写建议挂着不处理，刷新后应原样回来。
+  const req = await startRewrite('goal', 'e1', '想要更具体的说法');
+  await completeDiscussion(req, json({ entries: ['建设懒加载的树形部门管理，最多支持十级子部门'] }));
+  await waitDraft((d) => !!d.goal.proposals.e1, 'proposal saved');
+  await writeOwn('flow', '另一步的一条');
   await openNotes();
-  await click('.wb-notes textarea');
+  await click('.dr-notes textarea.dr-area');
   await typeText('备注草稿-持久化');
-  const notesSaved = await waitPersisted(data => data.sessions?.[0]?.notes === '备注草稿-持久化', 'notes draft persisted');
-  await clickNode('goal', 'goal:base');
-  await typeCurrent('未提交草稿-持久化');
-  const persisted = await waitPersisted(data => data.sessions?.[0]?.guideTextDrafts?.goal === '未提交草稿-持久化' && data.sessions?.[0]?.notes === '备注草稿-持久化', 'base and notes drafts persisted before reload');
-  const before = persisted.sessions[0];
-  assert(before.guide.goal === '' && notesSaved.sessions[0].guide.goal === '', 'base draft must remain unconfirmed before reload', before);
+  const beforeReload = await waitPersisted((data) => data.sessions?.[0]?.notes === '备注草稿-持久化' && data.sessions?.[0]?.draft?.flow?.entries?.length === 1, 'notes and the other step saved');
+  await openStep('goal');
+  await waitPersisted((data) => data.sessions?.[0]?.guideStep === 0, 'back on the first step');
+  const snapshot = beforeReload.sessions[0].draft.goal;
+  assert(snapshot.version === 4 && snapshot.log.length === 4, 'four revisions before the reload', { version: snapshot.version, log: snapshot.log });
   await shot('15-before-reload');
 
   const startsBefore = (await getState()).calls.filter((c) => c.channel === 'terminal:start').length;
@@ -2126,101 +2103,91 @@ async function testPersistenceReloadDrafts(record) {
   await waitRenderer();
   await shimConfirm();
   await waitTerminalReady();
-  // 刷新后回到节点视图且不抢焦点：未确认草稿原样回到输入框。
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.wb-node .qa-base textarea.wb-area') || {}).value || ''`)).includes('未提交草稿-持久化'), 'draft restored after reload');
-  const restored = {
-    answer: String(await evalJs(`(document.querySelector('.wb-node .qa-base textarea.wb-area') || {}).value || ''`)),
-    title: String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)),
-  };
-  assert(restored.title.includes('草稿持久化'), 'active requirement was not restored after reload', restored);
-  // 切到备注视图（按新语义这会先把基础草稿提交保存），核对备注也随刷新恢复。
-  await click('.wb-fixed .wb-item[data-node-id="notes"]');
-  restored.notes = String(await evalJs(`(document.querySelector('.wb-notes textarea') || {}).value || ''`));
-  assert(restored.notes === '备注草稿-持久化', 'notes draft was not restored after reload', restored);
+  assert(!(await busyHasCancel()), 'reload must not restore an in-flight request');
+  await waitEntries('goal', 3);
+  const restored = await entriesDom('goal');
+  assert(restored[0].revising && restored[0].next === '建设懒加载的树形部门管理，最多支持十级子部门', 'the pending rewrite comparison comes back', restored[0]);
+  assert(restored[1].slots.length === 0 && restored[1].text === '部门树默认展开到只展开第 1 层，节点按创建时间排序。' && restored[1].tag === '已确认',
+    'a confirmed box reads as its answer after the reload', restored[1]);
+  assert(restored[2].text === '自己补的一条' && restored[2].tag === '来自你的回答', 'own entries keep their origin', restored[2]);
+  const after = await waitDraft((d) => d.goal.version === snapshot.version && d.flow.entries.length === 1, 'draft persisted across the reload');
+  assert(after.sessions[0].draft.goal.proposals.e1?.parts?.[0]?.text === snapshot.proposals.e1.parts[0].text
+    && after.sessions[0].draft.goal.log.length === 4 && after.sessions[0].guideStep === 0 && after.sessions[0].notes === '备注草稿-持久化',
+    'entries, the proposal, the revision log, the selected step and the notes all survive a reload', after.sessions[0]);
   const startsAfter = (await getState()).calls.filter((c) => c.channel === 'terminal:start').length;
   assert(startsAfter > startsBefore, 'terminal should restart after a renderer reload', { startsBefore, startsAfter });
-  // 回到基础节点：草稿已被视图切换提交为正式回答；再改一版但不提交，Esc 必须还原到已保存值。
-  await clickNode('goal', 'goal:base');
-  assert(await evalJs(`(document.querySelector('.wb-node .qa-base .wb-read:not(.wb-read-empty)') || {}).textContent === '未提交草稿-持久化'`),
-    'the draft committed by the notes switch must show as the saved answer');
-  await editBaseAnswer('goal');
-  await selectAll();
-  await typeText('二次修改未提交');
-  await waitPersisted(data => data.sessions?.[0]?.guideTextDrafts?.goal === '二次修改未提交', 'second draft persisted');
-  await key('Escape');
-  await waitPersisted(data => data.sessions?.[0]?.guideTextDrafts?.goal === undefined && data.sessions?.[0]?.guide?.goal === '未提交草稿-持久化', 'Esc clears the new draft without confirming it');
-  assert(await currentBaseAnswer() === '未提交草稿-持久化', 'Esc must restore the last saved base answer');
-  record.notes.push(`restored=${JSON.stringify(restored)}`);
+  // 回来的改写建议仍然可以处理。
+  await click(`${entrySel('goal', 'e1')} [data-act="accept"]`);
+  await waitDraft((d) => d.goal.entries[0].parts[0].text === '建设懒加载的树形部门管理，最多支持十级子部门', 'the restored proposal can still be accepted');
+  await openNotes();
+  assert(String(await evalJs(`(document.querySelector('.dr-notes textarea.dr-area') || {}).value || ''`)) === '备注草稿-持久化', 'notes were restored after reload');
   await shot('16-after-reload');
 }
 
 async function testKeyboardNavigation(record) {
   await resetScenario([makeSession(1, '键盘导航')]);
-  // 大纲树的步骤头和节点都是原生 button：天然可聚焦，键盘激活即原生 click。
+  await seedStep('goal', SEED_WITH_SLOT.entries);
+  // 左栏的步骤、句子里的方框、条目上的操作都是原生 button：可聚焦，键盘激活即原生 click。
   const info = await evalJs(`(() => {
-    const head = document.querySelector('.wb-step[data-step="flow"] .wb-step-head');
-    const item = document.querySelector('.wb-item[data-node-id="goal:base"]');
-    return {
-      head: head ? { tag: head.tagName, tabIndex: head.tabIndex, role: head.getAttribute('role'),
-        expanded: head.getAttribute('aria-expanded') } : null,
-      item: item ? { tag: item.tagName, tabIndex: item.tabIndex, role: item.getAttribute('role') } : null,
-    };
+    const pick = (el) => el ? { tag: el.tagName, tabIndex: el.tabIndex, role: el.getAttribute('role') } : null;
+    const step = document.querySelector('.dr-step[data-step="flow"]');
+    const slot = document.querySelector(${JSON.stringify(entrySel('goal', 'e2') + ' .dr-slot')});
+    const act = document.querySelector(${JSON.stringify(entrySel('goal', 'e1') + ' .dr-act[data-act="wrong"]')});
+    return { step: pick(step), slot: pick(slot), popup: slot?.getAttribute('aria-haspopup'), act: pick(act) };
   })()`);
-  assert(info?.head && info?.item, 'the workbench tree must expose step heads and nodes', info);
-  assert(info.head.tag === 'BUTTON' && info.head.tabIndex >= 0 && info.head.role === null,
-    'step heads must be focusable native buttons without a fake button role', info.head);
-  assert(info.item.tag === 'BUTTON' && info.item.tabIndex >= 0 && info.item.role === null,
-    'tree nodes must be focusable native buttons without a fake button role', info.item);
-  // 注：fixture 的 sendInputEvent 合成键不会触发 Enter 的 keydown 激活（旧时间线的
-  // Enter 依赖应用自己的 @keydown 处理器）；Space 的 keyup 激活是同一套原生
+  assert(info.step?.tag === 'BUTTON' && info.step.tabIndex >= 0 && info.step.role === null, 'steps must be focusable native buttons', info.step);
+  assert(info.slot?.tag === 'BUTTON' && info.slot.tabIndex >= 0 && info.slot.role === null && info.popup === 'dialog', 'boxes must be focusable native buttons that announce a dialog', info.slot);
+  assert(info.act?.tag === 'BUTTON' && info.act.tabIndex >= 0, 'entry actions must be focusable native buttons', info.act);
+  // 注：fixture 的 sendInputEvent 合成键不会触发 Enter 的 keydown 激活；Space 的 keyup 激活走原生
   // button 点击路径，用它在真实键盘事件里验证「焦点 + 激活」语义。
-  await evalJs(`document.querySelector('.wb-step[data-step="flow"] .wb-step-head').focus()`);
+  await evalJs(`document.querySelector('.dr-step[data-step="flow"]').focus()`);
   await key('Space');
-  await waitFor(() => evalJs(`document.querySelector('.wb-step[data-step="flow"]').classList.contains('open')
-    && !!document.querySelector('.wb-item[data-node-id="flow:base"]')`), 'Space on the step head opens its nodes', 4000);
-  // 激活节点：编辑器切到该节点，guideStep 持久化。
-  await evalJs(`document.querySelector('.wb-item[data-node-id="flow:base"]').focus()`);
+  await waitFor(() => evalJs(`document.querySelector('.dr-step[data-step="flow"]').getAttribute('aria-current') === 'true' && !!document.querySelector('.dr-col[data-step="flow"]')`),
+    'Space on a step selects it', 4000);
+  let persisted = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 1, 'keyboard selection persists guideStep');
+  assert(persisted.sessions[0].guideStep === 1, 'selecting a step must move guideStep to it', persisted.sessions[0]);
+  await evalJs(`document.querySelector('.dr-step[data-step="goal"]').focus()`);
   await key('Space');
-  await waitFor(() => evalJs(`document.querySelector('.wb-item[data-node-id="flow:base"]').classList.contains('active')
-    && !!document.querySelector('.wb-stepbar-name')`), 'Space on a tree node selects it', 4000);
-  await waitFor(async () => (await activeTitle()).includes('主流程场景'), 'the editor follows the keyboard-selected node');
-  const advanced = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 1, 'keyboard selection persists guideStep');
-  assert(advanced.sessions[0].guideStep === 1, 'selecting a node must move guideStep to its step', advanced);
-  // 激活未开始的目标节点：选中态回到 goal，编辑器显示该节点的空状态。
-  await evalJs(`document.querySelector('.wb-item[data-node-id="goal:base"]').focus()`);
+  await waitFor(() => evalJs(`document.querySelector('.dr-step[data-step="goal"]').getAttribute('aria-current') === 'true' && !!document.querySelector('.dr-col[data-step="goal"]')`),
+    'Space moves back to the first step', 4000);
+  persisted = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 0, 'keyboard selection moves guideStep back');
+  assert(persisted.sessions[0].guideStep === 0, 'selecting the first step must move guideStep back to 0', persisted.sessions[0]);
+  const entry = entrySel('goal', 'e2');
+  await evalJs(`document.querySelector(${JSON.stringify(`${entry} .dr-slot[data-index="1"]`)}).focus()`);
   await key('Space');
-  await waitFor(() => evalJs(`document.querySelector('.wb-item[data-node-id="goal:base"]').classList.contains('active')
-    && (document.querySelector('.wb-stepbar-name') || {}).textContent === '需求目标'
-    && !!document.querySelector('.wb-node .wb-empty')`), 'Space selects the never-started node and shows its empty hint', 4000);
-  const back = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 0, 'keyboard selection moves guideStep back');
-  assert(back.sessions[0].guideStep === 0, 'selecting the goal node must move guideStep back to 0', back);
-  record.notes.push(`head=${JSON.stringify(info.head)} item=${JSON.stringify(info.item)}; activation via Space keyup (Enter keydown activation cannot be synthesized by sendInputEvent)`);
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} .dr-pop`)}) && document.querySelector(${JSON.stringify(`${entry} .dr-slot`)}).getAttribute('aria-expanded') === 'true'`),
+    'Space on a box opens its popover', 4000);
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${entry} .dr-pop`)})`), 'Escape closes the popover');
+  const wrong = entrySel('goal', 'e1') + ' [data-act="wrong"]';
+  await evalJs(`document.querySelector(${JSON.stringify(wrong)}).focus()`);
+  await key('Space');
+  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(entrySel('goal', 'e1') + ' textarea.dr-ta')})`), 'Space on 不对 opens the inline editor', 4000);
+  record.notes.push(`step=${JSON.stringify(info.step)} slot=${JSON.stringify(info.slot)}; activation via Space keyup (Enter keydown activation cannot be synthesized by sendInputEvent)`);
   await shot('17-keyboard-navigation');
 }
 
 async function testRequestIdProtocol(record) {
-  // 提炼画像要四步覆盖：预置其余三步，协议校验完成后 digest 可用。
+  // 提炼画像要四步定稿：预置其余三步，协议校验完成后认可起草的条目即可提炼。
   await resetScenario([makeSession(1, '请求协议', { guide: { flow: '流程P', exceptions: '异常P', nonfunc: '约束P' } })]);
-  await typeCurrent('协议测试回答');
-  const beforeInject = (await pendingRequests('inject')).length;
-  await clickSubmit();
-  const req = await waitNewPending('inject', beforeInject);
+  const req = await startSeed('goal');
   assert(req.requestIdProvided === true, 'terminal:inject payload should include an explicit requestId from the renderer', req);
   assert(isUuid(req.payload?.requestId), 'inject requestId should be a UUID', req.payload);
   assert(req.sessionId === (await readMockSessions()).sessions[0].claudeId, 'inject requestId must be paired with the active sessionId', req);
-  await waitFor(() => busyHasCancel(), 'discussion busy with cancel available');
+  await waitFor(() => busyHasCancel(), 'discussion busy with stop available');
   const wrongId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   await rpc.call('event', { event: {
     type: 'discussion', sessionId: req.sessionId, requestId: wrongId,
-    ok: true, text: '错误请求 ID 的回复不应显示',
+    ok: true, text: json({ entries: ['错误请求 ID 的回复不应显示'] }),
   } });
   await sleep(150);
   assert(await busyHasCancel(), 'a wrong request ID must not release the real request busy state');
   assert(!(await bodyText()).includes('错误请求 ID 的回复不应显示'), 'wrong-ID result was rendered');
-  const persisted = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '协议测试回答', 'protocol draft persisted');
-  assert(!persisted.sessions[0].runningRequestId && persisted.sessions[0].status === 'idle', 'running request IDs must not be persisted');
-  await completeDiscussion(req, '协议回复');
-  await waitFeedback('协议回复');
+  const persisted = await waitPersisted((data) => data.sessions?.[0]?.status === 'idle' && !data.sessions?.[0]?.runningRequestId, 'in-flight request is not persisted');
+  await completeDiscussion(req, json({ entries: ['协议回复的条目'], summary: '协议' }));
+  await waitEntries('goal', 1);
+  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
+  await waitDraft((d) => d.goal.entries[0].confirmed === true, 'seeded entry approved');
   await waitFor(() => digestEnabled(), 'matching discussion result releases busy state');
   const res = await rpc.call('complete', {
     kind: 'discussion', requestId: 'not-the-pending-id', text: 'wrong id should not complete',
@@ -2242,14 +2209,12 @@ async function testRequestIdProtocol(record) {
 }
 
 async function testReloadDuringPendingDiscussion(record) {
-  const draft = '刷新时保留这份需求草稿';
-  // 提炼画像要四步覆盖：预置其余三步，重试完成后 digest 可用。
-  await resetScenario([makeSession(1, '发送中刷新', { guide: { flow: '流程R', exceptions: '异常R', nonfunc: '约束R' } })]);
-  await typeCurrent(draft);
-  await clickSubmit();
-  const old = await waitNewPending('inject', 0);
+  const own = '刷新时保留这份需求草稿';
+  // 提炼画像要四步定稿：预置其余三步。
+  await resetScenario([makeSession(1, '发送中刷新', { guide: { goal: own, flow: '流程R', exceptions: '异常R', nonfunc: '约束R' } })]);
+  await waitEntries('goal', 1);
+  const old = await startContinue('goal');
   await waitFor(() => busyHasCancel(), 'discussion pending before reload');
-  await waitPersisted(data => data.sessions?.[0]?.guide?.goal === draft, 'pending discussion draft saved');
   await shot('19-pending-before-reload');
 
   await rpc.call('reload', {}, 30000);
@@ -2257,32 +2222,30 @@ async function testReloadDuringPendingDiscussion(record) {
   await shimConfirm();
   await waitTerminalReady();
   assert(!(await busyHasCancel()), 'reload must not restore an ownerless running state');
-  const saved = await readMockSessions();
-  assert(saved.sessions?.[0]?.guide?.goal === draft, 'reload lost the submitted draft', saved);
-  await clickNode('goal', 'goal:base');
-  assert(await currentBaseAnswer() === draft, 'submitted answer was not restored in the base answer preview');
-
-  const beforeRetry = (await getState()).calls.filter(c => c.channel === 'terminal:inject').length;
-  await clickSubmit();
-  await waitFor(async () => (await getState()).calls.filter(c => c.channel === 'terminal:inject').length > beforeRetry, 'retry reaches terminal after reload');
-  const next = (await pendingRequests('inject')).find(p => p.requestId !== old.requestId);
+  await waitEntries('goal', 1);
+  assert((await entriesDom('goal'))[0].text === own, 'the drafted entry was restored after reload');
+  const beforeRetry = (await getState()).calls.filter((c) => c.channel === 'terminal:inject').length;
+  await click(CONTINUE_BUTTON);
+  await waitFor(async () => (await getState()).calls.filter((c) => c.channel === 'terminal:inject').length > beforeRetry, 'retry reaches terminal after reload');
+  const next = (await pendingRequests('inject')).find((p) => p.requestId !== old.requestId);
   assert(next, 'reload left the old request occupying the terminal; retry was not accepted', await getState());
   assert(isUuid(next.requestId) && next.requestId !== old.requestId, 'retry must use a new UUID', next);
   const state = await getState();
-  const oldEntry = state.pending.find(p => p.requestId === old.requestId);
+  const oldEntry = state.pending.find((p) => p.requestId === old.requestId);
   assert(oldEntry?.done && oldEntry?.cancelled, 'the ownerless request must be canceled, not completed as success', oldEntry);
-  assert(state.calls.some(c => c.channel === 'terminal:cancel' && c.payload?.sessionId === old.sessionId && c.payload?.requestId === old.requestId), 'recovery must cancel only the exact old request');
-  assert(!state.calls.some(c => c.channel === 'terminal:stop'), 'renderer reload must not kill the native terminal');
-  assert(state.emitted.filter(e => e.requestId === old.requestId).every(e => !e.ok), 'old request unexpectedly completed with success');
+  assert(state.calls.some((c) => c.channel === 'terminal:cancel' && c.payload?.sessionId === old.sessionId && c.payload?.requestId === old.requestId), 'recovery must cancel only the exact old request');
+  assert(!state.calls.some((c) => c.channel === 'terminal:stop'), 'renderer reload must not kill the native terminal');
+  assert(state.emitted.filter((e) => e.requestId === old.requestId).every((e) => !e.ok), 'old request unexpectedly completed with success');
   await rpc.call('event', { event: {
     type: 'discussion', sessionId: old.sessionId, requestId: old.requestId,
-    ok: true, text: '刷新前请求的迟到回复不应显示',
+    ok: true, text: json({ entries: ['刷新前请求的迟到条目不应显示'] }),
   } });
   assert(await busyHasCancel(), 'late old reply must not release the retry');
-  assert(!(await bodyText()).includes('刷新前请求的迟到回复不应显示'), 'late old reply contaminated the timeline');
-  await completeDiscussion(next, '刷新后重新提交成功');
-  await waitFeedback('刷新后重新提交成功');
-  await waitFor(() => digestEnabled(), 'retry completion releases busy state');
+  assert(!(await bodyText()).includes('刷新前请求的迟到条目不应显示'), 'late old reply contaminated the draft');
+  await completeDiscussion(next, json({ entries: ['刷新后续写成功的一条'], summary: '刷新后' }));
+  await waitEntries('goal', 2);
+  const final = await waitDraft((d) => d.goal.entries.length === 2, 'retry result persisted');
+  assert(final.sessions[0].draft.goal.entries[1].parts[0].text === '刷新后续写成功的一条', 'only the new request lands', final.sessions[0].draft.goal);
   record.notes.push(`old request ${old.requestId} canceled; new request ${next.requestId} accepted and completed; same PTY reused`);
   await shot('20-reloaded-discussion-retry');
 }
@@ -2342,7 +2305,7 @@ async function testDbDesignTab() {
   assert(locked.disabled && /locked/.test(locked.cls), 'dbDesign step is locked before the discussion completes', locked);
   const clickInfo = await click('.wf-step', { text: '数据库表设计' });
   await sleep(200);
-  assert(await evalJs(`!!document.querySelector('.wb')`), 'locked step must not leave the discussion tab');
+  assert(await evalJs(`!!document.querySelector('.dr')`), 'locked step must not leave the discussion tab');
   assert(!clickInfo.hit || true, 'native disabled swallows the click; store-level guard is covered by unit tests');
 
   // 1. 阶段流程条出现第二步；补齐讨论后解锁，空状态，头部主按钮引导生成
@@ -2418,7 +2381,7 @@ async function testDbDesignTab() {
 
   // 6. 返回讨论不丢失设计；再次进入直接看到结果
   await click('.gate-actions .btn-ghost', { text: '返回讨论' });
-  await waitFor(() => evalJs(`!!document.querySelector('.wb')`), 'back on the discussion tab');
+  await waitFor(() => evalJs(`!!document.querySelector('.dr')`), 'back on the discussion tab');
   await click('.wf-step', { text: '数据库表设计' });
   await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-result')`), 'returning to the tab shows the existing design');
   await shot('17-db-design-final');
@@ -2433,17 +2396,18 @@ const tests = [
   ['02-requirement-crud', testRequirementCrud],
   ['03-draft-progress-label', testDraftProgressLabel],
   ['04-out-of-order-step', testOutOfOrderStep],
-  ['05-workbench-navigation', testWorkbenchNavigation],
-  ['05-historical-question-answers', testHistoricalQuestionAnswers],
   ['05-empty-step-stays', testEmptyStepStays],
   ['05-empty-step-hint', testEmptyStepHint],
-  ['05-workbench-node-nav', testWorkbenchNodeNav],
-  ['05-workbench-shortcuts', testWorkbenchShortcuts],
-  ['05-workbench-delete-node', testWorkbenchDeleteNode],
-  ['05-workbench-autofill', testWorkbenchAutoFill],
-  ['05-workbench-quick-answers', testWorkbenchQuickAnswers],  ['05-workbench-no-duplicate-questions', testWorkbenchNoDuplicateQuestions],
+  ['05-empty-step-ai-draft', testEmptyStepAiDraft],
+  ['05-slot-popover', testSlotPopover],
+  ['05-rewrite-accept-reject', testRewriteAcceptReject],
+  ['05-continue-dedupes', testContinueDedupes],
+  ['05-own-entries', testOwnEntries],
+  ['05-pending-filter', testPendingFilter],
+  ['05-draft-error-retry', testDraftErrorRetry],
   ['05-gate-coverage', testGateCoverage],
-  ['06-final-step-discussion-and-digest', testFinalStepDiscussionAndDigest],
+  ['05-draft-dark-narrow-long', testDraftDarkNarrowLong],
+  ['06-final-step-discussion-and-digest', testFinalStepAndDigest],
   ['07-duplicate-click-busy-cancel', testDuplicateClickBusyCancel],
   ['07-workflow-running-motion', testWorkflowRunningMotion],
   ['08-stale-cross-session-discussion', testStaleCrossSessionDiscussion],
@@ -2471,7 +2435,14 @@ async function main() {
   log(`build stale=${build.stale} output=${build.outputMtime} source=${build.newestSourceMtime}`);
   await rpc.start();
   log(`fixture ready electron=${rpc.versions?.electron || '?'} chrome=${rpc.versions?.chrome || '?'}`);
-  for (const [name, fn] of tests) await runTest(name, fn);
+  for (const [name, fn] of tests) {
+    if (rpc.wedged) {
+      results.push({ name, status: 'skip', reason: 'fixture stopped responding', screenshots: [] });
+      log(`TEST skip: ${name} (fixture stopped responding)`);
+      continue;
+    }
+    await runTest(name, fn);
+  }
 }
 
 let shuttingDown = false;

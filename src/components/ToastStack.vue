@@ -33,15 +33,19 @@ function inferType(text) {
   return 'info';
 }
 
-function push(text) {
+function push(text, ms = 0, action = null) {
   const id = ++seq;
   const type = inferType(text);
-  items.value.push({ id, text, type, action: S.toastAction || null });
+  // 成功类提示自带 ✓ 图标，去掉文案开头重复的「✓ 」，避免视觉上出现「✓ ✓」
+  const display = type === 'success' ? String(text).replace(/^✓\s*/, '') : text;
+  items.value.push({ id, text: display, type, action: action || null });
   if (items.value.length > 4) {
     const dropped = items.value.shift();
     if (dropped) clear(dropped.id);
   }
-  arm(id, type === 'error' ? 6000 : 3200);
+  // 尊重调用方传入的更长停留时间（如删除撤销 6s、静默提示 9s），错误至少 6s、常规至少 3.2s
+  const base = type === 'error' ? 6000 : 3200;
+  arm(id, Math.max(base, Number(ms) || 0));
 }
 function arm(id, ms) {
   clear(id);
@@ -63,8 +67,9 @@ function dismiss(id) {
   if (i >= 0) items.value.splice(i, 1);
 }
 
-watch(() => S.toast, (val, old) => {
-  if (val && val !== old) push(val);
-});
+// 同步监听单调递增的 toastSeq：同 tick 连续多次 showToast（或相同文案）都能逐条入栈，不被批处理合并丢弃。
+watch(() => S.toastSeq, () => {
+  if (S.toast) push(S.toast, S.toastDuration, S.toastAction);
+}, { flush: 'sync' });
 onBeforeUnmount(() => timers.forEach((_timer, id) => clear(id)));
 </script>

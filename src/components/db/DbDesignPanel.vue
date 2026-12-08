@@ -82,10 +82,17 @@ function regenerate() {
   runStage('dbDesign');
 }
 async function onAdjust() {
+  if (S.analyzing) return;
   const text = adjustText.value.trim();
   if (!text) { adjustText.value = ''; return; }
-  await adjustDbDesign(text);
-  adjustText.value = '';
+  const started = await adjustDbDesign(text);
+  // 只有指令真正发出、且期间用户没改写输入框时才清空，避免忙碌或失败时吞掉输入
+  if (started && adjustText.value.trim() === text) adjustText.value = '';
+}
+function onAdjustEnter(event) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  void onAdjust();
 }
 function onDialect(ev) { setDbDialect(ev.target.value); }
 function onSelect(id) { S.dbSelected = id; highlightedRel.value = null; }
@@ -192,7 +199,7 @@ defineExpose({ regenerate, generate });
         </div>
         <div class="db-adjust">
           <span class="db-adjust-icon" aria-hidden="true">✨</span>
-          <input v-model="adjustText" class="db-adjust-input" placeholder="告诉 AI 如何调整设计，例如：给订单表增加退款状态字段，并补充退款单表" aria-label="调整设计指令" @keydown.enter.prevent="onAdjust">
+          <input v-model="adjustText" class="db-adjust-input" placeholder="告诉 AI 如何调整设计，例如：给订单表增加退款状态字段，并补充退款单表" aria-label="调整设计指令" @keydown.enter="onAdjustEnter">
           <button type="button" class="btn-primary" :class="{ 'is-loading': generating }" :disabled="S.analyzing || !adjustText.trim()" title="把指令与当前契约（含手动修改）一并交给 AI，仅应用本次变更（FR-21）" @click="onAdjust">调整设计</button>
         </div>
       </div>

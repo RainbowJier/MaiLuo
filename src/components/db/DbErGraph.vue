@@ -27,7 +27,15 @@ const hoverId = ref(null);
 const fs = ref(false);
 const size = reactive({ W: 900, H: 540 });
 const suppressClick = ref(false);
-let ro = null, saveT = null, drag = null, pendingSave = false, saveKey = null;
+let ro = null, saveT = null, drag = null, pendingSave = false, saveKey = null, hydrating = false;
+
+function flushPendingLayout(sync = false) {
+  clearTimeout(saveT);
+  saveT = null;
+  if (!pendingSave || !saveKey) return;
+  pendingSave = false;
+  saveLayoutQuiet(layout.value, saveKey, { sync });
+}
 
 /* ---------- 布局：读取已保存布局，缺失的表补位；无布局时自动分层排布 ---------- */
 function ensureLayout() {
@@ -47,11 +55,24 @@ function ensureLayout() {
       missing.forEach(t => { base[t.id] = { x: minX, y }; y += autoHeight(t, refFieldSet(props.contract, t.id)) + ER.ROW_GAP; });
     }
   }
-  layout.value = base;
+  // 载入/切换时的水合赋值不是用户拖拽，不触发自动保存，避免卸载或重置时把旧布局写回
+  hydrating = true;
+  try { layout.value = base; }
+  finally { hydrating = false; }
 }
-watch(() => [S.activeId, props.contract], () => { ensureLayout(); requestAnimationFrame(() => fit()); });
-// 防抖自动保存；键在排入时捕获，避免 600ms 内切换会话 / 阶段后把布局写到别的键下
-watch(layout, v => { clearTimeout(saveT); pendingSave = true; saveKey = layoutKey(); saveT = setTimeout(() => { pendingSave = false; saveLayoutQuiet(v, saveKey); }, 600); }, { deep: true });
+watch(() => [S.activeId, props.contract], () => {
+  flushPendingLayout(false);
+  ensureLayout();
+  requestAnimationFrame(() => fit());
+});
+// 防抖自动保存；flush: 'sync' 配合 hydrating 精确区分用户改动与初始化，键在排入时捕获。
+watch(layout, v => {
+  if (hydrating) return;
+  clearTimeout(saveT);
+  pendingSave = true;
+  saveKey = layoutKey();
+  saveT = setTimeout(() => { pendingSave = false; saveT = null; saveLayoutQuiet(v, saveKey); }, 600);
+}, { deep: true, flush: 'sync' });
 
 /* ---------- 节点 / 连线几何 ---------- */
 const nodes = computed(() => props.contract.tables.map(t => {
@@ -126,7 +147,8 @@ function fit() {
   nodes.value.forEach(n => { minX = Math.min(minX, n.x); minY = Math.min(minY, n.y); maxX = Math.max(maxX, n.x + n.w); maxY = Math.max(maxY, n.y + n.h); });
   // 实时测量画布尺寸：全屏切换后容器尺寸在本帧才变化，不能依赖 ResizeObserver 异步回写的 size
   const W = body.value?.clientWidth || size.W || 900, H = body.value?.clientHeight || size.H || 540;
-  const z = +Math.min(1.2, Math.min((W - 60) / (maxX - minX), (H - 60) / (maxY - minY))).toFixed(2);
+  const spanX = Math.max(1, maxX - minX), spanY = Math.max(1, maxY - minY);
+  const z = +clamp(Math.min(Math.max(1, W - 60) / spanX, Math.max(1, H - 60) / spanY), 0.35, 1.2).toFixed(2);
   zoom.value = z;
   pan.value = { x: (W - (maxX - minX) * z) / 2 - minX * z, y: (H - (maxY - minY) * z) / 2 - minY * z };
 }
@@ -218,6 +240,8 @@ function toggleExpand(id) {
 function onBodyDblClick(ev) { if (!ev.target.closest('.er-node, .er-edge')) fit(); }
 function onBackgroundClick(ev) { if (!ev.target.closest('.er-node, .er-edge') && !suppressClick.value) emit('select-rel', null); }
 
+function onBeforeUnload() { flushPendingLayout(true); }
+
 /* ---------- 生命周期 ---------- */
 onMounted(() => {
   ensureLayout();
@@ -231,16 +255,19 @@ onMounted(() => {
   body.value?.addEventListener('wheel', onWheel, { passive: false });
   window.addEventListener('mousemove', onMouseMove);
   window.addEventListener('mouseup', onMouseUp);
+  window.addEventListener('blur', onMouseUp);
   window.addEventListener('keydown', onKeydown);
+  window.addEventListener('beforeunload', onBeforeUnload);
 });
 onBeforeUnmount(() => {
-  clearTimeout(saveT);
-  if (pendingSave) saveLayoutQuiet(layout.value, saveKey);   // 卸载前把未落盘的布局补存
+  flushPendingLayout(false);   // 卸载前把未落盘的用户布局补存（saveLayoutQuiet 会忽略已删/已重置会话）
   ro?.disconnect();
   body.value?.removeEventListener('wheel', onWheel);
   window.removeEventListener('mousemove', onMouseMove);
   window.removeEventListener('mouseup', onMouseUp);
+  window.removeEventListener('blur', onMouseUp);
   window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('beforeunload', onBeforeUnload);
   body.value?.classList.remove('resizing', 'moving', 'panning');
 });
 defineExpose({ fit, zoomBy, resetLayout, toggleFullscreen, zoom, isFullscreen: () => fs.value });

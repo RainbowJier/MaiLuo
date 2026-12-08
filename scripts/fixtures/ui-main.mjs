@@ -128,23 +128,43 @@ ipcMain.handle('config:save', async (_e, cfg) => {
   return true;
 });
 
+let resetting = false;
+
 ipcMain.handle('sessions:load', async () => {
   record('sessions:load', { count: state.sessions?.sessions?.length || 0, activeId: state.sessions?.activeId ?? null });
   return state.sessions;
 });
 ipcMain.handle('sessions:save', async (_e, data) => {
+  if (resetting) return true;
   record('sessions:save', { activeId: data?.activeId ?? null, sessions: data?.sessions || [] });
   state.sessions = data || { sessions: [], activeId: null };
   persistMock();
   return true;
 });
+ipcMain.on('sessions:save-sync', (event, data) => {
+  if (!resetting) {
+    record('sessions:save', { activeId: data?.activeId ?? null, sessions: data?.sessions || [] });
+    state.sessions = data || { sessions: [], activeId: null };
+    persistMock();
+  }
+  event.returnValue = true;
+});
 
 ipcMain.handle('layouts:load', async () => state.layouts);
 ipcMain.handle('layouts:save', async (_e, data) => {
+  if (resetting) return true;
   record('layouts:save', data);
   state.layouts = data || {};
   persistMock();
   return true;
+});
+ipcMain.on('layouts:save-sync', (event, data) => {
+  if (!resetting) {
+    record('layouts:save', data);
+    state.layouts = data || {};
+    persistMock();
+  }
+  event.returnValue = true;
 });
 
 ipcMain.handle('claude:check', async () => ({ ok: true, version: 'mock-claude 0.0.0' }));
@@ -301,10 +321,77 @@ async function mouseClick(point, { button = 'left', dbl = false } = {}) {
   await sleep(80);
 }
 
+/* ------------------------------------------------------------------ */
+/* Screenshot capture with recovery                                    */
+/* ------------------------------------------------------------------ */
+/** 调试用：让接下来 N 次直接截图报「显示表面不可用」，用来演练下面的自恢复阶梯。 */
+let simulatedCaptureLoss = Number(process.env.UI_REGRESSION_SIMULATE_CAPTURE_LOSS || 0);
+/**
+ * 显示表面一旦被系统收掉（窗口长时间不可见、锁屏、显示器休眠），隐藏窗口会一直拿不到画面。
+ * 这时把窗口移到屏幕外「显示」着（showInactive，不抢焦点），让 Chromium 一直有表面可用；
+ * 之后不再隐藏，否则下一次截图又会掉回同一个状态。
+ */
+let offscreenMode = false;
+function ensureOffscreen() {
+  if (offscreenMode || !win || win.isDestroyed()) return;
+  win.setPosition(-32000, -32000);
+  win.showInactive();
+  offscreenMode = true;
+  log('moved the window offscreen and showed it so capture keeps a display surface');
+}
+
+/**
+ * 抓一帧页面。夹具窗口是隐藏的：页面平时不主动出帧，Chromium 偶尔会收掉它的显示表面，
+ * 这之后 `capturePage()` 报 "Current display surface not available for capture" 或干脆不返回。
+ * 遇到时先让页面真实重绘一帧再拍，还不行就把窗口移到屏幕外显示着再拍（并保持显示）。
+ * 不要改用 DevTools 的 `Page.captureScreenshot`：在这台机器上它会把 GPU 进程带崩，
+ * 之后窗口尺寸、动画帧、截图全都不可靠。
+ * @returns {Promise<{ image: Electron.NativeImage, recoveredBy: string | null }>}
+ */
+async function captureFrame() {
+  const wc = win.webContents;
+  const lost = () => new Error('Current display surface not available for capture');
+  const usable = (image) => !!image && !image.isEmpty();
+  // 报错和空图都要落到下一级；正常情况下 capturePage 只要几十毫秒。
+  const shoot = () => wc.capturePage();
+  let lastError = null;
+  let image = null;
+  try {
+    if (simulatedCaptureLoss > 0) { simulatedCaptureLoss -= 1; throw lost(); }
+    image = await shoot();
+  } catch (e) { lastError = e; }
+  if (usable(image)) return { image, recoveredBy: offscreenMode ? 'offscreen-mode' : null };
+  log(`capturePage has no display surface (${lastError?.message}); trying to recover`);
+  const ladders = [
+    ['repaint', async () => {
+      try { wc.invalidate(); } catch { /* 当前版本没有这个方法时只靠下面的重绘 */ }
+      await wc.executeJavaScript(`new Promise((resolve) => {
+        const probe = document.createElement('div');
+        probe.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:.02;background:#000;z-index:2147483647;pointer-events:none';
+        document.body.appendChild(probe);
+        requestAnimationFrame(() => requestAnimationFrame(() => { probe.remove(); resolve(true); }));
+      })`, true);
+      await sleep(220);
+      return shoot();
+    }],
+    ['offscreen-show', async () => {
+      ensureOffscreen();
+      await sleep(350);
+      return shoot();
+    }],
+  ];
+  for (const [name, step] of ladders) {
+    try { image = await step(); } catch (e) { lastError = e; }
+    if (usable(image)) { log(`capture recovered by ${name}`); return { image, recoveredBy: name }; }
+    await sleep(250);
+  }
+  throw lastError || lost();
+}
+
 async function screenshot(name) {
   if (!win || win.isDestroyed()) throw new Error('window gone');
   await sleep(140);
-  const image = await win.webContents.capturePage();
+  const { image, recoveredBy } = await captureFrame();
   if (!image || image.isEmpty()) throw new Error('capturePage returned an empty image');
   const size = image.getSize();
   const png = image.toPNG();
@@ -322,7 +409,7 @@ async function screenshot(name) {
   return {
     file, bytes: stat.size, width: size.width, height: size.height,
     distinctColors: colors.size, nonEmpty: stat.size > 5000 && size.width > 100 && size.height > 100,
-    capturedAt: new Date().toISOString(),
+    recoveredBy, capturedAt: new Date().toISOString(),
   };
 }
 
@@ -553,9 +640,18 @@ async function handle(cmd) {
       if (cmd.sessions) state.sessions = cmd.sessions;
       state.layouts = cmd.layouts || {};
       persistMock();
-      const loaded = waitForLoad();
-      win.webContents.reload();
-      await loaded;
+      // reload 会先触发旧页面的 beforeunload；在 dom-ready 之前忽略旧页面的同步刷盘，避免覆盖新用例预置数据。
+      resetting = true;
+      const clearReset = () => { resetting = false; };
+      win.webContents.once('dom-ready', clearReset);
+      try {
+        const loaded = waitForLoad();
+        win.webContents.reload();
+        await loaded;
+      } finally {
+        win.webContents.removeListener('dom-ready', clearReset);
+        resetting = false;
+      }
       return true;
     }
     case 'shutdown': {

@@ -55,11 +55,13 @@ function startResize(ev) {
     resizing.value = false;
     window.removeEventListener('mousemove', move);
     window.removeEventListener('mouseup', up);
+    window.removeEventListener('blur', up);
     stopDrag = null;
   };
   stopDrag = up;
   window.addEventListener('mousemove', move);
   window.addEventListener('mouseup', up);
+  window.addEventListener('blur', up);
 }
 
 onBeforeUnmount(() => stopDrag?.());

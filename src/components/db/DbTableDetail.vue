@@ -5,9 +5,9 @@
  * 编辑模式：行内修改字段属性与注释、重命名字段（同步索引 / 关联）、增删字段、修改表注释、删除整表。
  * 所有修改经 store 落到当前契约：DDL 即时同步、确认态退回待确认并标记「已手动修改」。
  */
-import { computed, nextTick } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import { tableOf, relationsOf, refFieldSet, buildDdl, DB_STATUS_LABEL, KIND_LABEL } from '../../db-design.js';
-import { S, activeSession, dbDialectOf, updateDbTable, updateDbField, addDbField, removeDbField, removeDbTable, copyText } from '../../store.js';
+import { activeSession, dbDialectOf, updateDbTable, updateDbField, addDbField, removeDbField, removeDbTable, copyText } from '../../store.js';
 
 const props = defineProps({
   contract: { type: Object, required: true },
@@ -17,13 +17,14 @@ const props = defineProps({
 const editing = defineModel('editing', { type: Boolean, default: false });
 const emit = defineEmits(['select', 'select-rel']);
 
+const rootEl = ref(null);
 const table = computed(() => tableOf(props.contract, props.tableId) || props.contract.tables[0] || null);
 const refs = computed(() => (table.value ? refFieldSet(props.contract, table.value.id) : new Set()));
 const rel = computed(() => (table.value ? relationsOf(props.contract, table.value.id) : { outgoing: [], incoming: [] }));
 const dialect = computed(() => dbDialectOf());
 
-function keysOf(f) {
-  return `${f.pk ? '<span class="badge-key pk">PK</span>' : ''}${refs.value.has(f.name) ? '<span class="badge-key ref" title="引用字段（逻辑关联，不建物理外键）">REF</span>' : ''}${f.unique ? '<span class="badge-key uk">UK</span>' : ''}${f.autoIncrement ? '<span class="badge-key ai">AI</span>' : ''}` || '<span class="c-muted">—</span>';
+function hasAnyKey(f) {
+  return !!(f.pk || refs.value.has(f.name) || f.unique || f.autoIncrement);
 }
 const changeMarkOf = fieldName => { const m = props.changes; if (!m || !table.value) return ''; const id = table.value.id; if (m.addedTables.includes(id)) return 'add'; const mod = m.modifiedTables.find(x => x.id === id); if (!mod) return ''; if (fieldName) return mod.addedFields.includes(fieldName) ? 'add' : mod.modifiedFields.some(x => x.name === fieldName) ? 'mod' : ''; return 'mod'; };
 
@@ -35,7 +36,9 @@ async function onAddField() {
   if (!table.value) return;
   addDbField(table.value.id, { name: 'new_field', type: 'VARCHAR(64)', nullable: true, default: '', comment: '' });
   await nextTick();
-  const inp = document.querySelector(`.db-detail input[data-k="name"][value="new_field"]`);
+  // 新增字段一定追加在最后一行（即使重名变成 new_field2 也能准确聚焦）
+  const inputs = rootEl.value?.querySelectorAll('input[data-k="name"]');
+  const inp = inputs?.length ? inputs[inputs.length - 1] : null;
   if (inp) { inp.focus(); inp.select(); }
 }
 function onRemoveField(name) {
@@ -53,7 +56,7 @@ function onCopyDdl() { if (table.value) copyText(buildDdl(props.contract, dialec
 </script>
 
 <template>
-  <div v-if="table" class="card db-detail">
+  <div v-if="table" ref="rootEl" class="card db-detail">
     <div class="db-detail-head">
       <div class="db-detail-title">
         <div class="db-detail-name">
@@ -84,7 +87,9 @@ function onCopyDdl() { if (table.value) copyText(buildDdl(props.contract, dialec
               <td><input class="cell mono" data-k="type" :value="f.type" aria-label="类型" @change="onCellChange(f.name, 'type', $event.target.value)"></td>
               <td><select class="cell" data-k="nullable" aria-label="可空" :value="f.nullable ? '1' : '0'" @change="onCellChange(f.name, 'nullable', $event.target.value === '1')"><option value="1">是</option><option value="0">否</option></select></td>
               <td><input class="cell mono" data-k="default" :value="f.default ?? ''" placeholder="—" aria-label="默认值" @change="onCellChange(f.name, 'default', $event.target.value)"></td>
-              <td><span v-html="keysOf(f)"></span></td>
+              <td>
+                <span v-if="f.pk" class="badge-key pk">PK</span><span v-if="refs.has(f.name)" class="badge-key ref" title="引用字段（逻辑关联，不建物理外键）">REF</span><span v-if="f.unique" class="badge-key uk">UK</span><span v-if="f.autoIncrement" class="badge-key ai">AI</span><span v-if="!hasAnyKey(f)" class="c-muted">—</span>
+              </td>
               <td><input class="cell" data-k="comment" :value="f.comment || ''" aria-label="注释" @change="onCellChange(f.name, 'comment', $event.target.value)"></td>
               <td class="actions-cell"><button type="button" title="删除字段（同步清理索引与关联）" @click="onRemoveField(f.name)">✕</button></td>
             </template>
@@ -93,7 +98,9 @@ function onCopyDdl() { if (table.value) copyText(buildDdl(props.contract, dialec
               <td class="mono type">{{ f.type }}</td>
               <td><span :class="f.nullable ? 'pill-yes' : 'pill-no'">{{ f.nullable ? '是' : '否' }}</span></td>
               <td class="mono c-muted">{{ f.default ?? '—' }}</td>
-              <td><span v-html="keysOf(f)"></span></td>
+              <td>
+                <span v-if="f.pk" class="badge-key pk">PK</span><span v-if="refs.has(f.name)" class="badge-key ref" title="引用字段（逻辑关联，不建物理外键）">REF</span><span v-if="f.unique" class="badge-key uk">UK</span><span v-if="f.autoIncrement" class="badge-key ai">AI</span><span v-if="!hasAnyKey(f)" class="c-muted">—</span>
+              </td>
               <td>{{ f.comment || '' }}</td>
             </template>
           </tr>

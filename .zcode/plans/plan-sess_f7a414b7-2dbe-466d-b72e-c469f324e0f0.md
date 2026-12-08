@@ -1,73 +1,136 @@
+# 需求讨论改为「需求草稿」（方向 B）
+
 ## Context
 
-需求讨论的现有交互（5 张竖排卡片 + 右侧 AI 反馈抽屉）已迭代两轮，用户仍不满意。经四方向并行设计、两轮细化后，用户选定 **方案 C「双栏工作台」**（`release/v1.2/ui/discuss-variants/C-workbench.html`）：左侧是讨论大纲树，右侧一次只处理选中的一条内容。本计划把它落地到应用，交互模型照设计稿，数据层尽量复用现有逻辑。
+上一轮把需求讨论做成了双栏工作台，但「问题重复、不像讨论」还在。查真实会话：「需求目标」一步挂了 10 条追问，其中 7 条是同一个决定。根因有四个：一个决定被拆成多条问题；每次提问不带前文；只有是否题、AI 不表态；记的是问答不是结论。
 
-## 新交互
+你选定了方向 B「需求草稿」（`release/v1.2/ui/discuss-variants-2/B-需求草稿.html`）：每一步是一份由 MaiLuo 起草、你定稿的需求草稿，问题变成句子里的空槽。本计划把它落进应用，交互照设计稿。
 
-### 布局
-`需求讨论` 页改为两栏（替代 `InterviewTimeline` 卡片列表和右侧 `FeedbackDrawer`）：
+已确认的取舍：
+- 「提炼画像」在四步全部定稿后才解锁（没有待确认的方框，也没有待你认可的 AI 条目）。
+- 不做旧问答迁移（没有旧数据）。
+- 不提交 git；不改呼吸灯效果和数据库设计流程。
+
+## 新的数据模型
+
+每个需求新增 `draft` 字段（落盘），按步骤存：
 
 ```
-讨论大纲  x/15 已答 │ 步骤名 · AI 提问 / 等待回复… 取消等待
- ▸ 1 需目标  5/11  │ 需求目标 / 追问 3
-   ✓ 引导问题      │ 追问原文（大字）
-   ✓ 追问A         │ [回答内容：只读卡 | 编辑框]
-   ● 追问B（建议） │ AI 建议：采用 / 保留原答案
-   ○ 追问C（待答） │ 上一项   第 3 / 15 项   跳到下一个未答
- ▸ 2 主流程场景 …  │
- ─────────────────│
- ■■□□□ 2/5 步      │
- [✦ 提炼画像]      │
-   需求备注 / 需求画像（左栏底部两个固定入口）
+draft[key] = {
+  version: 3,
+  entries: [{ id, origin: 'me' | 'ai', confirmed, parts: [ { text } | { slot } ] }],
+  proposals: { [entryId]: { parts, reason, at } },     // AI 改写建议，等你认可或还原
+  objections: [{ entryId, reason, proposalText, at }], // 你还原过的改写，之后每次都带给 AI
+  log: [{ v, at, text }]                               // 修订记录，最新在前
+}
+slot = { question, why?, value?, options: [{ label, desc?, suggested? }], answer? }
 ```
 
-- **左栏大纲树**：每步可折叠，节点 = 基础回答 + 该步的问答条目（已确认历史问答、AI 提出的缺口/追问、编辑中的草稿，沿用现有合并规则）。状态：已答（绿勾）、待答（虚线）、有待确认 AI 建议（橙点）、AI 回答中（呼吸灯）。底部是 5 格进度、步数、`提炼画像` 按钮和「还差 N 步」提示。
-- **右栏编辑区**：只显示选中的节点。已答的默认是只读回看卡（`编辑回答` / `重新问答`），未答的直接是编辑框。整栏滚动，底部导航条「上一项 / 第 N 项 / 跳到下一个未答」。
-- **步骤操作条**（编辑区顶部）：当前步骤名、`AI 提问`（主操作）、等待时的「等待回复…」和 `取消等待`。
-- **AI 理解**：步骤有回复时，在该步基础回答的编辑区顶部显示一行可展开的「AI 理解」。右侧抽屉整个移除。
-- **AI 回答中**：左栏步骤圆标、对应节点和顶部流程条都用现有呼吸灯，编辑区显示「AI 正在回答…」。
-- **空步骤**：选中未开始步骤的基础回答时显示引导空状态和 `开始回答`。
+- `slot.answer` 为空就是「待确认」；`value` 是 AI 的推断值。
+- 条目标签由状态算出，不单独存：自己写的 → 来自你的回答；有空槽 → AI 推断 / 待确认；AI 写的没认可 → AI 新增 · 待确认；其余 → 已确认。
+- `guide[key]` 不再手写，改成草稿的纯文本镜像（一条一行；没确认的槽位写成「推断值（待确认）」）。`isDiscussionComplete`、步骤条 2/4、`composeRequirementNotes`、数据库表设计的门禁都继续读 `guide`，不用改。
+- 旧会话：没有 `draft` 时，把 `guide` 里自己写的几行文字当作第一批条目，旧问答块丢弃，`guide` 由草稿回写。这是为了不让步骤条显示「2/4」而草稿是空的，不是迁移功能。
 
-### 规则
-- 保存：失焦或 `Ctrl+Enter` 保存，`Esc` 还原到最近一次保存的值；切换节点、切换步骤、切换需求时先保存当前编辑。
-- `Ctrl+Enter` 保存后跳到下一个未答节点。
-- `重新问答` 只在问答条目上提供：请求期间原答案保留，返回后只有一份建议，选 `采用` 或 `保留原答案`。
-- 基础回答节点不提供 `重新问答`（设计稿里点了没有效果），改由 `AI 提问` 承担。
-- 解锁口径统一：步骤「已覆盖」= 该步 `guide[key]` 有内容（基础回答或已确认问答）。进度提示、`提炼画像` 按钮和「数据库表设计」的解锁都用这一个口径，与现有 `isDiscussionComplete` 一致，修掉设计稿里提示和按钮对不上的问题。
+## 交互（照设计稿）
 
-### 与设计稿的差异（本版不做）
-- **快捷回答短句按钮**：演示稿里是写死的文案，应用里没有数据来源，本版不做（询问未得到答复，按此处理；要的话可后续让 AI 随追问给出候选）。
-- **「结论冲突」状态**、**「更新于 时间」标签**：现有数据和 AI 约定里没有对应内容，不做。
-- 演示专用部分（方案说明面板、演示状态下拉、演示数据脚注、固定画布）不进入应用。
+- 左栏：步骤列表（`N 条 · 待确认 M` / 未起草）、「全部 / 只看待确认」、图例、进度、提炼画像与提示、需求备注 / 需求画像。
+- 空步骤：「让 MaiLuo 先起草」「自己写」。
+- 草稿：编号条目，槽位是虚线方框；点开浮层（问题、原因、单选项与代价、MaiLuo 建议、其他自填、确定 / 先放着）；Esc 或点外面关闭。
+- 悬停条目：「不对」（写原因，MaiLuo 改写后出现新旧对照，认可 / 还原）、「补充」（加一条自己的）。
+- 顶部「让 MaiLuo 续写」；进行中是呼吸灯加骨架，按钮变「停止等待」。
+- 失败：草稿顶部的出错条（重试 / 取消），内容不变。
+- 底部「修订记录（N 版）」折叠。
 
-## 修改范围
+和设计稿不同的地方：
+- 多了「编辑」「删除」（带撤销）两个条目操作，实际使用离不开；带方框的条目不能直接编辑，走「不对」。
+- 浮层直接压在下面几行上，不先收起它们。
+- 「续写」不限次数；AI 返回空或全是重复时提示「这一步没有要补充的」。
+- 数据库表设计的解锁不变，仍是四步都有草稿。
 
-- **新增 `src/components/DiscussWorkbench.vue`**：两栏布局、大纲树、步骤操作条、节点编辑区、底部导航；承载原 `InterviewTimeline.vue` 的步骤派生（`steps`、`questions` 合并、`done`、`state`）、提炼画像和画像展示。
-- **删除 `src/components/InterviewTimeline.vue`、`src/components/FeedbackDrawer.vue`**。
-- **`src/components/DetailPanel.vue`**：挂载 `DiscussWorkbench`，去掉抽屉挂载和 `.drawer-open` 逻辑；流程条「需求讨论」上加 `N/5` 计数。
-- **`src/components/GuideAnswer.vue`、`QuestionAnswerItem.vue`**：作为节点正文继续使用，改由工作台控制「只读 / 编辑」初始状态，补 `保存并跳下一项` 的键盘行为，换成工作台样式类。保留 owner/claudeId 绑定和所有保存路径。
-- **`src/store.js`**：新增节点选中状态（`guideStep` + 当前节点，切换需求时重置）和「下一个未答节点」的计算；移除 `S.feedbackKey` 的打开调用和主回复到达时自动打开抽屉的行为。
-- **`src/styles/global.css`**：新增 `wb-*` 工作台样式（令牌按设计稿映射到现有变量，亮暗主题都覆盖，保留呼吸灯的 reduced-motion 处理）；删除 `.iv-card*`、`.feedback-drawer`、`.fd-slide*` 及已无引用的 `.fd-progress*`、`.iv-point*` 等遗留样式。`.wf-*` 不动。
-- **测试**：`scripts/ui-regression.mjs` 中依赖卡片和抽屉选择器的用例（03、04、05 系列、06、07-duplicate、08、10、13、14、16）改为按「左栏选节点 → 右栏编辑」操作；新增用例覆盖节点导航、快捷键、空状态、门禁口径。`scripts/store.test.mjs` 中抽屉相关断言同步调整。
+## AI 约定
 
-## 复用（不重写）
-- `src/feedback.js`：`parseFeedback`、`questionKey`、`visibleFeedbackItems`、`draftFreeText`、`replaceDraftFreeText`、`rewriteDraftAnswer`。
-- `src/store.js`：`saveGuideText`、`saveQuestionEdit`、`cancelQuestionEdit`、`askQuestionAgain`、`appendQuestionAnswerToGuide`、`keepQuestionAnswer`、`submitGuideStep`、`runStage('digest')`、`cancelAnalysis`，以及 `quickAsk` 的版本快照和 `questionRevisions` 迟到结果防护。
-- `src/session-key.js`：`GUIDE_STEPS`、`isDiscussionComplete`、canonicalize。会话数据结构和持久化白名单不变。
+讨论的提示词仍由渲染进程拼好，经 `terminal:inject` 发出；主进程、终端宿主、提炼画像的提示词都不改。回复改为一段 JSON：
+
+```
+{ "entries": [ "一句结论",
+    { "parts": [ "部门树默认展开到 ",
+        { "question": "默认展开几层？", "why": "…", "value": "第 1 层",
+          "options": [{ "label": "只展开第 1 层", "desc": "首屏最快" }, "展开到第 2 层"] },
+        "。" ] } ],
+  "summary": "这次写了什么" }
+```
+
+三种请求用同一个信封：起草（步骤为空）、续写（只补没有的）、改写（`entries[0]` 替换你指出的那条）。
+
+每次都带全量上下文：需求名、四步草稿全文、你对草稿提过的异议。提示词里的硬规则：先写结论；一条规则只写一次，其它步骤已有的不再写；拿不准的在句子里留槽位（2 到 4 个选项，标明推荐项和代价），不写问句。
+
+解析（`parseDraftReply`）：去掉代码围栏，在全文里定位第一个带 `entries` 的 JSON 对象；条目和选项允许是字符串；限制每条不超过 400 字、槽位不超过 3 个、选项不超过 5 个。解析不出就报「模型没有返回可解析的草稿，内容没有变化」。
+
+落地规则：
+- 起草：条目放进空步骤。
+- 续写：追加为「AI 新增 · 待确认」；和本步已有条目近似（沿用现有的二元组相似度，不低于 0.85）的丢弃。
+- 改写：只存为建议，不动原文；认可才替换并记版本，还原则记进 `objections`。
+- 你确认槽位、认可改写、点「没问题」、自己写或编辑，都让条目变成「已确认」。
+- 任何改动都让 `version` 加一并写一条修订记录。
+
+请求生命周期沿用 `quickAsk`、`beginRequest`、`ownsRequest`：一个需求同时只有一个请求，取消、切换需求、刷新后的迟到结果都不会落地。
+
+## 改动范围
+
+**新增**
+- `src/draft.js`：纯函数。`createEmptyDraft` `normalizeDraft` `parseDraftReply` `buildDraftPrompt` `entryText` `draftText` `entryTag` `pendingEntries` `isDraftFinalized` `sameText`。
+- `src/components/DraftPane.vue`（右栏）、`DraftEntry.vue`（一条）、`SlotPopover.vue`（槽位浮层）。
+- `scripts/draft.test.mjs`。
+
+**重写**
+- `src/components/DiscussWorkbench.vue`：左栏改成步骤列表，右栏挂 `DraftPane`；需求备注、需求画像两个视图原样保留。
+
+**删除**
+- `src/components/GuideAnswer.vue`、`src/components/QuestionAnswerItem.vue`、`src/feedback.js`、`scripts/feedback.test.mjs`。
+
+**修改**
+- `src/store.js`
+  - 字段：新增 `draft`；`runningDraft`、`draftFailure` 只在内存里。删除 `guideTextDrafts` `replies` `questionDrafts` `runningQuestionKey` `runningAutoFill` `S.wbNode` `S.questionFocus`。
+  - `wireEvents` 的讨论分支（305–355）只保留三种草稿落地；`quickAsk`（712–747）去掉逐题快照；`saveSessionsSnapshot`（407–430）、`createRequirement`（452–490）、`resetWorkflow`（678–707）同步字段。
+  - 新增：`draftStep` `retryDraft` `dismissDraftError` `confirmDraftSlot` `addDraftEntry` `editDraftEntry` `removeDraftEntry` `confirmDraftEntry` `acceptDraftRewrite` `rejectDraftRewrite` `selectDraftStep`。
+  - 删除：`submitGuideStep` `askFollowUp` `askAutoFillAll` `askGuideDraft` `askBaseDraft` `askQuestionAgain` `saveGuideText` `saveQuestionEdit` `cancelQuestionEdit` `keepQuestionAnswer` `appendQuestionAnswerToGuide(s)` `removeQuestionNode` `undoRemoveQuestionNode` `focusQuestion`，以及逐题草稿、候选、版本号的一组内部函数（200–284、875–1072）。
+- `src/session-key.js`：`canonicalizeSessions`（271–326）输出 `draft` 并回写 `guide`；删除 `normalizeReplies` `normalizeQuestionDrafts` `normalizeFillRecords` `upsertAutoFillRecords` `MAX_FOLLOW_UPS` `MAX_AUTO_FILLS`。`migrateRemovedGuideSteps` 保留。
+- `src/styles/global.css`：495–648 里属于讨论工作台的 `.wb-*`、`.qa-*` 换成 `dr-*`（亮暗都写，文字不小于 12px）；`.wf-*` 和呼吸灯关键帧不动。
+- `package.json`：测试列表里 `feedback.test.mjs` 换成 `draft.test.mjs`。
+- 文档：`README.md`（7–9 行、目录说明）、`CLAUDE.md`（第 7 行、数据持久化一节）、`release/v1.2/doc/REQUIREMENTS.md`（§4.3 的 FR-7 到 FR-10、§6，以及第 29、37 行冻结旧契约的条款）。
+
+**测试**
+- `scripts/store.test.mjs`：114–569 行的旧问答用例随功能删除；新增起草落地、续写去重、改写认可与还原、确认槽位、增删改条目、解析失败可重试、取消与跨需求迟到结果、落盘字段、提炼画像门禁、重置清空。
+- `scripts/sessions.test.mjs`：replies、questionDrafts 的用例换成草稿归一化（坏条目丢弃、上限、旧 guide 文字成为条目）。
+- `scripts/ui-regression.mjs`：重写辅助函数（444–679）和依赖工作台的用例（03–10、13–16 系列，约 19 个）；`makeSession`（383–405）改用 `draft`。01、02、11、12 系列不动。夹具 `scripts/fixtures/ui-main.mjs` 不用改，`complete` 已经能回任意文本。
+
+## 实施顺序
+
+1. `src/draft.js` 和 `session-key.js`，配 `draft.test.mjs`、`sessions.test.mjs`。
+2. `store.js`：字段、请求、落地、编辑操作，配 `store.test.mjs`。
+3. 组件与样式：三个新组件、`DiscussWorkbench.vue`、`global.css`。
+4. 删旧代码和旧组件，`npm run build` 通过。
+5. 重写 UI 回归用例。
+6. 更新文档。
+7. 独立代码审查，修完再跑一遍。
 
 ## 验收
-- 左栏任一节点都能点开，右栏内容与节点一致；进度、计数、状态图标随保存即时更新。
-- 未答节点直接可写；已答节点只读回看，可进入编辑；失焦保存、`Esc` 还原、`Ctrl+Enter` 保存并跳下一项、清空不删除已有答案。
-- 重新问答期间原答案保留且节点有呼吸灯；返回后只有一份建议，采用或保留都正确；保存或放弃后迟到的 AI 结果被丢弃。
-- 五步覆盖后 `提炼画像` 可用，流程条「数据库表设计」解锁，提示文案与按钮状态一致。
-- 刷新后草稿、候选、历史问答都能恢复；切换步骤或需求不串写；另一需求的结果不会显示。
-- 亮暗主题、长答案、窄窗口下两栏不溢出、不遮挡。
+
+- 空步骤能「让 MaiLuo 先起草」或「自己写」；起草结果带方框，标签正确。
+- 点方框能选、能自填、能先放着；确认后标签和计数即时更新。
+- 「不对」后出现新旧对照，认可写进草稿并记版本，还原回到原文。
+- 「续写」追加待认可的条目；重复的不会出现。
+- 回复解析失败时草稿不变，出错条能重试、能取消。
+- 四步都有草稿时数据库表设计解锁；全部定稿时提炼画像解锁，提示和按钮一致。
+- 刷新后草稿、建议、修订记录都在；切换需求或刷新后迟到的结果不落地。
+- 亮暗主题、长条目、窄窗口下不溢出；呼吸灯在「减少动态效果」下静止。
 
 ## 验证步骤
+
 1. `npm run build`
 2. `npm test`、`npm run smoke`
-3. `node scripts/ui-regression.mjs` 全量通过；查看 `.verify/ui-regression/<run-id>/` 截图核对亮暗主题、长答案、窄窗口。
-4. `npm run dev` 手动走一遍：空需求开始 → 写基础回答 → AI 提问 → 逐条回答 → 重新问答 → 采用/保留 → 提炼画像 → 进入数据库表设计。
-5. 独立代码审查并修复发现。
+3. `node scripts/ui-regression.mjs --build` 全量通过；看 `.verify/ui-regression/<run-id>/screenshots/` 核对亮暗、长条目、窄窗口。
+4. 在应用里用真实 AI 走一遍：新建需求，起草，点方框，不对，续写，四步定稿，提炼画像，数据库表设计解锁。这一步需要终端和模型可用，由我启动 `npm run dev` 或你来点。
+5. 用 code-reviewer 做独立审查。
 
 **不提交 git；不改呼吸灯效果和数据库设计流程。**

@@ -1,5 +1,5 @@
 /**
- * 冒烟检查：验证五阶段提示词组装、JSON 契约抽取与归一化可正常运行。
+ * 冒烟检查：验证六阶段提示词组装、JSON 契约抽取与归一化可正常运行。
  * 用法：npm run smoke
  */
 import assert from 'node:assert/strict';

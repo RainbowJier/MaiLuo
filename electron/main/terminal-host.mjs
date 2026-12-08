@@ -8,14 +8,19 @@ import { stripClaudeSessionMarkers } from './child-env.mjs';
 
 /** Resolve the native CLI, never execute a .cmd wrapper through a shell. */
 export function resolveClaudeExecutable(env = process.env, platform = process.platform) {
-  const dirs = (env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':').filter(Boolean);
-  if (env.USERPROFILE) dirs.push(path.join(env.USERPROFILE, '.local', 'bin'));
+  // Windows 的 PATH 条目常带双引号（如 "C:\Program Files\Claude"），先剥掉引号并再次 trim 再去重。
+  const rawDirs = (env.PATH || env.Path || '')
+    .split(platform === 'win32' ? ';' : ':')
+    .map(d => d.trim().replace(/^"+|"+$/g, '').trim())
+    .filter(Boolean);
+  if (env.USERPROFILE) rawDirs.push(path.join(env.USERPROFILE, '.local', 'bin'));
   if (platform === 'win32') {
     const home = env.USERPROFILE || env.HOME;
-    if (home) dirs.push(path.join(home, 'AppData', 'Local', 'Programs', 'Claude'));
-    if (env.APPDATA) dirs.push(path.join(env.APPDATA, 'Claude', 'bin'));
-    if (env.ProgramFiles) dirs.push(path.join(env.ProgramFiles, 'Claude'));
+    if (home) rawDirs.push(path.join(home, 'AppData', 'Local', 'Programs', 'Claude'));
+    if (env.APPDATA) rawDirs.push(path.join(env.APPDATA, 'Claude', 'bin'));
+    if (env.ProgramFiles) rawDirs.push(path.join(env.ProgramFiles, 'Claude'));
   }
+  const dirs = [...new Set(rawDirs)];
   for (const dir of dirs) {
     const candidates = platform === 'win32' ? [
       path.join(dir, 'claude.exe'),
@@ -58,6 +63,12 @@ const ANALYSIS_TIMEOUT_MS = 15 * 60_000;   // 整轮分析的硬上限
 const SETTLE_IDLE_MS = 1500;               // 见到含文本的 end_turn 后，日志静默多久算本轮结束
 const NO_TEXT_GRACE_MS = 30_000;           // 只见到不含文本的 end_turn 行时，再等多久才判定失败
 const SILENT_HINT_MS = 20_000;             // 注入后日志多久仍零增长时提示用户
+const MAX_CAPTURE_CHARS = 2 * 1024 * 1024; // 单轮缓冲上限：保留尾部，避免 60 分钟长实现任务无限占内存
+
+const clampDim = (value, min, max, fallback) => {
+  const n = Math.floor(Number(value));
+  return Number.isFinite(n) && n > 0 ? Math.max(min, Math.min(max, n)) : fallback;
+};
 
 /** 从 assistant 记录里提取上下文用量；没有 usage 的旧版日志返回 null。 */
 export function extractUsage(message) {
@@ -153,10 +164,12 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     // （后者会让它关闭 transcript 落盘，见 child-env.mjs）。
     const cleanEnv = { ...stripClaudeSessionMarkers(env), TERM: 'xterm-256color', COLORTERM: 'truecolor' };
     delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const safeCols = clampDim(cols, 20, 500, 100);
+    const safeRows = clampDim(rows, 5, 200, 30);
     let pty;
     try {
       pty = spawnPty(resolveClaudeExecutable(env, process.platform), args,
-        { name: 'xterm-256color', cols, rows, cwd: root, env: cleanEnv });
+        { name: 'xterm-256color', cols: safeCols, rows: safeRows, cwd: root, env: cleanEnv });
     } catch (e) {
       return { ok: false, error: e?.message || '无法启动原生终端' };
     }
@@ -178,6 +191,7 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
       emit({ type: 'exit', sessionId, exitCode });
     });
     term.poll = setInterval(pollSessionFile, 300);
+    term.poll.unref?.();
     return { ok: true, restarted: true, busy: null };
   }
 
@@ -201,7 +215,10 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     }
     if (entry.type !== 'assistant' || !message || !a.sawPrompt) return;
     const text = textOfContent(message.content);
-    if (text) a.text += (a.text ? '\n' : '') + text;
+    if (text) {
+      const combined = a.text ? `${a.text}\n${text}` : text;
+      a.text = combined.length > MAX_CAPTURE_CHARS ? combined.slice(-MAX_CAPTURE_CHARS) : combined;
+    }
     // tool_use 表示本轮还在继续；其余 stop_reason（end_turn / max_tokens …）都意味着消息已收尾
     const stopReason = message.stop_reason;
     if (stopReason && stopReason !== 'tool_use') {
@@ -265,7 +282,12 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
 
   function sendRequest(a, body) {
     try {
-      const prompt = `${a.marker}\n${body}\n`.replace(/\r\n/g, '\n');
+      // 统一换行并剥离除 \n / \t 之外的所有 C0、ESC、DEL 与 8 位 C1 CSI (\x9b) 控制字符：
+      // 单次替换嵌套序列可能拼出新的 \x1b[201~，彻底剥离控制字符后在数学上无法逃逸括号粘贴或向 PTY 注入按键。
+      const safeBody = String(body || '')
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x9b]/g, '');
+      const prompt = `${a.marker}\n${safeBody}\n`;
       term.pty.write(`\x1b[200~${prompt}\x1b[201~\r`);
       return { ok: true };
     } catch (e) {
@@ -303,7 +325,7 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
     const a = term.analysis;
     if (requestId && requestId !== a?.requestId) return { ok: false, error: '该请求已结束或已被替换' };
     if (a) finishAnalysis(a, { error: '本次任务已取消', canceled: true });
-    term.pty.write('\x1b');
+    try { term?.pty.write('\x1b'); } catch { /* PTY 可能恰好已退出 */ }
     return { ok: true };
   }
 
@@ -367,8 +389,20 @@ export function createTerminalHost({ notify, spawnPty, env = process.env, home =
 
   return {
     start, stop: () => stop(),
-    write: ({ data }) => { if (!term) return { ok: false, error: '终端未启动' }; term.pty.write(String(data)); return { ok: true }; },
-    resize: ({ cols, rows }) => { if (!term) return { ok: false }; try { term.pty.resize(cols, rows); } catch { /* gone */ } return { ok: true }; },
+    write: ({ data } = {}) => {
+      if (!term) return { ok: false, error: '终端未启动' };
+      if (typeof data !== 'string' || !data) return { ok: false, error: '无效输入' };
+      try { term.pty.write(data); return { ok: true }; }
+      catch (e) { return { ok: false, error: e?.message || '终端写入失败' }; }
+    },
+    resize: ({ cols, rows } = {}) => {
+      if (!term) return { ok: false };
+      const safeCols = clampDim(cols, 2, 500, 0);
+      const safeRows = clampDim(rows, 2, 200, 0);
+      if (!safeCols || !safeRows) return { ok: false, error: '终端尺寸无效' };
+      try { term.pty.resize(safeCols, safeRows); } catch { /* gone */ }
+      return { ok: true };
+    },
     analyze, cancel, inject, tick,
     snapshot: () => term ? {
       root: term.root, sessionId: term.sessionId, alive: true,
