@@ -344,7 +344,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 
 /* ============ 底部终端抽屉 ============ */
 /* 开合只过渡外壳高度（40px ↔ S.terminalHeight）；拖动调高时立即跟手。 */
-.terminal-drawer { --terminal-motion-duration: 420ms; position: relative; flex-shrink: 0; display: flex; flex-direction: column; /* 顶边用终端自身的暗色：--border-soft 浅色主题下近白，压在深色终端上会显成一条白边 */ border-top: 1px solid rgba(131, 130, 125, 0.25); background: var(--terminal-bg); border-radius: var(--radius-card) var(--radius-card) 0 0; box-shadow: var(--shadow-float); overflow: hidden; min-height: 40px; height: 40px; transition: height var(--terminal-motion-duration) cubic-bezier(.4, 0, .2, 1), box-shadow var(--dur-slow) var(--ease-out), background-color var(--dur-base) var(--ease-out); }
+.terminal-drawer { --terminal-motion-duration: 560ms; position: relative; flex-shrink: 0; display: flex; flex-direction: column; /* 顶边用终端自身的暗色：--border-soft 浅色主题下近白，压在深色终端上会显成一条白边 */ border-top: 1px solid rgba(131, 130, 125, 0.25); background: var(--terminal-bg); border-radius: var(--radius-card) var(--radius-card) 0 0; box-shadow: var(--shadow-float); overflow: hidden; min-height: 40px; height: 40px; transition: height var(--terminal-motion-duration) cubic-bezier(.4, 0, .2, 1), box-shadow var(--dur-slow) var(--ease-out), background-color var(--dur-base) var(--ease-out); }
 .terminal-drawer.resizing { transition: none; }
 .terminal-drawer.collapsed { height: 40px; background: var(--bg-sidebar); box-shadow: none; }
 .terminal-drawer.collapsed .td-resize { display: none; }
