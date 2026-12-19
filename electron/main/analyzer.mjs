@@ -162,19 +162,22 @@ ${entryLine}${dbSection}${bizSection}
 
 function buildTasksPrompt(ctx = {}) {
   const dbSection = dbDesignHint(ctx);
+  const adjustSection = ctx.tasksAdjust
+    ? `\n【调整模式】请在下方「当前任务清单」基础上，只按【调整指令】做必要的增删改，其余任务、文件归属与验收标准尽量保持不变。\n【调整指令】${ctx.tasksAdjust}\n【当前任务清单 JSON（以此为准）】\n\`\`\`json\n${JSON.stringify(ctx.tasks || { summary: '', tasks: [] }, null, 2)}\n\`\`\`\n`
+    : '';
   const bizSection = ctx.bizFlow
     ? `\n【已确认的业务流程】\n\`\`\`json\n${JSON.stringify(ctx.bizFlow, null, 2)}\n\`\`\`\n`
     : '';
   const apiSection = ctx.apiFlow
     ? `\n【已确认的接口节点流程图】\n\`\`\`json\n${JSON.stringify(ctx.apiFlow, null, 2)}\n\`\`\`\n`
     : '';
-  return `你是技术负责人。请基于已确认的业务流程和接口节点流程图，将本需求的开发工作拆分为依赖关系明确的工程任务清单（保持只读，不要修改任何文件）。
+  return `你是技术负责人。请基于已确认的需求文档（含核心流程与关键决策）和数据库表设计，将本需求的开发工作拆分为依赖关系明确的工程任务清单（保持只读，不要修改任何文件）。
 
-${projectHint(ctx)}${dbSection}${bizSection}${apiSection}
+${projectHint(ctx)}${adjustSection}${dbSection}${bizSection}${apiSection}
 【拆分原则】
 1. 尽量让没有依赖关系的任务可以并行执行，并且**不同并行任务负责修改的文件路径（files）互不重叠**，避免并发写入冲突。
-2. 如有强前置依赖（例如先建表/先定义 DTO 或公共接口，再写上层调用），用 deps 明确列出前置任务 id。
-3. 每个任务给出清晰的验收标准（accept）与关联的接口 id（apiIds）。
+2. 如有强前置依赖（例如先建表/先定义 DTO 或公共接口，再写上层调用），用 deps 明确列出前置任务 id，严禁出现循环依赖。
+3. 每个任务给出清晰的验收标准（accept）；若有已确认的接口设计可在 apiIds 中填写关联接口 id，否则留空数组。
 4. 文件路径尽量结合当前项目真实目录结构（相对项目根路径）。
 
 【输出要求】

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data:">
+<title>MaiLuo v1.4.0 · 执行看板</title>
+<link rel="stylesheet" href="ui-demo.css">
+<style>
+#app { max-width: 1500px; margin: auto; background: var(--bg-main); }
+header { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:18px 28px 0; }
+header b { color:var(--accent-dark); }
+header span { margin-right:auto; font-size:12px; color:var(--text-secondary) }
+#desk { display:flex; flex:1; min-height:0 }
+.gate-actions button:first-child,.gate-actions button:nth-child(4),.tk-adjust-row,.im-hero-actions .btn-primary{ display:none }
+</style></head>
+<body><div id="app">
+<header><b>MaiLuo · v1.4.0</b><strong>部门管理与用户归属</strong>
+<span>离线示例 · 可编辑任务和预览队列，刷新后重置</span>
+<button id="theme" class="btn-ghost">切换主题</button><button id="reset" class="btn-ghost">重置</button></header>
+<div id="desk"></div></div>
+<script>window.api={saveSessions:async()=>true}</script>
+<script src="ui-demo.js"></script></body></html>

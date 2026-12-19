@@ -16,7 +16,7 @@
             <path d="M16.5 8A6.5 6.5 0 1 0 17 12"/><path d="M17 4v4h-4"/>
           </svg>
         </button>
-        <button v-if="session && STEPS.length > 1 && (stage !== 'discuss' || S.analyzing)" type="button" class="btn-primary" :disabled="(!S.analyzing && !canRun) || (stage === 'dbDesign' && !discussionComplete)" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
+        <button v-if="session && stage !== 'implement' && STEPS.length > 1 && (stage !== 'discuss' || S.analyzing)" type="button" class="btn-primary" :disabled="(!S.analyzing && !canRun) || (stage === 'dbDesign' && !discussionComplete) || (stage === 'tasks' && !dbDesignConfirmed)" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <path v-if="S.analyzing" d="M4 4l8 8M12 4l-8 8"/>
             <path v-else d="M4 3l9 5-9 5z"/>
@@ -34,15 +34,16 @@
                   active: stage === st.key,
                   done: isStepDone(st.key),
                   running: isStepRunning(st.key),
-                  locked: st.key === 'dbDesign' && !discussionComplete
+                  locked: isStepLocked(st.key)
                 }"
-                :title="st.key === 'dbDesign' && !discussionComplete ? '确认需求文档后即可进入数据库表设计' : ''"
-                :disabled="st.key === 'dbDesign' && !discussionComplete"
+                :title="stepLockTitle(st.key)"
+                :disabled="isStepLocked(st.key)"
                 @click="setStage(st.key)">
           <!-- 等待 AI 回复时徽标换成 …（与 release/v1.2/ui 的 running 态一致），其余时候显示序号 / ✓ -->
           <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : i + 1) }}</span>
           <span class="wf-label">{{ st.label }}</span>
           <span v-if="st.key === 'discuss'" class="wf-count">{{ discussionBadge.text }}</span>
+          <span v-else-if="st.key === 'tasks' && tasksBadge.text" class="wf-count">{{ tasksBadge.text }}</span>
         </button>
         <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
@@ -51,7 +52,7 @@
     </div>
 
     <div class="detail-body"
-         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign' }">
+         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign', 'tasks-body': session && stage === 'tasks', 'implement-body': session && stage === 'implement' }">
       <RunProgressBar />
 
       <!-- 未配置项目 / 未选中需求 -->
@@ -192,123 +193,22 @@
         </template>
       </template>
 
-      <!-- 阶段 4：拆分任务 -->
+      <!-- 阶段 3：拆分任务（v1.4，第三个 Tab） -->
       <template v-else-if="stage === 'tasks'">
-        <div v-if="!tasksData" class="pending-hero">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-            <path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>
-          </svg>
-          <template v-if="S.analyzing">
-            <span class="file-badge">{{ session.name }}</span>
-            <p>Pi 正在按接口设计拆分可并行子任务，实时输出见底部终端</p>
-            <button class="btn-ghost" @click="cancelAnalysis">取消拆分</button>
-          </template>
-          <template v-else>
-            <span class="file-badge">{{ session.name }}</span>
-            <p>将已确认的接口流程图拆分为文件归属清晰、依赖关系明确的任务清单</p>
-            <div class="hero-btns">
-              <button class="btn-ghost" @click="setStage('apiFlow')">← 返回接口图</button>
-              <button class="btn-primary" :disabled="!canRun" @click="runStage('tasks')">拆分任务</button>
-            </div>
-          </template>
-          <p v-if="session.claudeError" class="status-line" style="color:var(--red)">{{ session.claudeError }}</p>
+        <div v-if="tasksStale.status === 'stale'" class="stale-banner" role="status">
+          <span class="stale-dot" aria-hidden="true"></span>
+          <span class="stale-text">上游需求或表设计已更新，当前任务拆分可能过时</span>
+          <div class="stale-actions">
+            <button type="button" class="btn-ghost btn-sm" @click="markStageFresh('tasks')">忽略并标记最新</button>
+            <button type="button" class="btn-primary btn-sm" :disabled="S.analyzing" @click="onRegenerateStaleTasks">按变更重新拆分</button>
+          </div>
         </div>
-
-        <template v-else>
-          <div class="gate-bar">
-            <div class="gate-info">
-              <span class="gate-badge" :class="session.stages.tasks.confirmed ? 'confirmed' : 'pending'">
-                {{ session.stages.tasks.confirmed ? '✓ 任务已确认' : '待确认并行任务' }}
-              </span>
-              <span class="gate-summary">{{ tasksData.summary || `共 ${tasksData.tasks.length} 个子任务` }}</span>
-            </div>
-            <div class="gate-actions">
-              <button class="btn-ghost" :disabled="S.analyzing" @click="setStage('apiFlow')">← 返回接口图</button>
-              <button class="btn-ghost" :disabled="S.analyzing" @click="runStage('tasks')">↻ 重新拆分</button>
-              <button class="btn-primary" :disabled="S.analyzing" @click="confirmAndAdvance('tasks')">
-                ▶ 确认任务，开始实现
-              </button>
-            </div>
-          </div>
-
-          <ChainGraph v-if="tasksData.tasks?.length > 1" mode="tasks" :key="`tasks|${S.dataRev}`" />
-
-          <div class="tasks-grid">
-            <div v-for="t in tasksData.tasks" :key="t.id" class="task-card">
-              <div class="task-head">
-                <span class="task-id">{{ t.id }}</span>
-                <strong class="task-title">{{ t.title }}</strong>
-                <span v-for="d in t.deps" :key="d" class="task-dep">依赖 {{ d }}</span>
-                <span v-for="a in t.apiIds" :key="a" class="task-api">{{ a }}</span>
-              </div>
-              <p v-if="t.desc" class="task-desc">{{ t.desc }}</p>
-              <div v-if="t.files.length" class="task-files">
-                <span class="task-sub-label">负责文件：</span>
-                <code v-for="f in t.files" :key="f" class="file-chip">{{ f }}</code>
-              </div>
-              <ul v-if="t.accept.length" class="task-accept">
-                <li v-for="(ac, i) in t.accept" :key="i">{{ ac }}</li>
-              </ul>
-            </div>
-          </div>
-        </template>
+        <TasksPanel ref="tasksPanel" :key="`${session.id}:${session.claudeId}`" />
       </template>
 
-      <!-- 阶段 5：功能实现 -->
+      <!-- 阶段 4：功能实现（v1.4.1） -->
       <template v-else-if="stage === 'implement'">
-        <div v-if="!implementData" class="pending-hero">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-            <path d="M8 9l3 3-3 3M13 15h3"/><rect x="3" y="4" width="18" height="16" rx="2"/>
-          </svg>
-          <template v-if="S.analyzing">
-            <span class="file-badge">{{ session.name }}</span>
-            <p>Pi 正在按任务清单实现代码，实时过程见底部终端</p>
-            <button class="btn-ghost" @click="cancelAnalysis">中止实现</button>
-          </template>
-          <template v-else>
-            <span class="file-badge">{{ session.name }}</span>
-            <p>由 Pi 按依赖顺序实现任务，并输出变更汇总</p>
-            <div class="hero-btns">
-              <button class="btn-ghost" @click="setStage('tasks')">← 返回任务清单</button>
-              <button class="btn-primary" :disabled="!canRun" @click="runStage('implement')">开始并行实现</button>
-            </div>
-          </template>
-          <p v-if="session.claudeError" class="status-line" style="color:var(--red)">{{ session.claudeError }}</p>
-        </div>
-
-        <template v-else>
-          <div class="gate-bar">
-            <div class="gate-info">
-              <span class="gate-badge confirmed">✓ 实现已汇总</span>
-              <span class="gate-summary">{{ implementData.summary }}</span>
-            </div>
-            <div class="gate-actions">
-              <button class="btn-ghost" :disabled="S.analyzing" @click="setStage('tasks')">← 查看任务清单</button>
-              <button class="btn-primary" :disabled="S.analyzing" @click="runStage('implement')">↻ 重新 / 补充实现</button>
-            </div>
-          </div>
-
-          <div class="tasks-grid">
-            <div v-for="r in implementData.results" :key="r.taskId" class="task-card">
-              <div class="task-head">
-                <span class="task-id">{{ r.taskId }}</span>
-                <span class="impl-status" :class="r.status">{{ implStatusLabel(r.status) }}</span>
-              </div>
-              <p v-if="r.notes" class="task-desc">{{ r.notes }}</p>
-              <div v-if="r.filesChanged.length" class="task-files">
-                <span class="task-sub-label">变更文件：</span>
-                <code v-for="f in r.filesChanged" :key="f" class="file-chip">{{ f }}</code>
-              </div>
-            </div>
-          </div>
-
-          <section v-if="implementData.nextSteps.length" class="result-section">
-            <div class="section-header"><h2>建议后续验证</h2></div>
-            <ul class="next-steps-list">
-              <li v-for="(step, i) in implementData.nextSteps" :key="i">{{ step }}</li>
-            </ul>
-          </section>
-        </template>
+        <ImplementPanel :key="`${session.id}:${session.claudeId}`" />
       </template>
     </div>
   </main>
@@ -319,6 +219,7 @@ import { computed, defineAsyncComponent, ref } from 'vue';
 import {
   S, activeSession, currentStage, currentBizFlow, currentApiFlow, currentFunctions,
   currentTasks, currentImplement, currentDbDesign, stats, graphSubtitle,
+  isDbDesignConfirmed, isTasksConfirmed, implementing, adjustTasks,
   setStage, backToDiscussion, confirmAndAdvance,
   runStage, cancelAnalysis, resetWorkflow, selectFn,
   adjustDbDesign, stageStaleness, markStageFresh
@@ -328,6 +229,8 @@ import { getStagePlugin } from '../stores/stage-plugins.js';
 import DiscussWorkbench from './DiscussWorkbench.vue';
 import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
+import TasksPanel from './tasks/TasksPanel.vue';
+import ImplementPanel from './tasks/ImplementPanel.vue';
 import RunProgressBar from './RunProgressBar.vue';
 
 // 阶段图谱按需懒加载（任务 DAG / 接口 / 业务流程），避免启动首屏解析整包渲染引擎
@@ -342,6 +245,7 @@ const session = computed(() => activeSession());
 const stage = computed(() => ENABLED_STAGES.includes(currentStage()) ? currentStage() : 'discuss');
 
 const discussionBadge = computed(() => getStagePlugin('discuss').badge(session.value));
+const tasksBadge = computed(() => getStagePlugin('tasks').badge(session.value));
 
 const bizFlow = computed(() => currentBizFlow());
 const apiFlow = computed(() => currentApiFlow());
@@ -350,7 +254,9 @@ const tasksData = computed(() => currentTasks());
 const implementData = computed(() => currentImplement());
 const dbDesign = computed(() => currentDbDesign());
 const dbPanel = ref(null);
+const tasksPanel = ref(null);
 const dbStale = computed(() => (stage.value === 'dbDesign' ? stageStaleness('dbDesign') : { status: 'missing', reasons: [] }));
+const tasksStale = computed(() => (stage.value === 'tasks' ? stageStaleness('tasks') : { status: 'missing', reasons: [] }));
 
 function onRegenerateStaleDb() {
   if (S.analyzing) return;
@@ -358,6 +264,14 @@ function onRegenerateStaleDb() {
     return adjustDbDesign('需求文档已更新，请对照最新需求描述同步更新数据库表设计');
   }
   return runStage('dbDesign');
+}
+
+function onRegenerateStaleTasks() {
+  if (S.analyzing) return;
+  if (tasksData.value) {
+    return adjustTasks('上游需求文档或数据库表设计已更新，请同步调整任务拆分与文件归属');
+  }
+  return runStage('tasks');
 }
 
 const title = computed(() => session.value?.name || '需求工作流');
@@ -372,6 +286,23 @@ const canRun = computed(() =>
 );
 
 const discussionComplete = computed(() => isDiscussionComplete(session.value));
+const dbDesignConfirmed = computed(() => isDbDesignConfirmed(session.value));
+
+function isStepLocked(key) {
+  if (implementing() && key !== 'implement') return true;
+  if (key === 'dbDesign') return !discussionComplete.value;
+  if (key === 'tasks') return !dbDesignConfirmed.value;
+  if (key === 'implement') return !isTasksConfirmed(session.value);
+  return false;
+}
+
+function stepLockTitle(key) {
+  if (implementing() && key !== 'implement') return '请等待执行结束或取消队列';
+  if (key === 'dbDesign' && !discussionComplete.value) return '确认需求文档后即可进入数据库表设计';
+  if (key === 'tasks' && !dbDesignConfirmed.value) return '确认数据库表设计后即可进入拆分任务';
+  if (key === 'implement' && !isTasksConfirmed(session.value)) return '确认任务拆分后即可进入功能实现';
+  return '';
+}
 
 /** 头部主按钮 */
 const primaryLabel = computed(() => {
@@ -388,6 +319,7 @@ function runPrimary() {
   if (stage.value === 'dbDesign' && !discussionComplete.value) return;
   // 库表设计 Tab：交给面板处理（regenerate() 返回 void，不能用 ?? 否则取消确认后仍会落入 runStage）
   if (stage.value === 'dbDesign') return dbPanel.value ? dbPanel.value.regenerate() : runStage('dbDesign');
+  if (stage.value === 'tasks') return tasksPanel.value ? tasksPanel.value.regenerate() : runStage('tasks');
   return runStage(stage.value);
 }
 
@@ -395,12 +327,13 @@ function isStepDone(key) {
   const s = session.value;
   if (!s) return false;
   if (key === 'discuss') return isDiscussionComplete(s);
-  if (key === 'implement') return !!s.stages?.implement?.data;
+  if (key === 'implement') return !!s.stages?.implement?.confirmed;
   return !!s.stages?.[key]?.confirmed;
 }
 
 /** 这一步是否正在等待 AI 回复（跑到别的阶段页时 runningStage 仍指向真正在跑的那一步） */
 function isStepRunning(key) {
+  if (key === 'implement') return implementing();
   return S.analyzing && (session.value?.runningStage || stage.value) === key;
 }
 

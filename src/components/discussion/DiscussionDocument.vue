@@ -162,13 +162,17 @@ watch(() => props.running, running => { if (running) selectedVersion.value = nul
       </button>
     </div>
     <div v-else class="dc-empty-doc">
-      <svg class="dc-sheet" viewBox="0 0 112 88" fill="none" aria-hidden="true">
+      <svg class="dc-sheet" :class="{ writing: running && !snapshot }" viewBox="0 0 112 88" fill="none" aria-hidden="true">
         <rect x="25" y="13" width="53" height="65" rx="5" transform="rotate(-10 51 45)" fill="var(--bg-sidebar)" stroke="var(--border)"/>
         <rect x="36" y="8" width="52" height="67" rx="5" fill="var(--bg-card)" stroke="var(--border)" stroke-width="1.5"/>
         <path d="M47 34h29M47 42h29M47 50h16M47 62h22" stroke="var(--border)" stroke-width="3" stroke-linecap="round"/>
         <path d="M47 23h17" stroke="var(--accent)" stroke-width="3.5" stroke-linecap="round"/>
-        <path d="m72 58 19-19 6 6-19 19-8 2 2-8Z" stroke="var(--accent-dark)" stroke-linejoin="round" stroke-width="1.4" fill="var(--bg-card)"/>
-        <path d="m87 43 6 6M72 58l6 6" stroke="var(--accent-dark)" stroke-width="1.4"/>
+        <path v-if="running && !snapshot" class="dc-ink" d="M47 62h29" pathLength="1"
+              stroke="var(--accent)" stroke-linecap="round" stroke-width="2.5"/>
+        <g class="dc-pen" stroke="var(--accent-dark)" stroke-width="1.4">
+          <path d="m72 58 19-19 6 6-19 19-8 2 2-8Z" stroke-linejoin="round" fill="var(--bg-card)"/>
+          <path d="m87 43 6 6M72 58l6 6"/>
+        </g>
       </svg>
       <h3>{{ snapshot ? '此版本没有正文' : running ? '正在起草需求文档…' : '从一份草稿开始' }}</h3>
       <p v-if="!snapshot && !running">讨论中的方案和决定会整理到这里。</p>

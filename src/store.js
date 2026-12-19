@@ -28,6 +28,9 @@ import {
   DB_EDIT_KEYS, DB_DIALECTS, DIALECT_LABEL,
 } from './db-design.js';
 import {
+  analyzeTaskPlan, normalizeTasksData, addTaskItem, updateTaskItem, removeTaskItem,
+} from './tasks.js';
+import {
   createRunState,
   transitionRun,
   isRunActive,
@@ -92,6 +95,10 @@ export const currentFunctions = () => currentApiFlow()?.functions || [];
 export const currentTasks = () => activeSession()?.stages?.tasks?.data || null;
 export const currentImplement = () => activeSession()?.stages?.implement?.data || null;
 export const currentDbDesign = () => activeSession()?.stages?.dbDesign?.data || null;
+export const isDbDesignConfirmed = (session = activeSession()) =>
+  !!(session?.stages?.dbDesign?.data && session?.stages?.dbDesign?.confirmed);
+export const isTasksConfirmed = (session = activeSession()) =>
+  !!(session?.stages?.tasks?.data && session?.stages?.tasks?.confirmed);
 export const dbDialectOf = () => DB_DIALECTS.some(d => d.value === S.dbDialect) ? S.dbDialect : (currentDbDesign()?.dialect || 'mysql');
 export const setTerminalState = (state) => { Object.assign(S.terminal, state); };
 
@@ -265,7 +272,7 @@ let unwireRunEvents = null;
 let beforeUnloadWired = false;
 
 function hydrateDaemonRun(item) {
-  if (!item || typeof item !== 'object') return;
+  if (!item || typeof item !== 'object' || item.meta?.taskQueue) return;
   const status = String(item.status || '').trim();
   if (!isRunActive({ status })) return;
   const sessionKey = resolveRunSessionKey(item);
@@ -347,6 +354,7 @@ export async function initApp() {
   S.sessionSeq = Math.max(0, ...S.sessions.map(s => Number(s.id) || 0));
   syncDbSessionUi(activeSession());
   hydrateActiveDaemonRuns();
+  for (const session of S.sessions) void recoverImplementation(session);
 
   // 关闭窗口或刷新前同步排入主进程保存队列，避免最后 300ms 防抖期内的修改丢失
   if (!beforeUnloadWired && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -662,6 +670,11 @@ function adaptRunEvent(event, sessionKey) {
 const TERMINAL_RUN_STATE_SET = new Set(TERMINAL_RUN_STATES);
 
 function handleRunEvent(event) {
+  if (event?.stage === 'implement' || event?.type === 'plan:progress') {
+    const owner = S.sessions.find(s => s.stages?.implement?.data?.executionId === event.runId && !!event.runId);
+    if (owner) return receiveQueueEvent(owner, event);
+    if (event.taskQueue || event.queue || event.data?.queue) return;
+  }
   const sessionKey = resolveRunSessionKey(event);
   if (sessionKey == null) return;
   const fsmEv = adaptRunEvent(event, sessionKey);
@@ -1073,8 +1086,17 @@ function onDbDesignArrived(s, prevData, data) {
 export function setStage(stage) {
   const s = activeSession();
   if (!s || !ENABLED_STAGES.includes(stage)) return;
+  if (implementing(s) && stage !== 'implement') { showToast('请等待执行结束或取消队列'); return; }
   if (stage === 'dbDesign' && !isDiscussionComplete(s)) {
     showToast('请先完成需求讨论并确认需求文档');
+    return;
+  }
+  if (stage === 'tasks' && !isDbDesignConfirmed(s)) {
+    showToast('请先确认数据库表设计');
+    return;
+  }
+  if (stage === 'implement' && !isTasksConfirmed(s)) {
+    showToast('请先确认任务拆分');
     return;
   }
   s.stage = stage;
@@ -1093,14 +1115,23 @@ export function backToDiscussion() {
   persistSessions();
   showToast(from === 'dbDesign'
     ? '已返回需求讨论；数据库表设计已保留，可随时回到该 Tab'
+    : from === 'tasks'
+    ? '已返回需求讨论；表设计与任务清单已保留，可随时切回'
     : '已回到需求讨论，可继续补充或修改');
 }
 
 export async function confirmAndAdvance(stage) {
   const s = activeSession();
   if (!s || !s.stages?.[stage]?.data) return;
+  if (implementing(s)) return;
+  if (stage === 'tasks') {
+    const { stats } = analyzeTaskPlan(s.stages.tasks.data);
+    if (!isDbDesignConfirmed(s) || !stats.total || stats.issueCount || stats.conflictCount) {
+      showToast('请先确认表设计并修复任务冲突'); return;
+    }
+  }
   s.stages[stage].confirmed = true;
-  const nextMap = { dbDesign: 'bizFlow', bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
+  const nextMap = { dbDesign: 'tasks', bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
   const nextStage = nextMap[stage];
   if (!nextStage || !ENABLED_STAGES.includes(nextStage)) {
     persistSessions();
@@ -1110,9 +1141,7 @@ export async function confirmAndAdvance(stage) {
   s.stage = nextStage;
   S.currentFn = 'all';
   persistSessions();
-  if (!s.stages[nextStage]?.data) {
-    await runStage(nextStage);
-  }
+  showToast(`✓ ${STAGE_LABELS[stage] || stage}已确认，已进入${STAGE_LABELS[nextStage] || nextStage}`);
 }
 
 /* ---------------- 执行阶段提示词与侧信道提取 ---------------- */
@@ -1177,6 +1206,12 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
     showToast('请先完成需求讨论，再生成数据库表设计');
     return false;
   }
+  if (targetStage === 'tasks' && !isDbDesignConfirmed(s)) {
+    showToast('请先确认数据库表设计，再拆分任务');
+    return false;
+  }
+  if (targetStage === 'implement') return startImplementation(extra);
+  if (implementing(s)) return false;
   // 提炼画像同理：四步草稿全部定稿后才放行，界面上的按钮和提示用的是同一个判断。
   if (targetStage === 'digest') {
     const why = digestBlockReason(s);
@@ -1207,6 +1242,7 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
         dbDialect: S.dbDialect,
         ...(DOWNSTREAM_STAGES.has(targetStage) ? { dbDesign: s.stages.dbDesign?.data || null } : {}),
         ...(extra.dbAdjust ? { dbDesign: s.stages.dbDesign?.data || null, dbAdjust: String(extra.dbAdjust) } : {}),
+        ...(extra.tasksAdjust ? { tasks: s.stages.tasks?.data || null, tasksAdjust: String(extra.tasksAdjust) } : {}),
       }
     }));
     if (!ownsRequest(op)) return !!op.ok;
@@ -1221,6 +1257,126 @@ export function cancelAnalysis() { abortSessionRequest(activeSession()); }
 
 /* ---------------- v2：守护进程后台阶段运行（多需求 / 多阶段并行，互不串台） ---------------- */
 
+export const implementationRun = (s = activeSession()) => s && S.runs[runSlotKey(s.id, 'implement')];
+export const implementing = (s = activeSession()) => isRunActive(implementationRun(s));
+
+export function implementationBlockReason(s = activeSession()) {
+  if (!isTasksConfirmed(s)) return '请先确认任务拆分';
+  if (!isDiscussionComplete(s) || !isDbDesignConfirmed(s)) return '请先确认需求文档和表设计';
+  if (stageStaleness('tasks', s).status === 'stale' || stageStaleness('dbDesign', s).status === 'stale') return '请先核对上游变更';
+  const { stats } = analyzeTaskPlan(s.stages.tasks.data);
+  if (!stats.total || stats.issueCount || stats.conflictCount) return '请先修复任务依赖或文件冲突';
+  return requestBlockReason(s);
+}
+
+export async function cancelImplementationTask(taskId) {
+  const run = implementationRun();
+  if (!isRunActive(run) || !run.requestId || !taskId) return;
+  try {
+    const reply = await api.runCancel({ runId: run.requestId, taskId });
+    if (!reply?.ok) showToast(reply?.error || '取消任务失败');
+  } catch (err) { showToast(err.message); }
+}
+
+// Persist the parent id before IPC. Progress can arrive before runStart resolves.
+// A reset, newer plan or replay must never overwrite a later run.
+function receiveQueueEvent(s, event) {
+  const slot = s?.stages?.implement;
+  const data = slot?.data;
+  if (!data?.executionId || data.executionId !== event.runId || !data.pending) return;
+  const key = runSlotKey(s.id, 'implement');
+  const run = S.runs[key];
+  if (!run || run.requestId !== event.runId || (event.seq && event.seq <= (data.lastSeq || 0))) return;
+  if (event.seq) data.lastSeq = event.seq;
+  if (event.type === 'plan:progress') {
+    data.queue = event.queue;
+    data.results = event.queue.tasks.filter(t => t.result).map(t => ({ ...t.result, taskId: t.taskId }));
+    persistSessions();
+    return;
+  }
+  const ev = adaptRunEvent(event, s.id);
+  if (!ev) return;
+  if (ev.type === 'COMPLETE' && run.status === 'queued') run.status = 'running';
+  const next = transitionRun(run, ev);
+  S.runs[key] = next;
+  if (!TERMINAL_RUN_STATE_SET.has(next.status)) return;
+  data.pending = false;
+  if (next.status === 'completed' && next.result?.queue) {
+    Object.assign(data, next.result);
+    slot.confirmed = data.queue.tasks.every(t => t.status === 'done');
+  } else {
+    data.error = next.status === 'canceled' ? '队列已取消，已汇总的改动仍保留在独立工作目录。' : next.error || '队列运行失败';
+  }
+  slot.updatedAt = new Date().toISOString();
+  if (s.id === S.activeId) showToast(data.error || data.summary);
+  persistSessions(true);
+}
+
+async function recoverImplementation(s) {
+  const data = s.stages.implement?.data;
+  if (!data?.pending || !data.executionId || typeof api.runEvents !== 'function') return;
+  const key = runSlotKey(s.id, 'implement');
+  const id = data.executionId;
+  S.runs[key] = createRunState({ status: 'running', requestId: id, sessionId: s.id, stage: 'implement' });
+  try {
+    const reply = await api.runEvents({ runId: id, sinceSeq: data.lastSeq || 0 });
+    for (const e of Array.isArray(reply) ? reply : reply?.events || []) {
+      receiveQueueEvent(s, { ...e.payload, ...e, runId: id });
+    }
+    if (!data.pending) return;
+    const runs = await api.runList({ stage: 'implement', activeOnly: true });
+    if ((Array.isArray(runs) ? runs : runs?.runs || []).some(r => (r.id || r.runId) === id && isRunActive(r))) return;
+    const tail = await api.runEvents({ runId: id, sinceSeq: data.lastSeq || 0 });
+    for (const e of Array.isArray(tail) ? tail : tail?.events || []) receiveQueueEvent(s, { ...e.payload, ...e, runId: id });
+    if (data.pending) throw new Error('后台运行已中断，请检查工作目录。');
+  } catch (error) {
+    receiveQueueEvent(s, { type: 'run:failed', runId: id, error: error.message });
+  }
+}
+
+export async function startImplementation({ retryTaskId = '', resume = false } = {}) {
+  const s = activeSession();
+  if (!s || implementing(s)) return false;
+  const reason = implementationBlockReason(s);
+  if (reason) { showToast(reason); return false; }
+  const old = s.stages.implement;
+  const previous = resume || retryTaskId ? old.data?.queue : null;
+  if ((resume || retryTaskId) && (!previous || stageStaleness('implement', s).status === 'stale')) {
+    showToast('任务已变更，请重新运行');
+    return false;
+  }
+  const id = crypto.randomUUID();
+  const payload = plain({
+    taskQueue: true, stage: 'implement', runId: id, cwd: s.projectRoot || S.config.root,
+    requirementId: s.daemonRequirementId || String(s.id), requirementName: s.name,
+    frontendRel: s.frontend || S.config.frontend || '', backendRel: s.backend || S.config.backend || '',
+    notes: composeRequirementNotes(s),
+    stages: { tasks: { data: s.stages.tasks.data }, dbDesign: { data: s.stages.dbDesign.data } },
+    ...(previous ? { resumeRunId: previous.runId, retryTaskId } : {}),
+  });
+  const key = runSlotKey(s.id, 'implement');
+  S.runs[key] = createRunState({ status: 'queued', requestId: id, stage: 'implement', sessionId: s.id, startedAt: Date.now() });
+  s.stages.implement = {
+    data: { executionId: id, pending: true, results: [], queue: previous, nextSteps: [] },
+    confirmed: false, updatedAt: new Date().toISOString(), lineage: createLineage('implement', currentUpstreamHeads(s)),
+  };
+  await persistSessions(true);
+  if (s.stages.implement.data?.executionId !== id || !S.sessions.includes(s)) return false;
+  try {
+    const reply = await api.runStart(payload);
+    if (reply?.ok && reply.runId === id) return true;
+    throw new Error(reply?.error || '后台未接受计划请求');
+  } catch (err) {
+    if (s.stages.implement.data?.executionId === id && !s.stages.implement.data.lastSeq) {
+      s.stages.implement = old;
+      delete S.runs[key];
+      persistSessions(true);
+      showToast(err.message, 5000);
+    }
+    return false;
+  }
+}
+
 /**
  * 经 daemon `run:start` 启动一个后台阶段运行。
  * 运行态按 `${sessionId}:${stage}` 独立跟踪，同一需求的不同阶段可并行，互不覆盖。
@@ -1228,6 +1384,8 @@ export function cancelAnalysis() { abortSessionRequest(activeSession()); }
 export async function startDaemonStageRun(targetStage = currentStage(), extra = {}) {
   const s = activeSession();
   if (!s || !targetStage) return null;
+  if (targetStage === 'implement') return await startImplementation(extra) ? implementationRun(s) : null;
+  if (implementing(s)) return null;
   if (typeof api?.runStart !== 'function') {
     showToast('当前环境不支持后台运行', 2600);
     return null;
@@ -1235,6 +1393,10 @@ export async function startDaemonStageRun(targetStage = currentStage(), extra = 
   const current = s.discussion?.version ? discussionNotes(s.discussion) : '';
   if (targetStage === 'dbDesign' && !isDiscussionComplete(s)) {
     showToast('请先确认需求文档');
+    return null;
+  }
+  if (targetStage === 'tasks' && !isDbDesignConfirmed(s)) {
+    showToast('请先确认数据库表设计');
     return null;
   }
   const draft = current
@@ -1259,6 +1421,7 @@ export async function startDaemonStageRun(targetStage = currentStage(), extra = 
     stages: stagesPayload,
     dbDialect: S.dbDialect,
     ...(extra?.dbAdjust ? { dbAdjust: String(extra.dbAdjust) } : {}),
+    ...(extra?.tasksAdjust ? { tasksAdjust: String(extra.tasksAdjust) } : {}),
   };
   const slotKey = runSlotKey(s.id, targetStage);
   const cur = S.runs[slotKey];
@@ -2123,6 +2286,62 @@ export async function adjustDbDesign(instruction) {
   if (!text) { showToast('请输入调整指令', 2200); return false; }
   if (!s.stages?.dbDesign?.data) { showToast('请先生成表设计', 2200); return false; }
   return runStage('dbDesign', { dbAdjust: text });
+}
+
+/* ---------------- v1.4：拆分任务（tasks）本地编辑与自然语言调整 ---------------- */
+function mutateTasks(updater) {
+  const s = activeSession();
+  if (!s?.stages?.tasks?.data) return false;
+  const next = updater(s.stages.tasks.data);
+  if (!next) return false;
+  s.stages.tasks.data = next;
+  s.stages.tasks.confirmed = false;
+  s.stages.tasks.manual = true;
+  s.stages.tasks.updatedAt = new Date().toISOString();
+  invalidateDownstreamConfirmed(s, 'tasks');
+  S.dataRev += 1;
+  persistSessions();
+  return true;
+}
+
+export async function adjustTasks(instruction) {
+  const s = activeSession();
+  const text = String(instruction || '').trim();
+  if (!s) return false;
+  if (!text) { showToast('请输入调整指令', 2200); return false; }
+  if (!s.stages?.tasks?.data) { showToast('请先拆分任务', 2200); return false; }
+  return runStage('tasks', { tasksAdjust: text });
+}
+
+export function addTask(partial = {}) {
+  const s = activeSession();
+  if (!s) return false;
+  if (!s.stages.tasks.data) {
+    s.stages.tasks.data = { summary: '', tasks: [] };
+  }
+  return mutateTasks(data => addTaskItem(data, partial));
+}
+
+export function updateTask(taskId, patch = {}) {
+  return mutateTasks(data => updateTaskItem(data, taskId, patch));
+}
+
+export function removeTask(taskId) {
+  return mutateTasks(data => {
+    const next = removeTaskItem(data, taskId);
+    if (!next || !next.tasks.length) {
+      showToast('至少保留一项任务；如需重来请点击重新拆分', 2600);
+      return null;
+    }
+    return next;
+  });
+}
+
+export function updateTasksSummary(summary) {
+  return mutateTasks(data => {
+    const base = normalizeTasksData(data);
+    return base ? { ...base, summary: String(summary ?? '').trim() } : null;
+  });
 }
 
 /** FR-25：导出文本文件：优先走主进程保存对话框，不可用时回退为浏览器下载 */

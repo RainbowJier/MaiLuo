@@ -873,7 +873,8 @@ export function createDaemonBridge({
 
   async function runStart(payload = {}) {
     const p = isPlainObject(payload) ? payload : {};
-    const res = await dispatch('run.start', p, async () => {
+    // Older daemons must reject the new operation instead of executing a full stage in the source directory.
+    const res = await dispatch(p.taskQueue ? 'run.plan' : 'run.start', p, async () => {
       if (p.requirementId && memoryStore) {
         memoryStore.ensureRequirement({
           id: p.requirementId,
@@ -887,7 +888,7 @@ export function createDaemonBridge({
       }
       return await inProcessRunner.startRun(p);
     });
-    if (mode === 'daemon') {
+    if (mode === 'daemon' && res?.ok !== false) {
       const runId = res?.runId || res?.id || res?.activeRunId;
       if (runId) {
         subscribeRunSse(runId, { requirementId: p.requirementId, stage: p.stage });

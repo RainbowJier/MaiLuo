@@ -21,7 +21,7 @@ const phaseInfo = computed(() => {
     case RUN_STATES.QUEUED:
       return { label: '排队中', cls: 'queued' };
     case RUN_STATES.RUNNING:
-      return { label: '分析中', cls: 'running' };
+      return { label: r.stage === 'implement' ? '执行中' : '分析中', cls: 'running' };
     case RUN_STATES.VALIDATING:
       return { label: '校验契约', cls: 'validating' };
     case RUN_STATES.REPAIRING: {

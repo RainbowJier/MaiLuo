@@ -333,9 +333,9 @@ test('stage-plugins: registry order, lookup, listEnabledPlugins, canEnter gates,
   assert.equal(getStagePlugin('dbDesign').readOnly, true);
   assert.equal(getStagePlugin('nonexistent'), null);
 
-  // 默认按 ENABLED_STAGES 返回 discuss + dbDesign
+  // 默认按 ENABLED_STAGES 返回 discuss + dbDesign + tasks + implement
   const defaultEnabled = listEnabledPlugins();
-  assert.deepEqual(defaultEnabled.map(p => p.key), ['discuss', 'dbDesign']);
+  assert.deepEqual(defaultEnabled.map(p => p.key), ['discuss', 'dbDesign', 'tasks', 'implement']);
 
   // 自定义开放列表仍按 order 升序排列
   const customEnabled = listEnabledPlugins(['tasks', 'discuss', 'apiFlow']);

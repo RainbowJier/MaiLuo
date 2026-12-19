@@ -136,9 +136,9 @@ const RAW_PLUGINS = [
     key: 'tasks',
     label: STAGE_LABELS.tasks,
     order: 5,
-    dependsOn: Object.freeze(['dbDesign', 'apiFlow']),
+    dependsOn: Object.freeze(['discuss', 'dbDesign']),
     readOnly: true,
-    canEnter: makeCanEnter(['dbDesign', 'apiFlow']),
+    canEnter: makeCanEnter(['discuss', 'dbDesign']),
     badge(session) {
       const slot = session?.stages?.tasks;
       const count = Array.isArray(slot?.data?.tasks) ? slot.data.tasks.length : 0;
@@ -149,9 +149,9 @@ const RAW_PLUGINS = [
     key: 'implement',
     label: STAGE_LABELS.implement,
     order: 6,
-    dependsOn: Object.freeze(['dbDesign', 'apiFlow', 'tasks']),
+    dependsOn: Object.freeze(['discuss', 'dbDesign', 'tasks']),
     readOnly: false,
-    canEnter: makeCanEnter(['dbDesign', 'apiFlow', 'tasks']),
+    canEnter: makeCanEnter(['discuss', 'dbDesign', 'tasks']),
     badge(session) {
       const slot = session?.stages?.implement;
       const results = Array.isArray(slot?.data?.results) ? slot.data.results : [];

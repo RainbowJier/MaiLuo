@@ -20,6 +20,8 @@ import {
   createStageValidator,
   enforceToolPolicy
 } from '../daemon/stage-runner.mjs';
+import { startDaemon } from '../daemon/index.mjs';
+import { createDaemonClient } from '../daemon/client.mjs';
 import { createWorktreeManager } from '../daemon/worktree.mjs';
 import { createTaskRunnerPool, mergeUsage } from '../daemon/task-runner.mjs';
 
@@ -29,6 +31,106 @@ function withTempDir(prefix, fn) {
     .then(() => fn(dir))
     .finally(() => rmSync(dir, { recursive: true, force: true }));
 }
+
+test('real Git queue publishes successful siblings, isolates out-of-scope changes and retries only unfinished tasks', async () => {
+  await withTempDir('mailuo-queue-', async root => {
+    const git = initTempGitRepo(root);
+    const original = git('rev-parse', 'HEAD');
+    let calls = [];
+    let release;
+    const both = new Promise(resolve => { release = resolve; });
+    const provider = {
+      id: 'test-queue',
+      async *execute({ cwd, userPrompt }) {
+        const id = userPrompt.match(/本次只处理任务 "(T\d)"/)[1];
+        calls.push(id);
+        if (id === 'T2' || id === 'T3') {
+          assert.equal(readFileSync(path.join(cwd, 'T1.txt'), 'utf8'), 'T1');
+          if (calls.length === 3) release();
+          await both;
+        }
+        if (id === 'T4') {
+          assert.ok(existsSync(path.join(cwd, 'T2.txt')) && existsSync(path.join(cwd, 'T3.txt')));
+        }
+        if (id === 'T3' && calls.filter(x => x === id).length === 1) writeFileSync(path.join(cwd, 'unexpected'), 'wrong');
+        writeFileSync(path.join(cwd, id + '.txt'), id);
+        yield { type: 'result', structuredOutput: { results: [{ taskId: id, status: 'done' }] } };
+      },
+    };
+    const runner = createStageRunner({ provider, worktreeManager: createWorktreeManager(), maxConcurrency: 2 });
+    const tasks = [[], [1], [1], [2,3]].map((deps, i) => ({
+      id: 'T' + (i+1), title: 'task ' + i, deps: deps.map(n => 'T' + n), files: ['T' + (i+1) + '.txt'],
+    }));
+    const params = { stage: 'implement', requirementId: 'req-1', taskQueue: true, cwd: root, stages: { tasks: { data: { tasks } } } };
+    try {
+      const first = await runner.startRun(params);
+      assert.equal((await runner.startRun(params)).code, 'DUPLICATE_ACTIVE_RUN');
+      const a = await first.done;
+      assert.equal(a.status, 'completed', a.error);
+      assert.deepEqual(a.result.queue.tasks.map(t => t.status), ['done', 'done', 'failed', 'blocked']);
+      assert.ok(!existsSync(path.join(a.result.queue.workspace.worktreePath, 'unexpected')));
+      const second = await runner.startRun({ ...params, resumeRunId: first.runId, retryTaskId: 'T3' });
+      const b = await second.done;
+      assert.equal(b.status, 'completed', b.error);
+      assert.deepEqual(b.result.queue.tasks.map(t => t.status), ['done','done','done','done']);
+      assert.equal(b.result.queue.tasks[2].attempt, 2);
+      assert.equal(calls.length, 5);
+      assert.equal(git('rev-parse', 'HEAD'), original);
+      assert.ok(!existsSync(path.join(root, 'T1.txt')));
+      assert.ok(existsSync(path.join(b.result.queue.workspace.worktreePath, 'T4.txt')));
+    } finally { await runner.dispose(); }
+  });
+});
+
+test('run.plan streams real task events, handles cancellation, and resumes from SQLite after daemon restart', {timeout: 30000}, async () => {
+  await withTempDir('mailuo-plan-rpc-', async dir => {
+    const root = path.join(dir, 'repo');
+    mkdirSync(root);
+    const git = initTempGitRepo(root);
+    const cwd = path.join(root, 'src');
+    let attempts = 0;
+    const provider = {
+      id: 'test-worker',
+      async *execute(spec, signal) {
+        assert.equal(path.basename(spec.cwd), 'src');
+        if (++attempts === 1) {
+          await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
+          return;
+        }
+        writeFileSync(path.join(spec.cwd, 'test.txt'), 'fixed');
+        yield { type: 'result', text: JSON.stringify({results: [{taskId:'a', status:'done'}]}) };
+      },
+    };
+    const job = { requirementId: 'local-1', cwd, stages: { tasks: { data: { tasks: [
+      {id:'a', title:'任务', files:['test.txt']},
+    ] } } } };
+    const options = { dataDir: path.join(dir, 'data'), migrateLegacy: false, port: 0, provider };
+    const connect = rt => createDaemonClient({ endpoint: rt.info.endpoint, token: rt.token });
+    let runtime = await startDaemon(options);
+    try {
+      let client = connect(runtime);
+      const first = await client.call('run.plan', job);
+      for (let i = 0; !attempts && i < 100; i++) await new Promise(r => setTimeout(r, 50));
+      assert.equal(attempts, 1);
+      const stop = await client.call('run.cancel', {runId:first.runId, taskId:'a'});
+      assert.ok(stop.ok);
+      const events = [];
+      await client.subscribeRunEvents(first.runId, {onEvent: e => events.push(e)});
+      assert.ok(events.some(e => e.type === 'plan:progress' && e.payload.queue.tasks[0].status === 'running'));
+      assert.equal(events.at(-1).payload.data.queue.tasks[0].status, 'canceled');
+      await runtime.shutdown();
+      runtime = await startDaemon(options);
+      client = connect(runtime);
+      const second = await client.call('run.plan', {...job, resumeRunId: first.runId, retryTaskId: 'a'});
+      await client.subscribeRunEvents(second.runId, {onEvent:e => events.push(e)});
+      const end = events.at(-1).payload.data.queue;
+      assert.equal(end.tasks[0].status, 'done', end.tasks[0].error);
+      assert.equal(end.tasks[0].attempt, 2);
+      assert.equal(git('show', end.workspace.head + ':src/test.txt'), 'fixed');
+      assert.equal(existsSync(path.join(cwd, 'test.txt')), false);
+    } finally { await runtime.shutdown(); }
+  });
+});
 
 function initTempGitRepo(dir) {
   const git = (...args) => execFileSync('git', args, { cwd: dir, windowsHide: true, encoding: 'utf8' });

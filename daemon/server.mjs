@@ -675,11 +675,17 @@ export function createDaemonServer({
         const evt = p.event && typeof p.event === 'object' ? p.event : p;
         return publishRunEvent(runId, evt, { persist: p.persist !== false });
       }
+      case 'run.plan':
       case 'run.start': {
         const r = requireRunner();
         const fn = r.startRun || r.start;
         if (typeof fn !== 'function') throw makeRpcError(-32601, 'runner.startRun is not implemented');
-        return await fn.call(r, sanitizeRpcRunParams(p));
+        const job = sanitizeRpcRunParams(p);
+        if (method === 'run.plan') {
+          job.stage = 'implement';
+          job.taskQueue = true;
+        }
+        return await fn.call(r, job);
       }
       case 'run.cancel': {
         const r = requireRunner();

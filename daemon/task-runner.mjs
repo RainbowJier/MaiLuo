@@ -373,6 +373,7 @@ export function createTaskRunnerPool({
   function emitEvent(run, event) {
     const envelope = {
       ...event,
+      ...(run.job.executePlan ? { taskQueue: true } : {}),
       runId: run.runId,
       requirementId: run.requirementId,
       stage: run.stage,
@@ -447,6 +448,20 @@ export function createTaskRunnerPool({
     try {
       if (controller.signal.aborted) {
         throw controller.signal.reason || new Error(run.cancelReason || 'Canceled');
+      }
+
+      // An implementation plan owns one public run. Its individual Pi invocations
+      // use a separate bounded worker pool to avoid waiting on the parent slot.
+      if (job.executePlan) {
+        emitEvent(run, { type: 'run:started' });
+        notifyRunUpdate(run);
+        const result = await job.executePlan({
+          signal: controller.signal, provider: resolvedProvider,
+          emit: event => emitEvent(run, event),
+        });
+        controller.signal.throwIfAborted();
+        finishRun(run, 'completed', { result }, { type: 'run:completed', data: result });
+        return;
       }
 
       if (useWorktree) {

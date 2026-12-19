@@ -333,6 +333,41 @@ html[data-theme="dark"] .dc-send { color: var(--bg-main); }
 .dc-empty-doc { flex: 1; min-height: 0; overflow-y: auto; text-align: center; padding: 18px 14px; display: flex; flex-direction: column; align-items: center; }
 .dc-empty-doc > * { flex: none; }
 .dc-empty-doc .dc-sheet { width: 108px; margin: auto 0 15px; }
+/* The pen rotates about its nib at (70, 66). Lift on the return stroke. */
+.dc-sheet .dc-ink { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .dc-sheet.writing { --writing-period: 1.85s; }
+  .dc-sheet.writing .dc-pen {
+    transform-box: view-box;
+    transform-origin: 70px 66px;
+    animation: dc-write var(--writing-period) ease-in-out infinite;
+  }
+  .dc-sheet.writing .dc-ink {
+    stroke-dasharray: 1;
+    animation: dc-underline var(--writing-period) linear infinite;
+  }
+}
+@keyframes dc-write {
+  0%, 100% { transform: translate(-23px, -4px) rotate(-5deg); }
+  13% { transform: translate(-16px, -4px) rotate(2deg); }
+  18% { transform: translate(-17px, -6px) rotate(-1deg); }
+  33% { transform: translate(-10px, -4px) rotate(4deg); }
+  39% { transform: translate(-11px, -5.5px) rotate(1deg); }
+  54% { transform: translate(-3px, -4px) rotate(5deg); }
+  59% { transform: translate(-4px, -6px) rotate(2deg); }
+  74% { transform: translate(6px, -4px) rotate(6deg); }
+  81% { transform: translate(7px, -7px) rotate(4deg); }
+  93% { transform: translate(-21px, -10px) rotate(-7deg); }
+}
+@keyframes dc-underline {
+  0% { stroke-dashoffset: 1; opacity: 0; }
+  3% { opacity: 1; }
+  13%, 18% { stroke-dashoffset: .76; }
+  33%, 39% { stroke-dashoffset: .55; }
+  54%, 59% { stroke-dashoffset: .31; }
+  74%, 81% { stroke-dashoffset: 0; opacity: 1; }
+  95%, 100% { stroke-dashoffset: 0; opacity: 0; }
+}
 .dc-empty-doc .btn-secondary { margin-top: 18px; background: var(--bg-card); }
 .dc-empty-doc > :last-child { margin-bottom: auto; }
 .dc-doc-foot, .dc-revisions { flex: none; flex-wrap: wrap; color: var(--dc-muted); font-size: 12.5px; padding: 12px var(--dc-pad); }

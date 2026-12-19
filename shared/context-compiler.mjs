@@ -560,7 +560,7 @@ function buildSystemPrompt(stage, { dbDialect }) {
     case 'tasks':
       return [
         '你是技术负责人。保持只读，严禁修改任何文件。',
-        '基于已确认的数据库表设计、业务流程与接口链路，将开发工作拆分为可并行实现的工程任务 JSON（summary / tasks），并行任务的 files 必须互不重叠，依赖关系通过 deps 明确标注。',
+        '基于已确认的需求文档（含核心流程与业务决策）与数据库表设计（如已有业务流程或接口链路亦一并参考），将开发工作拆分为可并行实现的工程任务 JSON（summary / tasks），并行任务的 files 必须互不重叠，依赖关系通过 deps 明确标注。',
       ].join('\n');
     case 'implement':
       return [
@@ -572,7 +572,7 @@ function buildSystemPrompt(stage, { dbDialect }) {
   }
 }
 
-function buildTaskInstruction(stage, { dbDialect, dbAdjust }) {
+function buildTaskInstruction(stage, { dbDialect, dbAdjust, tasksAdjust }) {
   const dialect = DB_DIALECT_LABEL[dbDialect] ? dbDialect : 'mysql';
   switch (stage) {
     case 'discuss':
@@ -588,7 +588,9 @@ function buildTaskInstruction(stage, { dbDialect, dbAdjust }) {
     case 'apiFlow':
       return '【输出任务】输出前后端接口节点流程图 JSON（{ "file", "functions": [...] }），数据读写步骤需与已确认数据库表设计的表名、字段、索引及逻辑关联保持一致。';
     case 'tasks':
-      return '【输出任务】输出可并行执行的工程任务清单 JSON（{ "summary", "tasks": [...] }），包含建表/迁移、后端服务、前端页面等任务，并确保并行任务文件路径互不重叠。';
+      return tasksAdjust
+        ? '【输出任务】在当前任务清单基础上按调整指令做最小改动，输出完整的工程任务清单 JSON（{ "summary", "tasks": [...] }），确保并行任务文件路径互不重叠且 deps 无环。'
+        : '【输出任务】输出可并行执行的工程任务清单 JSON（{ "summary", "tasks": [...] }），包含建表/迁移、后端服务、前端页面等任务，并确保并行任务文件路径互不重叠且 deps 无环。';
     case 'implement':
       return '【输出任务】严格按任务清单、接口契约与数据库表设计实现代码并运行验证，最后输出实现汇总 JSON（{ "summary", "results": [...], "nextSteps": [...] }）。';
     default:
@@ -705,6 +707,7 @@ export function compileStageContext({
   existingSchema = null,
   dbDialect = 'mysql',
   dbAdjust = '',
+  tasksAdjust = '',
   frontendRel = '',
   backendRel = '',
   entryRel = '',
@@ -745,8 +748,11 @@ export function compileStageContext({
   const adjustText = String(dbAdjust || '').trim()
     ? `【调整模式指令】\n${String(dbAdjust).trim()}`
     : '';
+  const tasksAdjustText = String(tasksAdjust || '').trim()
+    ? `【任务调整指令】\n${String(tasksAdjust).trim()}`
+    : '';
 
-  const taskInstruction = buildTaskInstruction(stage, { dbDialect: dialect, dbAdjust });
+  const taskInstruction = buildTaskInstruction(stage, { dbDialect: dialect, dbAdjust, tasksAdjust });
 
   // Priority levels: 1 = critical (keep last), 2 = core upstream contract, 3 = supporting, 4 = background (trim/drop first)
   const sections = [];
@@ -794,11 +800,13 @@ export function compileStageContext({
       break;
 
     case 'tasks':
-      push('apiFlow', 2, apiFlowText, 240);
+      if (tasksAdjustText) push('tasksAdjust', 1, tasksAdjustText, 80);
+      if (tasksAdjustText && tasksText) push('currentTasks', 2, tasksText, 240);
       push('dbDesign', 2, dbDesignText, 220);
+      push('draftDecisions', 2, draftText, 200);
+      push('apiFlow', 3, apiFlowText, 200);
       push('bizFlow', 3, bizFlowText, 160);
       push('profile', 3, profileText, 120);
-      push('draftDecisions', 4, draftText, 120);
       push('notes', 4, notesText, 100);
       break;
 

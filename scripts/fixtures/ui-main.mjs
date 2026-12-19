@@ -314,6 +314,10 @@ ipcMain.handle('revision:rollback', async (_e, payload = {}) => {
 });
 ipcMain.handle('run:start', async (_e, payload = {}) => {
   record('run:start', payload);
+  if (payload.taskQueue) {
+    win.webContents.send('run:event', { stage: 'implement', runId: payload.runId, taskQueue: true, type: 'run:started', seq: 1 });
+    return { ok: true, runId: payload.runId };
+  }
   return { ok: false, error: 'Daemon 未就绪' };
 });
 ipcMain.handle('run:cancel', async (_e, payload = {}) => {
@@ -575,6 +579,9 @@ async function handle(cmd) {
     }
     case 'screenshot':
       return screenshot(cmd.name);
+    case 'queue-event':
+      win.webContents.send('run:event', cmd.event);
+      return true;
     case 'event': {
       emitTerminal(cmd.event);
       return true;

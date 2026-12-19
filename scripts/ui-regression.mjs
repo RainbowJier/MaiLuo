@@ -860,12 +860,32 @@ async function testDiscussionScenario() {
 async function testDiscussionSeed() {
   const name = '收银优惠券方案';
   await resetScenario([makeSession(1, name)]);
+  assert(await evalJs("getComputedStyle(document.querySelector('.dc-pen')).animationName === 'none'"), 'idle pen stays still');
   await click(byId('discuss-seed'));
   const req = await waitDiscussionRequest(name, '起草');
   assert(await enabled('discuss-input') && !await visible('discuss-send') && !await visible('discuss-seed') && await visible('discuss-stop')
     && await evalJs(`!!document.querySelector('${byId('discussion')} [role="status"]')`),
     'seeding must show progress, a stop button and an editable composer');
-  await shot('05-seed-busy');
+  try {
+    await rpc.call('motion-preference', { value: 'no-preference' });
+    const probe = await evalJs(`(async () => {
+      const pen = document.querySelector('.dc-sheet.writing .dc-pen');
+      const paper = pen.parentElement.querySelector('rect');
+      const a = pen.getAnimations()[0];
+      await a.ready;
+      const points = [];
+      for (const f of [0, .33, .74, .93]) {
+        a.currentTime = a.effect.getTiming().duration * f;
+        points.push([pen.getBoundingClientRect().left, paper.getBoundingClientRect().left]);
+      }
+      return points;
+    })()`);
+    assert(probe[2][0] - probe[0][0] > 20 && probe[2][0] - probe[3][0] > 16 && probe.every(p => p[1] === probe[0][1]),
+      'only pen travels across paper and returns', probe);
+    await shot('05-seed-busy');
+    await rpc.call('motion-preference', { value: 'reduce' });
+    assert(await evalJs("getComputedStyle(document.querySelector('.dc-pen')).animationName === 'none'"), 'reduced motion keeps pen still');
+  } finally { await rpc.call('motion-preference', { value: null }); }
   await click('.dc-compose .dc-row');
   const draft = '继续讨论用券范围';
   await typeText(draft);
@@ -873,6 +893,7 @@ async function testDiscussionSeed() {
   assert(await readValue('discuss-input') === draft && (await pendingRequests('inject')).length === 1,
     'clicking the composer background must allow drafting without submitting while busy');
   const saved = await finishTurn(req, QUESTION_REPLY);
+  assert(await evalJs("!document.querySelector('.dc-sheet.writing')"), 'completed draft stops writing');
   assert(saved.input === draft && await readValue('discuss-input') === draft && await enabled('discuss-send'),
     'the reply must preserve the next draft and unlock sending');
   assert(saved.version === 1 && saved.messages[0].role === 'user' && saved.messages[0].text.includes(name)
@@ -1253,6 +1274,7 @@ async function testDiscussionErrorRetry() {
     await waitFor(() => enabled('discuss-retry'), 'discussion retry available');
     const alert = await evalJs(textOf(`${byId('discussion')} [role="alert"]`));
     assert(alert.includes(error) && !await busyHasCancel(), 'failure should explain the error and release the busy state', alert);
+    assert(await evalJs("!document.querySelector('.dc-sheet.writing')"), 'failed draft stops writing');
     const snapshot = await waitDiscussion(d => d.retry === text, 'retry preserves original input');
     assert(snapshot.messages.at(-1).text === text && snapshot.messages.at(-1).role === 'user',
       'a failed answer must not become a message', snapshot);
@@ -1425,6 +1447,7 @@ async function testDuplicateClickBusyCancel() {
   await click(byId('discuss-stop'));
   await waitTerminalReady();
   await assertCanceled(seed);
+  assert(await evalJs("getComputedStyle(document.querySelector('.dc-pen')).animationName === 'none'"), 'canceled draft stops writing');
   await assertInterruptedDiscussion();
   assert(!await visible('doc-read'), 'canceling a first turn must not generate a document');
   await click(byId('discuss-retry'));
@@ -2192,7 +2215,7 @@ async function testDbDesignTab() {
   await confirmDocument();
   await openEmptyDbDesign();
   const steps = await evalJs(`[...document.querySelectorAll('.wf-step .wf-label')].map((n) => n.textContent.trim())`);
-  assert(steps.length === 2 && steps[1] === '数据库表设计', 'stepper should list the dbDesign tab', { steps });
+  assert(steps.length === 4 && steps[3] === '功能实现' && steps[1] === '数据库表设计' && steps[2] === '拆分任务', 'stepper should list discuss, dbDesign, and tasks tabs', { steps });
   const primary = String(await evalJs(`(document.querySelector('.detail-header .btn-primary') || {}).textContent || ''`)).trim();
   assert(primary === '⚙ 生成表设计', 'header primary button should offer generation', { primary });
   await shot('17-db-design-empty');
@@ -2414,10 +2437,11 @@ async function testDbDesignTab() {
   await waitFor(() => evalJs(`(document.querySelector('.db-dialect-badge')?.textContent || '').includes('PostgreSQL')`), 'dialect badge follows the switch');
   await waitFor(() => evalJs(`(document.querySelector('.db-ddl-body')?.textContent || '').includes('CREATE TABLE "t_order"')`), 'DDL regenerates for PostgreSQL');
   await click('.gate-actions .btn-primary');
-  await waitFor(() => evalJs(`(document.querySelector('.gate-badge')?.textContent || '').includes('已确认')`), 'gate badge turns confirmed');
-  assert(await evalJs(`!!document.querySelector('.tab-db .db-result')`), 'confirming must stay on the dbDesign tab');
-  await waitFor(async () => (await bodyText()).includes('业务流程暂未开放'), 'toast explains that bizFlow is not open yet');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-empty"]')`), 'confirming dbDesign advances to tasks empty state');
+  await waitFor(async () => (await bodyText()).includes('已进入拆分任务'), 'toast announces transition to tasks tab');
   await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.confirmed === true, 'confirmation persisted');
+  await click('.wf-step', { text: '数据库表设计' });
+  await waitFor(() => evalJs(`(document.querySelector('.gate-badge')?.textContent || '').includes('已确认')`), 'dbDesign gate badge turns confirmed');
 
   // 6. 返回讨论不丢失设计；再次进入直接看到结果
   await click('.gate-actions .btn-ghost', { text: '返回讨论' });
@@ -2530,6 +2554,219 @@ async function testDbDesignTab() {
   await shot('17-db-design-open-questions-legacy');
 }
 
+function tasksFixtureContract() {
+  return {
+    summary: '先执行建表迁移，再并行推进后端服务与前端页面，最后统一联调',
+    tasks: [
+      {
+        id: 'T1',
+        title: '新增部门表与迁移脚本',
+        desc: '创建 sys_dept 建表 SQL 并为 sys_user 增加 dept_id 列与普通索引。',
+        files: ['backend/sql/V2__add_dept.sql'],
+        deps: [],
+        apiIds: [],
+        accept: ['Flyway 迁移可正常执行', '无物理外键约束'],
+      },
+      {
+        id: 'T2',
+        title: '后端部门树接口与防环校验',
+        desc: '实现部门 CRUD、树查询与移动部门防环逻辑。',
+        files: ['backend/src/DeptService.java', 'backend/src/OrderService.java'],
+        deps: ['T1'],
+        apiIds: ['deptTree'],
+        accept: ['不可将上级设为自身或子孙部门'],
+      },
+      {
+        id: 'T3',
+        title: '前端部门管理与订单归属筛选',
+        desc: '实现部门树列表、弹窗表单及订单页按部门筛选。',
+        files: ['frontend/src/views/Dept.vue', 'backend/src/OrderService.java'],
+        deps: ['T1'],
+        apiIds: [],
+        accept: ['筛选部门时返回直属与子部门数据'],
+      },
+      {
+        id: 'T4',
+        title: '联调与回归验证',
+        desc: '补充接口测试与边界用例。',
+        files: ['tests/dept-flow.spec.ts'],
+        deps: ['T2', 'T3'],
+        apiIds: ['deptTree'],
+        accept: ['核心路径与异常分支全部通过'],
+      },
+    ],
+  };
+}
+
+async function testTasksTab() {
+  await resetScenario([makeSession(1, '部门管理与权限归属')]);
+
+  // 1. 表设计未确认时，拆分任务 Tab 必须锁定
+  const lockedBefore = await evalJs(`(() => { const b = document.querySelectorAll('.wf-step')[2]; return { disabled: b.disabled, cls: b.className, title: b.title }; })()`);
+  assert(lockedBefore.disabled && /locked/.test(lockedBefore.cls) && lockedBefore.title.includes('确认数据库表设计'),
+    'tasks tab must be locked until dbDesign is confirmed', lockedBefore);
+
+  await finishTurn(await sendDiscussion('新增部门管理并支持用户归属部门'), limitReply('支持树形部门'));
+  await confirmDocument();
+  await openEmptyDbDesign();
+  await click('.db-empty .btn-primary');
+  const dbReq = await waitNewPending('analyze', 0);
+  await completeAnalysis(dbReq, dbFixtureContract());
+  await waitFor(() => evalJs(`document.querySelectorAll('.tab-db .db-canvas-body svg .er-node').length === 3`), 'ER graph ready');
+
+  // 2. 确认表设计后进入拆分任务空状态（不自动发起请求）
+  await click('.gate-actions .btn-primary');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-empty"]')`), 'tasks empty hero visible');
+  const prereqsOk = await evalJs(`document.querySelectorAll('.tk-prereq.ok').length === 2`);
+  assert(prereqsOk, 'both prerequisite badges should be ok on tasks empty state');
+
+  // 3. 点击拆分任务 → 骨架屏 → 落地 DAG、批次、关键路径与并行文件冲突告警
+  await click('[data-testid="tasks-generate-btn"]');
+  const req = await waitNewPending('analyze', 0);
+  assert(req.stage === 'tasks' && !!req.payload?.context?.dbDesign, 'tasks analyze must carry dbDesign contract', { stage: req.stage, hasDb: !!req.payload?.context?.dbDesign });
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-skeleton"]')`), 'tasks skeleton visible');
+  await completeAnalysis(req, tasksFixtureContract());
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="tasks-waves"] [data-wave]').length === 3`), '3 execution waves rendered');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-alerts"]')`), 'parallel file conflict alert rendered');
+
+  const initialCheck = await evalJs(`(() => ({
+    alertText: document.querySelector('[data-testid="tasks-alerts"]')?.textContent || '',
+    conflictChips: document.querySelectorAll('.tk-file-chip.conflict').length,
+    stepCount: document.querySelectorAll('.wf-step').length,
+    tasksBadge: document.querySelectorAll('.wf-step')[2]?.querySelector('.wf-count')?.textContent?.trim() || '',
+  }))()`);
+  assert(
+    initialCheck.alertText.includes('OrderService.java')
+      && initialCheck.conflictChips === 2
+      && initialCheck.stepCount === 4
+      && initialCheck.tasksBadge === '4 任务',
+    'tasks view should highlight parallel conflict and show stepper count badge',
+    initialCheck,
+  );
+  await shot('18-tasks-tab');
+
+  await click('.tk-switch button', { text: '依赖地图' });
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-graph-section"]')`), 'dependency map view visible');
+  await shot('18-tasks-map');
+  await click('.tk-switch button', { text: '执行看板' });
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-waves"]')`), 'execution board view restored');
+
+  for (const theme of ['dark', 'light']) {
+    if (!await evalJs(`document.documentElement.dataset.theme === '${theme}'`)) await click('.theme-toggle');
+    await waitFor(() => evalJs(`document.documentElement.dataset.theme === '${theme}' && !document.documentElement.classList.contains('theme-transition')`), 'theme transition finished');
+    if (theme === 'dark') await shot('18-tasks-tab-dark');
+  }
+
+  await click(byId('task-edit-T3'));
+  await waitVisible('task-editor');
+  await click('[data-testid="task-editor"] input[type="checkbox"][value="T2"]');
+  await click('[data-testid="task-edit-save"]');
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="tasks-alerts"]')`), 'conflict alert clears after adding dependency');
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="tasks-waves"] [data-wave]').length === 4`), 'waves recomputed to 4');
+
+  // 5. 新增任务并验证刷新后持久化
+  await click('[data-testid="tasks-add-btn"]');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="task-editor"]')`), 'new task opens in editor');
+  await evalJs(`(() => {
+    const input = document.querySelector('[data-testid="task-edit-title"]');
+    input.value = '补充部门迁移回滚脚本';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await click('[data-testid="task-edit-save"]');
+  await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.tasks?.data?.tasks?.length === 5, '5 tasks persisted');
+
+  await reloadRenderer();
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-result"]')`), 'tasks tab restored after reload');
+  const reloaded = await evalJs(`document.querySelectorAll('[data-task-id]').length`);
+  assert(reloaded === 5, 'all 5 tasks must persist across reload', { reloaded });
+
+  // 6. 确认任务后进入功能实现空态
+  await click('[data-testid="tasks-confirm-btn"]');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="implement-panel"]')`), 'implement tab opens after tasks confirmation');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="implement-readiness"]')`), 'implement readiness is visible');
+  await shot('18-implement-empty');
+
+  // 7. 启动实现请求，显示执行态并落地结果卡片
+  await click('[data-testid="implement-start-btn"]');
+  await waitVisible('implement-cancel-btn');
+  const latest = async channel => (await getState()).calls.findLast(c => c.channel === channel)?.payload;
+  const job = await latest('run:start');
+  assert(job.taskQueue && job.stages.tasks.data.tasks.length === 5 && job.notes, 'implementation sends current plan and requirement', job);
+  const send = (runId, seq, type, extra) => rpc.call('queue-event', { event: { stage:'implement', taskQueue:true, runId, seq, type, ...extra } });
+  const queue = { runId: job.runId, workspace: { branch: 'mailuo/plan-test' },
+    tasks: ['running','queued','queued','queued','running'].map((status,i) => ({taskId:'T'+(i+1),status})) };
+  await send(job.runId, 2, 'plan:progress', { queue });
+  await waitFor(() => evalJs("document.querySelectorAll('.im-status.running').length === 2"), 'two tasks running');
+  await click(byId('cancel-T5'));
+  const stop = await latest('run:cancel');
+  assert(stop.runId === job.runId && stop.taskId === 'T5', 'cancel targets one child', stop);
+  queue.tasks.forEach((t,i) => t.status = ['done','partial','blocked','blocked','canceled'][i]);
+  await send(job.runId, 3, 'run:completed', { data: { queue, summary:'已完成 1 / 5 项任务', results:[], nextSteps:['检查部门接口'] } });
+  await waitVisible('retry-T2');
+  assert(await evalJs("document.querySelector('.im-meter').value === 1 && document.querySelectorAll('.im-status.blocked').length === 2"), 'progress and blocked tasks');
+  await click(byId('retry-T2'));
+  await waitVisible('implement-cancel-btn');
+  const retry = await latest('run:start');
+  assert(retry.resumeRunId === job.runId && retry.retryTaskId === 'T2' && retry.runId !== job.runId, 'retry resumes plan', retry);
+  queue.runId = retry.runId;
+  for (const task of queue.tasks.slice(0,4)) task.status = 'done';
+  await send(retry.runId, 2, 'run:completed', { data: { queue, summary:'已完成 4 / 5 项任务', results:[], nextSteps:[] } });
+  await waitVisible('retry-T5');
+  await waitPersisted(d => d.sessions[0].stages.implement.data.queue.tasks[3].status === 'done', 'queue saved');
+  await reloadRenderer();
+  await waitVisible('retry-T5');
+  assert(await evalJs("document.querySelector('.im-meter').value === 4"), 'progress restored');
+  await shot('18-implement-results');
+}
+
+async function testWideBoard() {
+  const session = makeSession(1, '部门管理与用户归属', { stage: 'tasks', guide: LEGACY_GUIDE });
+  session.stages.dbDesign = { confirmed: true, data: dbFixtureContract() };
+  const titles = ['数据库脚本：新增 sys_department 表与 sys_user.dept_id',
+    '后端部门模块：实体 / Mapper / DTO / Service / Controller', '后端用户模块接入部门归属',
+    '后端集成测试：DepartmentApiTest 与 UserApiTest 扩展', '前端部门树与用户筛选', '部门菜单与权限配置', '文档更新与全量回归验收'];
+  const deps = [[], [1], [2], [2, 3], [], [3], [2, 3, 4, 5, 6]];
+  const descriptions = ['添加部门层级和用户归属索引，保留现有用户数据。','实现部门树查询，校验上级部门，防止循环引用。','用户列表支持按部门筛选，返回部门名称。','覆盖新增、移动和删除异常场景。','支持树形筛选与部门编辑。','补充角色授权。','核对验收清单。'];
+  session.stages.tasks = { data: { summary: '先完成表结构和页面，再接入部门服务与用户筛选。', tasks: titles.map((title, i) => ({
+    id: 'T' + (i + 1), title, desc: descriptions[i], deps: deps[i].map(n => 'T' + n),
+    files: i ? ['src/views/department/' + i + '.vue'] : ['backend/src/main/resources/db/schema-mysql.sql', 'backend/src/main/resources/db/schema-h2.sql'],
+    apiIds: i === 1 ? ['dept_tree', 'dept_update', 'dept_create', 'dept_detail', 'dept_options'] : [],
+    accept: ['覆盖正常操作与异常场景', '现有用户功能通过回归测试']
+  })) } };
+  await resetScenario([session]);
+  await waitVisible('wave-next');
+  const { bounds } = await getState();
+  try {
+    for (const width of [1520, 1280, 1000]) {
+      await rpc.call('resize-window', { width, height: width === 1520 ? 930 : 820 });
+      await sleep(350);
+      const layout = await evalJs(`(() => {
+        const b = document.querySelector('.tk-waves.board');
+        const w = b.firstElementChild;
+        const card = w.querySelector('.tk-card');
+        const title = card.querySelector('.tk-card-title');
+        return { width: b.clientWidth, column: w.clientWidth, extra: card.clientWidth - title.offsetWidth,
+          overflow: document.querySelector('.tab-tasks').scrollWidth - document.querySelector('.tab-tasks').clientWidth,
+          closed: !card.querySelector('details').open };
+      })()`);
+      const columns = layout.width >= 1100 ? 3 : layout.width >= 760 ? 2 : 1;
+      assert(layout.closed && layout.extra < 42 && layout.overflow < 2 && Math.abs(layout.column - ((layout.width + 16)/columns - 16)) < 2, 'board uses full width and fits readable columns', layout);
+      await shot('19-board-' + width);
+    }
+    await click('.tk-more summary');
+    assert(await evalJs("!!document.querySelector('.tk-more[open] .tk-file-chip')"), 'details reveal full paths');
+    for (let i = 1; i <= 4; i++) {
+      await click(byId('wave-next'));
+      await waitFor(() => evalJs(`Math.abs(document.querySelector('.tk-waves').scrollLeft - (document.querySelector('.tk-waves').clientWidth + 16) * ${i}) < 2`), 'next wave aligned');
+    }
+    assert(!await enabled('wave-next'), 'last column reached');
+    await click(byId('wave-prev'));
+    await waitFor(() => enabled('wave-next'), 'previous wave');
+  } finally {
+    await rpc.call('resize-window', { width: bounds.width, height: bounds.height });
+  }
+}
+
 const tests = [
   ['01-boot-terminal-and-layout', testBootTerminalAndLayout],
   ['02-requirement-crud', testRequirementCrud],
@@ -2565,6 +2802,8 @@ const tests = [
   ['15-requestid-protocol', testRequestIdProtocol],
   ['16-reload-during-pending-discussion', testReloadDuringPendingDiscussion],
   ['17-db-design-tab', testDbDesignTab],
+  ['18-tasks-tab', testTasksTab],
+  ['19-wide-board', testWideBoard],
 ];
 
 async function main() {

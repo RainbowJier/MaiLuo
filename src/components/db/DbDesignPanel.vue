@@ -134,7 +134,7 @@ const changeCols = computed(() => {
 const gateSummary = computed(() => {
   if (!stats.value) return '';
   const n = changes.value ? ` · 本次 ${diffCount(changes.value.summary)} 处变更` : '';
-  return `共 ${stats.value.tables} 张表 · ${stats.value.fields} 个字段 · ${stats.value.relations} 条关联${n}${confirmed.value ? '；业务流程阶段暂未开放' : '；确认后进入业务流程'}`;
+  return `共 ${stats.value.tables} 张表 · ${stats.value.fields} 个字段 · ${stats.value.relations} 条关联${n}${confirmed.value ? '；可进入拆分任务' : '；确认后进入拆分任务'}`;
 });
 function generate() { runStage('dbDesign'); }
 function regenerate() {
@@ -232,7 +232,7 @@ defineExpose({ regenerate, generate });
         </svg>
       </div>
       <h2 class="empty-title">还没有库表设计</h2>
-      <p class="empty-desc">基于「需求讨论」与项目现有代码（只读），生成这个需求的库表设计：表、字段、索引与表关联，确认后再进入业务流程。</p>
+      <p class="empty-desc">基于「需求讨论」与项目现有代码（只读），生成这个需求的库表设计：表、字段、索引与表关联，确认后即可进入拆分任务。</p>
       <p v-if="!discussionComplete" class="db-empty-hint">请返回需求讨论，确认文档后再生成表设计。</p>
       <div class="db-empty-actions">
         <button type="button" class="btn-primary" :disabled="S.analyzing || !discussionComplete" @click="generate">⚙ 生成表设计</button>

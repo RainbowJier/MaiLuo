@@ -7,10 +7,12 @@ export const WORKFLOW_STAGES = ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'ta
 
 /**
  * 当前开放的流水线阶段（UI 可进入/可执行）。
- * v1.0 只聚焦「需求讨论」；v1.2 开放第二个 Tab「数据库表设计」（dbDesign）。
+ * v1.0 只聚焦「需求讨论」；v1.2 开放第二个 Tab「数据库表设计」（dbDesign）；
+ * v1.4 开放第三个 Tab「拆分任务」（tasks），直接承接已确认的需求文档与表设计；
+ * v1.4.1 开放第四个 Tab「功能实现」（implement），承接已确认的任务蓝图。
  * 引擎与数据模型仍保留全部阶段，收口在这里即可整体放开。
  */
-export const ENABLED_STAGES = ['discuss', 'dbDesign'];
+export const ENABLED_STAGES = ['discuss', 'dbDesign', 'tasks', 'implement'];
 
 export const STAGE_LABELS = {
   discuss:   '需求讨论',

@@ -627,6 +627,12 @@ if (gotSingleInstanceLock) {
   ];
   for (const [channel, method] of DAEMON_BRIDGE_ROUTES) {
     handleTrusted(channel, async (_event, payload) => {
+      if (channel === 'run:start' && payload?.taskQueue) {
+        if (payload.stage !== 'implement' || typeof payload.cwd !== 'string' ||
+            !path.isAbsolute(payload.cwd) || !(await isAuthorizedRepoRoot(payload.cwd))) {
+          return { ok: false, error: '请选择已配置的 Git 项目根目录' };
+        }
+      }
       if (channel === 'repo:export') {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
           return { ok: false, error: '导出参数无效' };

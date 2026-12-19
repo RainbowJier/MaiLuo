@@ -138,7 +138,7 @@ test('digest waits for readiness, carries request identity and cloneable saved a
 test('disabled pipeline stages do not send or accept unsolicited results; old data is retained', async () => {
   const s = fresh();
   s.stages.apiFlow.data = { title: '历史产物' };
-  for (const stage of ['apiFlow', 'tasks', 'implement']) await runStage(stage);
+  for (const stage of ['apiFlow', 'implement']) await runStage(stage);
   assert.equal(s.stage, 'discuss');
   assert.equal(count('terminalAnalyze'), 0);
   onEvent({ type: 'analysis', stage: 'apiFlow', sessionId: s.claudeId, ok: true, data: { title: '未经请求' } });
@@ -1113,15 +1113,46 @@ test('removing a referenced parent field drops the direct relation too, indirect
   assert.deepEqual(c.relations.map(r => r.id), ['rel_indirect'], 'only the direct relation is dropped');
 });
 
-test('confirming the table design keeps the tab and reports that bizFlow is still closed', async () => {
+test('queue owns its run across session switches, ignores stale events and cannot execute an unconfirmed blueprint', async () => {
+  const a = fillGuide(fresh());
+  a.stages.dbDesign = { confirmed: true, data: structuredClone(DB) };
+  a.stages.tasks = { confirmed: false, data: { tasks: [{id:'A',title:'迁移',files:['schema.sql']}] } };
+  assert.equal(await runStage('implement'), false);
+  assert.equal(count('runStart'), 0);
+  await confirmAndAdvance('tasks');
+  runStartReply = async ({ runId }) => {
+    onRunEvent({ runId, stage:'implement', type:'run:started', seq:1, taskQueue:true });
+    return {ok:true, runId};
+  };
+  assert.equal(await runStage('implement'), true);
+  const job = last('runStart');
+  assert.ok(job.taskQueue);
+  assert.equal(count('terminalAnalyze'), 0);
+  assert.equal(await runStage('implement'), false);
+  const b = fresh('其他需求');
+  const event = {runId:job.runId, stage:'implement', taskQueue:true};
+  const queue = {runId:job.runId, tasks:[{taskId:'A', status:'done'}]};
+  onRunEvent({...event, type:'plan:progress', seq:3, queue});
+  onRunEvent({...event, type:'plan:progress', seq:2, queue:{tasks:[]}});
+  assert.equal(a.stages.implement.data.queue.tasks.length, 1);
+  onRunEvent({...event, type:'run:completed', seq:4, data:{queue,results:[{taskId:'A',status:'done'}]}});
+  assert.ok(a.stages.implement.confirmed);
+  assert.equal(b.stages.implement.data, null);
+  switchSession(a.id);
+  resetWorkflow();
+  onRunEvent({...event, type:'run:completed', seq:5, data:{queue}});
+  assert.equal(a.stages.implement.data, null);
+});
+
+test('confirming the table design advances to the tasks tab without auto-starting generation', async () => {
   const s = fresh();
   s.stage = 'dbDesign';
   s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: null };
   await confirmAndAdvance('dbDesign');
   assert.equal(s.stages.dbDesign.confirmed, true);
-  assert.equal(s.stage, 'dbDesign');
-  assert.equal(count('terminalAnalyze'), 0, 'bizFlow is closed, nothing is started');
-  assert.match(S.toast, /数据库表设计已确认；业务流程暂未开放/);
+  assert.equal(s.stage, 'tasks');
+  assert.equal(count('terminalAnalyze'), 0, 'confirming dbDesign must not auto-start tasks generation');
+  assert.match(S.toast, /数据库表设计已确认，已进入拆分任务/);
 });
 
 test('consecutive identical toasts bump toastSeq and preserve custom durations', async () => {

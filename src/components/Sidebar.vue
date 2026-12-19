@@ -94,7 +94,7 @@
 
 <script setup>
 import { ref, computed, nextTick, watch } from 'vue';
-import { S, createRequirement, renameRequirement, deleteRequirement, switchSession } from '../store.js';
+import { S, createRequirement, renameRequirement, deleteRequirement, switchSession, implementing } from '../store.js';
 import { STAGE_LABELS } from '../session-key.js';
 import { themeState, toggleTheme } from '../theme.js';
 
@@ -114,14 +114,17 @@ function setRenameInput(el) {
 }
 
 function stageLabel(s) {
+  if (implementing(s)) return '功能实现中…';
   if (s.status === 'running') return `${STAGE_LABELS[s.runningStage || s.stage] || '执行'}中…`;
   return STAGE_LABELS[s.stage] || '需求讨论';
 }
 
 function dotClass(s) {
+  if (implementing(s)) return 'running';
   if (s.status === 'running') return 'running';
   if (s.status === 'error') return 'error';
-  if (s.stages?.implement?.data) return 'done';
+  if (s.stages?.implement?.confirmed) return 'done';
+  if (s.stages?.implement?.data?.error) return 'error';
   // v1.0 只开放需求讨论；历史阶段产物仍在槽位里，有产物就显示进度点
   if (Object.values(s.stages || {}).some(st => st?.data)) return 'progress';
   return '';

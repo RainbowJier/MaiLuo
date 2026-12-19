@@ -1,3 +1,4 @@
+import { createImplementationQueue } from './implementation-queue.mjs';
 import { existsSync } from 'node:fs';
 import { extractStageJson, normalizeStageContract } from '../electron/main/analyzer.mjs';
 import { createLineage, hashArtifact } from '../shared/artifact-dag.mjs';
@@ -294,6 +295,11 @@ export function createStageRunner({
   conflictPolicy = 'reject',
 } = {}) {
   const runContexts = new Map();
+  const implementation = createImplementationQueue({ worktreeManager, maxConcurrency, store });
+  function cancelRun(runId, options) {
+    if (options?.taskId) return implementation.cancelTask(runId, options.taskId);
+    return pool.cancel(runId, options);
+  }
 
   function ensureRunSaved(runId, snapshotOrEvt = {}) {
     if (!store || typeof store.saveRun !== 'function') return;
@@ -672,6 +678,7 @@ export function createStageRunner({
         existingSchema,
         dbDialect,
         dbAdjust: params.dbAdjust || '',
+        tasksAdjust: params.tasksAdjust || '',
         frontendRel: params.frontendRel ?? wsRecord?.frontendPath ?? '',
         backendRel: params.backendRel ?? wsRecord?.backendPath ?? '',
         entryRel: params.entryRel || '',
@@ -700,7 +707,15 @@ export function createStageRunner({
     const runProvider = isTrusted ? params.provider : undefined;
 
     const runId = params.runId ? String(params.runId) : createUlid();
+    if (runContexts.has(runId) || pool.getRun(runId) || store?.getRun?.(runId)) {
+      return { ok: false, code: 'DUPLICATE_RUN_ID', error: '运行编号已存在' };
+    }
+    const executePlan = stage === 'implement' && params.taskQueue === true
+      ? implementation.prepare({ runId, requirementId, cwd, params, validate,
+          previousRun: params.resumeRunId ? pool.getRun(params.resumeRunId) : null })
+      : null;
     const meta = {
+      ...(executePlan ? { taskQueue: true } : {}),
       ...(isPlainObject(params.meta) ? params.meta : {}),
       logicalRequirementId,
       ...(params.workspaceId ? { logicalWorkspaceId: String(params.workspaceId) } : {}),
@@ -715,7 +730,7 @@ export function createStageRunner({
       logicalRequirementId,
       dbRequirementId,
       stage,
-      action: String(params.action || (params.dbAdjust ? 'adjust' : 'generate')),
+      action: String(params.action || (params.dbAdjust || params.tasksAdjust ? 'adjust' : 'generate')),
       source: String(params.source || 'ai'),
       summary: params.summary ? String(params.summary) : '',
       model: params.model ? String(params.model) : '',
@@ -726,6 +741,7 @@ export function createStageRunner({
     });
 
     const submitRes = pool.submit({
+      executePlan,
       runId,
       requirementId,
       stage,
@@ -784,7 +800,8 @@ export function createStageRunner({
     for (const runId of [...pendingDeltaBatches.keys()]) {
       flushDeltaBatch(runId);
     }
-    return await pool.dispose();
+    await pool.dispose();
+    await implementation.dispose();
   }
 
   return {
@@ -792,8 +809,8 @@ export function createStageRunner({
     startStageRun,
     startRun: startStageRun,
     submit,
-    cancel: pool.cancel,
-    cancelRun: pool.cancelRun,
+    cancel: cancelRun,
+    cancelRun,
     getRun: pool.getRun,
     listRuns: pool.listRuns,
     getActiveRunCount: pool.getActiveRunCount,
