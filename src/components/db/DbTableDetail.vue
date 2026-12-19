@@ -112,7 +112,7 @@ function onCopyDdl() { if (table.value) copyText(buildDdl(props.contract, dialec
       <div class="db-detail-title">
         <div class="db-detail-name">
           <span v-if="tableMark" class="field-mark" :class="tableMark">{{ tableMark === 'add' ? '+' : '~' }}</span>
-          {{ table.name }}
+          <span class="db-detail-name-text" :title="table.name">{{ table.name }}</span>
           <span class="db-status" :class="table.status">{{ DB_STATUS_LABEL[table.status] || table.status }}</span>
           <span class="db-muted">{{ table.fields.length }} 个字段</span>
         </div>
@@ -203,7 +203,7 @@ function onCopyDdl() { if (table.value) copyText(buildDdl(props.contract, dialec
       <div>
         <div class="db-subhead">索引 <span class="db-muted">{{ (table.indexes || []).length }} 个 · 主键由字段 PK 推导</span></div>
         <div class="db-index-list">
-          <div v-for="ix in table.indexes || []" :key="ix.name" class="db-index"><span class="idx-name">{{ ix.name }}</span><span class="idx-cols">({{ ix.columns.join(', ') }})</span><span v-if="ix.unique" class="badge-key uk">UNIQUE</span></div>
+          <div v-for="ix in table.indexes || []" :key="ix.name" class="db-index" :title="`${ix.name}(${ix.columns.join(', ')})`"><span class="idx-name">{{ ix.name }}</span><span class="idx-cols">({{ ix.columns.join(', ') }})</span><span v-if="ix.unique" class="badge-key uk">UNIQUE</span></div>
           <p v-if="!(table.indexes || []).length" class="db-empty-inline">仅主键</p>
         </div>
       </div>

@@ -203,6 +203,14 @@ function onGlobalPointerDown(ev) {
 function onGlobalScroll(ev) {
   if (!open.value) return;
   if (menuRef.value?.contains(ev.target)) return;
+  const el = triggerRef.value;
+  if (el) {
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+      closeMenu(false);
+      return;
+    }
+  }
   updatePosition();
 }
 

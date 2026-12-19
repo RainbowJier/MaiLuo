@@ -24,6 +24,7 @@ import {
 import {
   diffDbDesign, diffCount, makeField, makeTable, nextId, tableOf,
   lintDbDesign, buildDdl, buildMigrationDdl,
+  resolveOpenQuestionItems, normalizeOpenQuestionDrafts,
   DB_EDIT_KEYS, DB_DIALECTS, DIALECT_LABEL,
 } from './db-design.js';
 import {
@@ -503,6 +504,8 @@ function applyStageResult(s, stage, data, { source = 'ai' } = {}) {
     nextSlot.lineage = createLineage('dbDesign', currentUpstreamHeads(s));
     nextSlot.manual = false;
     nextSlot.source = source;
+    const prunedDrafts = normalizeOpenQuestionDrafts(prevSlot.openQuestionDrafts, resolveOpenQuestionItems(data));
+    if (Object.keys(prunedDrafts).length) nextSlot.openQuestionDrafts = prunedDrafts;
   } else {
     try {
       nextSlot.lineage = createLineage(stage, currentUpstreamHeads(s));
@@ -1933,6 +1936,9 @@ export function rollbackDbDesign(historyIndex) {
   slot.manual = target.source === 'manual';
   slot.source = 'rollback';
   slot.lineage = target.lineage ? plain(target.lineage) : null;
+  const prunedDrafts = normalizeOpenQuestionDrafts(slot.openQuestionDrafts, resolveOpenQuestionItems(restoredData));
+  if (Object.keys(prunedDrafts).length) slot.openQuestionDrafts = prunedDrafts;
+  else delete slot.openQuestionDrafts;
 
   const diff = diffDbDesign(prevData, restoredData);
   setDbChanges(s, diff && diffCount(diff)
@@ -2077,6 +2083,27 @@ export function setDbDialect(dialect) {
   if (!DB_DIALECTS.some(d => d.value === dialect)) return;
   S.dbDialect = dialect;
   showToast(`DDL 已切换为 ${DIALECT_LABEL[dialect]}，下次生成 / 调整将按该方言`, 2400);
+}
+
+/** 读取当前会话的待决问题选择草稿（纯 UI 草稿，不影响确认态与撤销栈） */
+export function dbOpenQuestionDraftsOf(s = activeSession()) {
+  const drafts = s?.stages?.dbDesign?.openQuestionDrafts;
+  return (drafts && typeof drafts === 'object' && !Array.isArray(drafts)) ? drafts : {};
+}
+
+/** 持久化待决问题选择草稿；不改变表结构确认态、manual 标记与撤销栈 */
+export function saveDbOpenQuestionDrafts(drafts, s = activeSession()) {
+  const slot = s?.stages?.dbDesign;
+  if (!s || !slot) return false;
+  const items = slot.data ? resolveOpenQuestionItems(slot.data) : [];
+  const cleaned = items.length ? normalizeOpenQuestionDrafts(drafts, items) : {};
+  if (Object.keys(cleaned).length) {
+    slot.openQuestionDrafts = plain(cleaned);
+  } else {
+    delete slot.openQuestionDrafts;
+  }
+  persistSessions();
+  return true;
 }
 
 /** FR-22：关闭变更摘要卡片 */

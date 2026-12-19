@@ -225,6 +225,19 @@ function normalizeStageSlot(raw) {
       }
       slot.changes = changes;
     }
+    if (isPlainObj(s.openQuestionDrafts)) {
+      const drafts = {};
+      for (const [q, entry] of Object.entries(s.openQuestionDrafts)) {
+        const key = String(q || '').trim();
+        if (!key || !isPlainObj(entry)) continue;
+        const optionIndex = Number.isInteger(entry.optionIndex) && entry.optionIndex >= 0 ? entry.optionIndex : null;
+        const optionLabel = optionIndex !== null && typeof entry.optionLabel === 'string' ? entry.optionLabel : '';
+        const custom = optionIndex === null && typeof entry.custom === 'string' ? entry.custom : '';
+        if (optionIndex === null && !custom.trim()) continue;
+        drafts[key] = { optionIndex, optionLabel, custom };
+      }
+      if (Object.keys(drafts).length) slot.openQuestionDrafts = drafts;
+    }
   }
   return slot;
 }

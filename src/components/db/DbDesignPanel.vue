@@ -15,7 +15,8 @@ import { isDiscussionComplete } from '../../session-key.js';
 import {
   S, activeSession, currentDbDesign, currentDbLint, currentDbHistory,
   canUndoDb, canRedoDb, undoDbEdit, redoDbEdit, rollbackDbDesign,
-  dbDialectOf, ensureDbSchemaBaseline, runStage, backToDiscussion, confirmAndAdvance, adjustDbDesign, setDbDialect, dismissDbChanges,
+  dbDialectOf, dbOpenQuestionDraftsOf, saveDbOpenQuestionDrafts,
+  ensureDbSchemaBaseline, runStage, backToDiscussion, confirmAndAdvance, adjustDbDesign, setDbDialect, dismissDbChanges,
 } from '../../store.js';
 import DbErGraph from './DbErGraph.vue';
 import DbTableList from './DbTableList.vue';
@@ -166,6 +167,10 @@ function onRelationRow(r) {
 }
 const relEnd = e => (e.columns?.length ? `${e.table}.${e.columns.join(', ')}` : `${e.table}（无引用字段）`);
 const openQuestionCount = computed(() => resolveOpenQuestionItems(contract.value).length);
+const openQuestionDrafts = computed(() => dbOpenQuestionDraftsOf(session.value));
+function onUpdateOpenQuestionDrafts(drafts) {
+  saveDbOpenQuestionDrafts(drafts, session.value);
+}
 function onFillOpenQuestions(text) {
   adjustText.value = text;
   const input = document.querySelector('.db-adjust-input');
@@ -174,8 +179,8 @@ function onFillOpenQuestions(text) {
 }
 async function onApplyOpenQuestions(text) {
   if (S.analyzing || !text) return;
-  const started = await adjustDbDesign(text);
-  if (started) oqRef.value?.clearSelections();
+  // 不在请求发出时提前清空草稿：AI 移除已解决问题时会自动裁剪；取消或失败时保留用户已选方案
+  await adjustDbDesign(text);
 }
 async function onRequestQuestionOptions() {
   if (S.analyzing) return;
@@ -340,10 +345,12 @@ defineExpose({ regenerate, generate });
         ref="oqRef"
         :contract="contract"
         :session-id="session?.id ?? null"
+        :drafts="openQuestionDrafts"
         :busy="S.analyzing"
         @fill="onFillOpenQuestions"
         @apply="onApplyOpenQuestions"
         @request-options="onRequestQuestionOptions"
+        @update:drafts="onUpdateOpenQuestionDrafts"
       />
 
       <!-- 规范检查（Lint）条：仅存在诊断项时展示，可折叠 -->

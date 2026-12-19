@@ -345,3 +345,30 @@ test('canonicalizeSessions preserves stage metadata and daemonRequirementId acro
   const fallbackRes = canonicalizeSessions([weak, winnerNoDaemon], { root: 'D:/p', activeId: 11 });
   assert.equal(fallbackRes.sessions[0].daemonRequirementId, 'req-old');
 });
+
+test('normalizeStageSlot preserves valid openQuestionDrafts and drops empty or malformed entries', () => {
+  const res = canonicalizeSessions([{
+    id: 20,
+    isRequirement: true,
+    name: '草稿恢复测试',
+    claudeId: 'cid-oq-draft',
+    stage: 'dbDesign',
+    stages: {
+      dbDesign: {
+        data: { dialect: 'mysql', summary: '测试', tables: [], relations: [], openQuestions: ['Q1', 'Q2'] },
+        confirmed: false,
+        updatedAt: '2026-12-19T00:00:00.000Z',
+        openQuestionDrafts: {
+          Q1: { optionIndex: 1, optionLabel: '选项B', custom: '应忽略' },
+          Q2: { optionIndex: null, optionLabel: '应清空', custom: '自定义方案' },
+          Q3: { optionIndex: null, optionLabel: '', custom: '   ' },
+          Q4: 'invalid',
+        },
+      },
+    },
+  }], { root: 'D:/p', activeId: 20 });
+  assert.deepEqual(res.sessions[0].stages.dbDesign.openQuestionDrafts, {
+    Q1: { optionIndex: 1, optionLabel: '选项B', custom: '' },
+    Q2: { optionIndex: null, optionLabel: '', custom: '自定义方案' },
+  });
+});

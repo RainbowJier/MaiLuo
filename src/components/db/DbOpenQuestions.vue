@@ -6,31 +6,62 @@
  * - 底部汇总已选决策，支持「填入调整框」或一键「应用到调整设计」。
  */
 import { ref, computed, watch } from 'vue';
-import { resolveOpenQuestionItems, buildOpenQuestionsAdjustPrompt } from '../../db-design.js';
+import {
+  resolveOpenQuestionItems, normalizeOpenQuestionDrafts, buildOpenQuestionsAdjustPrompt,
+} from '../../db-design.js';
 
 const props = defineProps({
   contract: { type: Object, required: true },
   sessionId: { type: [Number, String], default: null },
+  drafts: { type: Object, default: () => ({}) },
   busy: { type: Boolean, default: false },
 });
-const emit = defineEmits(['fill', 'apply', 'request-options']);
+const emit = defineEmits(['fill', 'apply', 'request-options', 'update:drafts']);
 
-const selections = ref({}); // [key] -> { optionIndex: number | null, custom: string }
+const selections = ref({}); // [question] -> { optionIndex: number | null, optionLabel: string, custom: string }
+const collapsed = ref(false);
 
 const items = computed(() => resolveOpenQuestionItems(props.contract));
-const keyOf = question => `${props.sessionId ?? ''}|${question}`;
-const entryOf = question => selections.value[keyOf(question)] || { optionIndex: null, custom: '' };
+const entryOf = question => selections.value[question] || { optionIndex: null, optionLabel: '', custom: '' };
+
+function draftsEqual(a, b) {
+  const ka = Object.keys(a || {});
+  const kb = Object.keys(b || {});
+  if (ka.length !== kb.length) return false;
+  return ka.every(k => {
+    const ea = a[k];
+    const eb = b[k];
+    return eb
+      && ea.optionIndex === eb.optionIndex
+      && (ea.optionLabel || '') === (eb.optionLabel || '')
+      && (ea.custom || '') === (eb.custom || '');
+  });
+}
+
+function commitSelections(next) {
+  const cleaned = normalizeOpenQuestionDrafts(next, items.value);
+  selections.value = cleaned;
+  emit('update:drafts', cleaned);
+}
 
 function setEntry(question, patch) {
-  const k = keyOf(question);
   const prev = entryOf(question);
-  selections.value = { ...selections.value, [k]: { ...prev, ...patch } };
+  const next = { ...selections.value, [question]: { ...prev, ...patch } };
+  const merged = next[question];
+  if (merged.optionIndex === null && !String(merged.custom || '').trim()) {
+    delete next[question];
+  }
+  commitSelections(next);
 }
 
 function selectOption(item, idx) {
   if (props.busy) return;
   const cur = entryOf(item.question);
-  setEntry(item.question, { optionIndex: cur.optionIndex === idx ? null : idx });
+  if (cur.optionIndex === idx) {
+    setEntry(item.question, { optionIndex: null, optionLabel: '' });
+  } else {
+    setEntry(item.question, { optionIndex: idx, optionLabel: item.options[idx]?.label || '' });
+  }
 }
 
 function customValueOf(item) {
@@ -39,7 +70,7 @@ function customValueOf(item) {
 }
 
 function onCustomInput(item, value) {
-  setEntry(item.question, { optionIndex: null, custom: value });
+  setEntry(item.question, { optionIndex: null, optionLabel: '', custom: value });
 }
 
 function answerOf(item) {
@@ -67,18 +98,15 @@ function adoptAllSuggested() {
   const next = { ...selections.value };
   for (const item of suggestedItems.value) {
     const idx = item.options.findIndex(o => o.suggested);
-    if (idx >= 0) next[keyOf(item.question)] = { optionIndex: idx, custom: '' };
+    if (idx >= 0) {
+      next[item.question] = { optionIndex: idx, optionLabel: item.options[idx]?.label || '', custom: '' };
+    }
   }
-  selections.value = next;
+  commitSelections(next);
 }
 
 function clearSelections() {
-  const prefix = `${props.sessionId ?? ''}|`;
-  const next = {};
-  for (const [k, v] of Object.entries(selections.value)) {
-    if (!k.startsWith(prefix)) next[k] = v;
-  }
-  selections.value = next;
+  commitSelections({});
 }
 
 function onFill() {
@@ -91,35 +119,44 @@ function onApply() {
   emit('apply', summaryPrompt.value);
 }
 
-watch(() => [props.sessionId, items.value.map(i => i.question).join('\n')], () => {
-  const valid = new Set(items.value.map(i => keyOf(i.question)));
-  const prefix = `${props.sessionId ?? ''}|`;
-  let changed = false;
-  const next = {};
-  for (const [k, v] of Object.entries(selections.value)) {
-    if (k.startsWith(prefix) && !valid.has(k)) {
-      changed = true;
-      continue;
+watch(
+  () => [props.sessionId, props.drafts, items.value],
+  () => {
+    const synced = normalizeOpenQuestionDrafts(props.drafts, items.value);
+    if (!draftsEqual(selections.value, synced)) {
+      selections.value = synced;
     }
-    next[k] = v;
-  }
-  if (changed) selections.value = next;
+  },
+  { immediate: true, deep: true },
+);
+
+watch(() => props.sessionId, () => {
+  collapsed.value = false;
 });
 
 defineExpose({ clearSelections });
 </script>
 
 <template>
-  <div v-if="items.length" class="card db-open-questions" role="region" aria-label="待决问题">
+  <div v-if="items.length" class="card db-open-questions" :class="{ 'is-collapsed': collapsed }" role="region" aria-label="待决问题">
     <header class="db-card-head db-open-questions-head">
       <div class="db-oq-head-left">
-        <h3>待决问题</h3>
+        <button
+          type="button"
+          class="db-oq-toggle"
+          data-testid="db-oq-toggle"
+          :aria-expanded="!collapsed"
+          @click="collapsed = !collapsed"
+        >
+          <svg class="db-oq-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+          <h3>待决问题</h3>
+        </button>
         <span class="lint-pill warning">{{ items.length }} 项待确认</span>
         <span v-if="answeredCount > 0" class="db-oq-progress">已选 {{ answeredCount }} / {{ items.length }}</span>
       </div>
       <div class="db-oq-head-actions">
         <button
-          v-if="suggestedItems.length && !allSuggestedSelected"
+          v-if="!collapsed && suggestedItems.length && !allSuggestedSelected"
           type="button"
           class="btn-ghost btn-sm"
           data-testid="db-oq-adopt-suggested"
@@ -138,7 +175,7 @@ defineExpose({ clearSelections });
       </div>
     </header>
 
-    <ol class="db-open-questions-list">
+    <ol v-show="!collapsed" class="db-open-questions-list">
       <li v-for="(item, idx) in items" :key="item.question" class="db-oq-card" :class="{ answered: !!answerOf(item) }" data-testid="db-oq-item">
         <div class="db-oq-title-row">
           <span class="db-oq-num" aria-hidden="true">{{ idx + 1 }}</span>
@@ -189,7 +226,7 @@ defineExpose({ clearSelections });
       </li>
     </ol>
 
-    <footer class="db-oq-footer">
+    <footer v-show="!collapsed" class="db-oq-footer">
       <span class="db-muted db-oq-footer-hint">
         {{ answeredCount > 0 ? `已汇总 ${answeredCount} / ${items.length} 项决策，可填入上方输入框微调或直接应用。` : '点选备选方案或填写自定义决定后，可一键汇总到「调整设计」执行。' }}
       </span>

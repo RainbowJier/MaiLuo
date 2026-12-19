@@ -63,6 +63,7 @@ const {
   digestBlockReason, persistSessions, saveLayoutQuiet,
   sendDiscussion, resolveDecision, saveDiscussionDocument, updateDiscussionInput, updateDiscussionEdit,
   confirmDiscussion, restoreDiscussionVersion, retryDiscussion, resolveDiscussionConflict, syncDiscussionFlow,
+  dbOpenQuestionDraftsOf, saveDbOpenQuestionDrafts,
 } = await import('../src/store.js');
 const { GUIDE_KEYS, isDiscussionComplete, createEmptyGuide, canonicalizeSessions } = await import('../src/session-key.js');
 const { entryTag, isPending, pendingCount, stepCountLabel, createEmptyDraft, MAX_DRAFT_ENTRIES } = await import('../src/draft.js');
@@ -1635,4 +1636,33 @@ test('决策闭环：影响面、锚点冲突三选一与表设计/流程图同�
   assert.equal(saveDiscussionDocument('# 只有正文\n\n没有核心流程列表。'), true);
   assert.equal(syncDiscussionFlow(), false);
   assert.equal(s.discussion.flow.nodes.length, countBefore);
+});
+
+test('saveDbOpenQuestionDrafts persists drafts without mutating confirmation, manual flag, or undo stack', () => {
+  const s = fresh('草稿持久化需求');
+  s.stages.dbDesign = {
+    data: {
+      dialect: 'mysql',
+      summary: '部门设计',
+      tables: [],
+      relations: [],
+      openQuestions: ['迁移完成后是否将 sys_user.dept_id 收紧为 NOT NULL，还是长期保持可空？'],
+    },
+    confirmed: true,
+    manual: false,
+    updatedAt: '2026-12-19T00:00:00.000Z',
+    history: [],
+  };
+  const q = s.stages.dbDesign.data.openQuestions[0];
+  assert.equal(saveDbOpenQuestionDrafts({
+    [q]: { optionIndex: 1, optionLabel: '长期保持可空', custom: '' },
+    '已删除的问题': { optionIndex: 0, optionLabel: '无', custom: '' },
+  }, s), true);
+  assert.equal(s.stages.dbDesign.confirmed, true);
+  assert.equal(s.stages.dbDesign.manual, false);
+  assert.deepEqual(dbOpenQuestionDraftsOf(s), {
+    [q]: { optionIndex: 1, optionLabel: '长期保持可空', custom: '' },
+  });
+  assert.equal(saveDbOpenQuestionDrafts({}, s), true);
+  assert.equal(s.stages.dbDesign.openQuestionDrafts, undefined);
 });

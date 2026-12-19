@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   relationsOf, neighborsOf, refFieldSet, dbDesignStats, topoOrderTables, buildDdl, diffDbDesign, diffCount, changeMark,
   fieldChangeInfo, tableFieldChanges, diffDbDesignAgainstSchema, mergeDbDiffs,
-  deriveOpenQuestionOptions, resolveOpenQuestionItems, buildOpenQuestionsAdjustPrompt,
+  deriveOpenQuestionOptions, resolveOpenQuestionItems, normalizeOpenQuestionDrafts, buildOpenQuestionsAdjustPrompt,
   buildDesignMarkdown, highlightDdl, nodeRows, autoHeight, sizeLimits, autoLayoutDbDesign, makeField, makeTable, nextId,
   PG_TYPES, mapPgType, formatSqlDefault, buildMigrationDdl, flywayMigrationName, lintDbDesign,
   quoteIdent, sqlQuote, sanitizeSqlType
@@ -1020,4 +1020,34 @@ test('deriveOpenQuestionOptions extracts crisp A/B buttons from legacy Chinese q
 
   assert.deepEqual(deriveOpenQuestionOptions('退款是否单独建表？').map(o => o.label), ['单独建表', '不单独建表']);
   assert.deepEqual(deriveOpenQuestionOptions('请补充编码规则'), []);
+});
+
+test('normalizeOpenQuestionDrafts prunes resolved questions, matches reordered labels, and drops empty entries', () => {
+  const items = [
+    {
+      question: 'dept_id 是否允许为空',
+      why: '',
+      options: [
+        { label: '立即 NOT NULL', desc: '', suggested: false },
+        { label: '短期允许为空', desc: '', suggested: true },
+      ],
+    },
+    {
+      question: '编码规则',
+      why: '',
+      options: [],
+    },
+  ];
+  const normalized = normalizeOpenQuestionDrafts({
+    'dept_id 是否允许为空': { optionIndex: 0, optionLabel: '短期允许为空', custom: '' },
+    '编码规则': { optionIndex: 99, optionLabel: '', custom: '按部门层级自增' },
+    '已解决的问题': { optionIndex: 0, optionLabel: '任意', custom: '' },
+  }, items);
+  assert.deepEqual(normalized, {
+    'dept_id 是否允许为空': { optionIndex: 1, optionLabel: '短期允许为空', custom: '' },
+    '编码规则': { optionIndex: null, optionLabel: '', custom: '按部门层级自增' },
+  });
+  assert.deepEqual(normalizeOpenQuestionDrafts({
+    '编码规则': { optionIndex: null, optionLabel: '', custom: '   ' },
+  }, items), {});
 });

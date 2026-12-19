@@ -1348,6 +1348,37 @@ export function resolveOpenQuestionItems(c) {
   });
 }
 
+/** 规范化并裁剪待决问题草稿：仅保留仍存在于当前问题列表且非空的选项/自定义文本 */
+export function normalizeOpenQuestionDrafts(raw, items) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(items) || !items.length) return {};
+  const out = {};
+  for (const item of items) {
+    const q = item?.question;
+    if (!q) continue;
+    const entry = raw[q];
+    if (!entry || typeof entry !== 'object') continue;
+    const options = Array.isArray(item.options) ? item.options : [];
+    let optionIndex = null;
+    let optionLabel = '';
+    const rawLabel = typeof entry.optionLabel === 'string' ? entry.optionLabel.trim() : '';
+    if (rawLabel && options.length) {
+      const byLabel = options.findIndex(o => String(o?.label ?? '').trim() === rawLabel);
+      if (byLabel >= 0) {
+        optionIndex = byLabel;
+        optionLabel = String(options[byLabel].label ?? '');
+      }
+    }
+    if (optionIndex === null && Number.isInteger(entry.optionIndex) && entry.optionIndex >= 0 && entry.optionIndex < options.length) {
+      optionIndex = entry.optionIndex;
+      optionLabel = String(options[optionIndex].label ?? '');
+    }
+    const custom = optionIndex === null && typeof entry.custom === 'string' ? entry.custom : '';
+    if (optionIndex === null && !custom.trim()) continue;
+    out[q] = { optionIndex, optionLabel, custom };
+  }
+  return out;
+}
+
 /** 将用户在待决问题中点选/填写的决策汇总为「调整设计」指令 */
 export function buildOpenQuestionsAdjustPrompt(decisions) {
   const list = arr(decisions)

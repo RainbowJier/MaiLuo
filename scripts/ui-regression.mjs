@@ -2462,6 +2462,23 @@ async function testDbDesignTab() {
   await sleep(150);
   await click('[data-testid="db-oq-adopt-suggested"]');
   await waitFor(() => evalJs(`document.querySelector('.db-open-questions [data-testid="db-oq-option"][aria-pressed="true"]')?.innerText?.includes('不允许跨订单累加')`), 'recommended option selected');
+  await waitPersisted((d) => {
+    const drafts = d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.openQuestionDrafts;
+    return !!drafts?.['优惠券是否允许跨订单累加'] && drafts['优惠券是否允许跨订单累加'].optionLabel === '不允许跨订单累加';
+  }, 'open question draft persisted');
+  await click('[data-testid="db-oq-toggle"]');
+  await waitFor(() => evalJs(`document.querySelector('[data-testid="db-oq-toggle"]')?.getAttribute('aria-expanded') === 'false'`), 'open questions collapsed');
+  const collapsedCheck = await evalJs(`(() => ({
+    listHidden: getComputedStyle(document.querySelector('.db-open-questions-list')).display === 'none',
+    progress: document.querySelector('.db-oq-progress')?.textContent?.trim() || '',
+  }))()`);
+  assert(collapsedCheck.listHidden && collapsedCheck.progress.includes('1 / 1'), 'collapsed open questions hides list while keeping selection progress visible', collapsedCheck);
+  await click('[data-testid="db-oq-toggle"]');
+  await waitFor(() => evalJs(`document.querySelector('[data-testid="db-oq-toggle"]')?.getAttribute('aria-expanded') === 'true'`), 'open questions expanded');
+  await reloadRenderer();
+  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-result')`), 'dbDesign tab restored after open question draft reload');
+  await evalJs(`document.querySelector('.db-open-questions')?.scrollIntoView({ block: 'center' })`);
+  await waitFor(() => evalJs(`document.querySelector('.db-open-questions [data-testid="db-oq-option"][aria-pressed="true"]')?.innerText?.includes('不允许跨订单累加')`), 'selected open question option restored after reload');
   await shot('17-db-design-open-questions');
   await evalJs(`document.documentElement.dataset.theme = 'dark'`);
   await sleep(200);
@@ -2476,11 +2493,15 @@ async function testDbDesignTab() {
   const req3 = await waitNewPending('analyze', 0);
   assert(req3.stage === 'dbDesign' && req3.payload?.context?.dbAdjust?.includes('不允许跨订单累加'),
     'apply button submits summarized open question decisions to adjustDbDesign', { context: req3.payload?.context });
+  const inflightSessions = await readMockSessions();
+  assert(inflightSessions.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.openQuestionDrafts?.['优惠券是否允许跨订单累加']?.optionLabel === '不允许跨订单累加',
+    'open question draft remains intact while adjustment request is in flight', { inflight: inflightSessions.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.openQuestionDrafts });
   const resolvedContract = dbAdjustedContract();
   resolvedContract.openQuestions = [];
   resolvedContract.openQuestionOptions = [];
   await completeAnalysis(req3, resolvedContract);
   await waitFor(() => evalJs(`!document.querySelector('.db-open-questions')`), 'resolved open questions card disappears');
+  await waitPersisted((d) => !d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.openQuestionDrafts, 'resolved open question draft pruned');
 
   // 9. 旧版纯字符串待决问题（无 openQuestionOptions）自动提取可点选 A/B 按钮，且保留「让 AI 补充选项」
   await evalJs(`(() => { const i = document.querySelector('.db-adjust-input'); i.value = '恢复旧版待决问题'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.value; })()`);

@@ -74,6 +74,7 @@
 .stat-chip.existing b { color: var(--green); }
 .db-toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .db-toolbar-actions .btn-ghost { font-size: 12.5px; }
+.db-dialect-wrap { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--text-secondary); white-space: nowrap; }
 .db-adjust { display: flex; align-items: center; gap: 8px; background: var(--bg-card-2); border-radius: var(--radius-panel); padding: 8px 10px; }
 .db-adjust-icon { font-size: 14px; }
 .db-adjust-input { flex: 1; min-width: 0; border: 1px solid transparent; background: transparent; padding: 8px 10px; font-size: 12.5px; border-radius: var(--radius-control); color: var(--text-primary); transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out); }
@@ -103,15 +104,30 @@
 .db-oq-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .db-oq-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .db-open-questions-head h3 { color: var(--amber); }
+.db-oq-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: none; background: transparent; padding: 2px 4px; margin-left: -4px;
+  border-radius: 6px; cursor: pointer; font: inherit; color: inherit;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.db-oq-toggle:hover { background: color-mix(in srgb, var(--amber) 10%, transparent); }
+.db-oq-toggle:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent); }
+.db-oq-chevron { color: var(--amber); flex-shrink: 0; transition: transform var(--dur-base) var(--ease-out); }
+.db-open-questions.is-collapsed .db-oq-chevron { transform: rotate(-90deg); }
 .db-oq-progress { font-size: 11.5px; font-weight: 600; color: var(--accent-dark); }
 .db-open-questions-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 4px 0 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  max-height: clamp(260px, 46vh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
+.db-open-questions-list::-webkit-scrollbar { width: 6px; }
+.db-open-questions-list::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--amber) 30%, var(--border)); border-radius: 999px; }
 .db-oq-card {
   display: flex;
   flex-direction: column;
@@ -263,8 +279,18 @@
 }
 .db-oq-footer-hint { flex: 1; min-width: 220px; }
 .db-oq-footer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+@media (max-width: 900px) {
+  .db-oq-options { padding-left: 0; grid-template-columns: 1fr; }
+  .db-oq-custom { margin-left: 0; }
+  .db-oq-footer-hint { min-width: 0; flex-basis: 100%; }
+}
 .db-sort { font-size: 12px; padding: 6px 6px; max-width: 96px; }
-.db-list { display: flex; flex-direction: column; gap: 6px; }
+.db-list { display: flex; flex-direction: column; gap: 6px; max-height: 580px; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
+.db-list::-webkit-scrollbar { width: 5px; }
+.db-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+@media (max-width: 1100px) {
+  .db-list { max-height: 240px; }
+}
 .db-item { text-align: left; width: 100%; border: 1px solid transparent; background: var(--bg-card-2); border-radius: 10px; padding: 10px 11px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; transition: background-color var(--dur-base) var(--ease-out), border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out); }
 .db-item:hover { border-color: var(--border); background: var(--bg-hover); }
 .db-item.active { border-color: color-mix(in srgb, var(--accent) 68%, var(--border)); background: var(--accent-soft); }
@@ -273,7 +299,7 @@
 .db-item-name { font-size: 12.5px; font-weight: 700; font-family: 'Cascadia Code', Consolas, monospace; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-item-comment { font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-item-meta { font-size: 11px; color: var(--text-secondary); display: flex; gap: 6px; }
-.db-status { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+.db-status { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
 .db-status.new { background: var(--accent-soft); color: var(--accent-dark); }
 .db-status.existing { background: var(--green-soft); color: var(--green); }
 .db-status.modified { background: var(--amber-soft); color: var(--amber); }
@@ -293,7 +319,7 @@
 .db-legend i.lg-f-del { background: var(--red-soft); border-color: var(--red); }
 .db-legend i.lg-direct, .db-legend i.lg-indirect { width: 18px; height: 0; border-radius: 0; border-top: 2px solid var(--text-secondary); }
 .db-legend i.lg-indirect { border-top-style: dashed; }
-.db-canvas-tools { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.db-canvas-tools { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .db-toggle { font-size: 12px; color: var(--text-secondary); display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
 .db-toggle input { accent-color: var(--accent); }
 .db-zoom { font-size: 11px; color: var(--text-secondary); min-width: 38px; text-align: center; font-family: 'Cascadia Code', Consolas, monospace; }
@@ -382,8 +408,9 @@
 .db-detail { display: flex; flex-direction: column; gap: 16px; }
 .db-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .db-detail-title { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.db-detail-name { font-size: 16px; font-weight: 700; font-family: 'Cascadia Code', Consolas, monospace; display: flex; align-items: center; gap: 8px; }
-.db-detail-comment-input { font-size: 12.5px; border: 1px dashed var(--accent); border-radius: var(--radius-control); padding: 4px 8px; background: var(--bg-main); color: var(--text-primary); min-width: 240px; }
+.db-detail-name { font-size: 16px; font-weight: 700; font-family: 'Cascadia Code', Consolas, monospace; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.db-detail-name-text { min-width: 0; overflow-wrap: anywhere; }
+.db-detail-comment-input { font-size: 12.5px; border: 1px dashed var(--accent); border-radius: var(--radius-control); padding: 4px 8px; background: var(--bg-main); color: var(--text-primary); width: 100%; min-width: min(240px, 100%); max-width: 100%; box-sizing: border-box; }
 .db-detail-purpose { font-size: 12.5px; color: var(--text-secondary); }
 .db-detail-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .db-detail-actions .btn-ghost, .db-detail-actions .btn-primary { font-size: 12.5px; }
@@ -406,6 +433,7 @@
 .db-grid input.cell { width: 100%; min-width: 80px; border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; font-size: 12px; background: var(--bg-main); color: var(--text-primary); font-family: inherit; }
 .db-grid input.cell.mono { font-family: 'Cascadia Code', Consolas, monospace; }
 .db-grid input.cell:focus { outline: none; border-color: var(--accent); }
+.db-grid td .app-select-trigger { min-width: 66px; }
 .db-field-changes-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   padding: 9px 12px; border-radius: var(--radius-panel);
@@ -479,13 +507,13 @@
   .db-two-col { grid-template-columns: 1fr; }
 }
 .db-index-list, .db-rel-chips { display: flex; flex-direction: column; gap: 6px; }
-.db-index { font-size: 12px; display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--bg-card-2); border-radius: var(--radius-panel); }
-.db-index .idx-name { font-family: 'Cascadia Code', Consolas, monospace; font-weight: 600; }
-.db-index .idx-cols { color: var(--text-secondary); font-family: 'Cascadia Code', Consolas, monospace; }
-.db-rel-chip { font-size: 12px; display: flex; align-items: center; gap: 6px; padding: 7px 10px; background: var(--bg-card-2); border-radius: var(--radius-panel); cursor: pointer; border: 1.5px solid transparent; transition: all var(--dur-fast) var(--ease-out); text-align: left; width: 100%; }
+.db-index { font-size: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; padding: 7px 10px; background: var(--bg-card-2); border-radius: var(--radius-panel); }
+.db-index .idx-name { font-family: 'Cascadia Code', Consolas, monospace; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.db-index .idx-cols { color: var(--text-secondary); font-family: 'Cascadia Code', Consolas, monospace; overflow-wrap: anywhere; min-width: 0; }
+.db-rel-chip { font-size: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; padding: 7px 10px; background: var(--bg-card-2); border-radius: var(--radius-panel); cursor: pointer; border: 1.5px solid transparent; transition: all var(--dur-fast) var(--ease-out); text-align: left; width: 100%; }
 .db-rel-chip:hover { border-color: var(--accent); background: var(--bg-card); }
 .db-rel-chip .dir { font-size: 11px; color: var(--text-secondary); }
-.db-rel-chip .mono { font-size: 12px; }
+.db-rel-chip .mono { font-size: 12px; overflow-wrap: anywhere; min-width: 0; }
 .db-empty-inline { font-size: 12px; color: var(--text-secondary); padding: 8px 0; }
 /* ---------- 关联列表（FR-14） ---------- */
 .db-card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -523,7 +551,7 @@
 .db-history-menu { position: relative; display: inline-flex; }
 .db-history-popover {
   position: absolute; top: calc(100% + 6px); right: 0; z-index: 40;
-  min-width: 296px; max-width: 360px;
+  min-width: 296px; max-width: min(360px, calc(100vw - 48px));
   background: var(--bg-card); border: 1px solid var(--border);
   border-radius: var(--radius-panel); box-shadow: var(--shadow-panel);
   padding: 10px; display: flex; flex-direction: column; gap: 8px;
