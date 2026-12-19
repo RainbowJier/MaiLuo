@@ -6,7 +6,7 @@
         role="progressbar"
         :aria-valuenow="percent"
         aria-valuemin="0" aria-valuemax="100"
-        :aria-label="`上下文用量 ${percentText}`">
+        :aria-label="`上下文用量估算 ${percentText}`">
     <span class="ctx-fill" :style="{ width: percent + '%' }"></span>
   </span>
 </template>
@@ -15,7 +15,7 @@
 import { computed } from 'vue';
 import { S } from '../store.js';
 
-/** Claude Code 默认上下文窗口（token）；模型升级后这里只改这一个常量。 */
+/** pi 常见模型的默认上下文窗口（token）；模型升级后这里只改这一个常量。 */
 const CONTEXT_WINDOW = 200_000;
 
 const usage = computed(() => S.contextUsage);
@@ -38,7 +38,7 @@ const title = computed(() => {
   const u = usage.value;
   if (!u) return '';
   return [
-    `上下文用量：${fmt(u.contextTokens)} / ${fmt(CONTEXT_WINDOW)} tokens（${percentText.value}）`,
+    `按 200K 窗口估算，实际容量取决于模型：${fmt(u.contextTokens)} / ${fmt(CONTEXT_WINDOW)} tokens（${percentText.value}）`,
     `输入 ${fmt(u.inputTokens)} · 缓存读 ${fmt(u.cacheReadTokens)} · 缓存写 ${fmt(u.cacheCreationTokens)}`,
     u.model ? `模型 ${u.model}` : ''
   ].filter(Boolean).join('\n');

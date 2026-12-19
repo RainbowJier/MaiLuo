@@ -15,7 +15,7 @@ const api = {
   saveExport: (p) => ipcRenderer.invoke('dbd:export', p),
   claudeCheck: () => ipcRenderer.invoke('claude:check'),
 
-  /* 原生 Claude Code 终端（PTY 宿主在主进程） */
+  /* 原生 pi 终端（PTY 宿主在主进程）；claude:check 等通道名是历史命名 */
   terminalStart: (p) => ipcRenderer.invoke('terminal:start', p),
   terminalWrite: (data) => ipcRenderer.invoke('terminal:write', { data }),
   terminalResize: (cols, rows) => ipcRenderer.invoke('terminal:resize', { cols, rows }),
@@ -39,7 +39,25 @@ const api = {
     const listener = (_e, state) => cb(state);
     ipcRenderer.on('window:state', listener);
     return () => ipcRenderer.removeListener('window:state', listener);
-  }
+  },
+
+  /* v2 架构前向兼容 IPC（后台任务、修订回滚、工作区索引、外部终端、诊断导出与守护状态） */
+  runStart: (p) => ipcRenderer.invoke('run:start', p),
+  runCancel: (p) => ipcRenderer.invoke('run:cancel', p),
+  runList: (p) => ipcRenderer.invoke('run:list', p),
+  runEvents: (p) => ipcRenderer.invoke('run:events', p),
+  onRunEvent: (cb) => {
+    const fn = (_e, d) => cb(d);
+    ipcRenderer.on('run:event', fn);
+    return () => ipcRenderer.removeListener('run:event', fn);
+  },
+  revisionsList: (p) => ipcRenderer.invoke('revision:list', p),
+  revisionRollback: (p) => ipcRenderer.invoke('revision:rollback', p),
+  workspaceIndex: (root) => ipcRenderer.invoke('workspace:index', root),
+  repoExport: (p) => ipcRenderer.invoke('repo:export', p),
+  openExternalTerminal: (p) => ipcRenderer.invoke('terminal:openExternal', p),
+  exportDiagnostics: (options) => ipcRenderer.invoke('app:exportDiagnostics', options),
+  daemonStatus: () => ipcRenderer.invoke('daemon:status')
 };
 
 contextBridge.exposeInMainWorld('api', api);

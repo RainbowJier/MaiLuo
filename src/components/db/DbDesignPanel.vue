@@ -6,14 +6,23 @@
  *   → 工作台（表清单 + ER 画布）→ 表详情 → 表关联列表 → DDL 预览 / 导出
  * 数据全部来自 store（session.stages.dbDesign.data），组件只负责编排与交互。
  */
-import { ref, computed, watch, onBeforeUnmount } from 'vue';
-import { dbDesignStats, diffCount, tableOf, KIND_LABEL, ON_DELETE_LABEL, DB_DIALECTS, DIALECT_LABEL } from '../../db-design.js';
-import { GUIDE_STEPS, isDiscussionComplete } from '../../session-key.js';
-import { S, activeSession, currentDbDesign, dbDialectOf, runStage, backToDiscussion, confirmAndAdvance, adjustDbDesign, setDbDialect, dismissDbChanges } from '../../store.js';
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import {
+  dbDesignStats, diffCount, diffDbDesignAgainstSchema, mergeDbDiffs, tableOf, resolveOpenQuestionItems,
+  KIND_LABEL, ON_DELETE_LABEL, DB_DIALECTS, DIALECT_LABEL, DB_FIELD_CHANGE_LABEL, FILL_OPEN_QUESTION_OPTIONS_PROMPT,
+} from '../../db-design.js';
+import { isDiscussionComplete } from '../../session-key.js';
+import {
+  S, activeSession, currentDbDesign, currentDbLint, currentDbHistory,
+  canUndoDb, canRedoDb, undoDbEdit, redoDbEdit, rollbackDbDesign,
+  dbDialectOf, ensureDbSchemaBaseline, runStage, backToDiscussion, confirmAndAdvance, adjustDbDesign, setDbDialect, dismissDbChanges,
+} from '../../store.js';
 import DbErGraph from './DbErGraph.vue';
 import DbTableList from './DbTableList.vue';
 import DbTableDetail from './DbTableDetail.vue';
 import DbDdlPanel from './DbDdlPanel.vue';
+import DbOpenQuestions from './DbOpenQuestions.vue';
+import AppSelect from '../AppSelect.vue';
 import '../../styles/db-design.css';
 
 const GEN_CAPTIONS = ['正在只读扫描后端实体 / Mapper / SQL，归纳现有库表…', '正在结合需求讨论推导表结构…', '正在整理表关联、索引与待决问题…', '正在抽取 JSON 契约并归一化…'];
@@ -25,6 +34,35 @@ const generating = computed(() => !!S.analyzing && session.value?.runningStage =
 const confirmed = computed(() => !!slot.value?.confirmed);
 const manual = computed(() => !!session.value && !!S.dbManual[session.value.id]);
 const changes = computed(() => (session.value ? S.dbChanges[session.value.id] || null : null));
+const sessionRoot = computed(() => String(session.value?.projectRoot || S.config.root || '').trim());
+const schemaDiff = computed(() => {
+  const base = sessionRoot.value ? S.dbSchemaByRoot[sessionRoot.value] : null;
+  if (!base || !contract.value) return null;
+  const d = diffDbDesignAgainstSchema(base, contract.value);
+  return diffCount(d) > 0 ? d : null;
+});
+const effectiveChanges = computed(() => mergeDbDiffs(schemaDiff.value, changes.value?.summary || null));
+const changeSource = computed(() => {
+  const hasSession = !!(changes.value?.summary && diffCount(changes.value.summary) > 0);
+  const hasSchema = !!schemaDiff.value;
+  if (hasSession && hasSchema) return 'merged';
+  if (hasSchema) return 'schema';
+  if (hasSession) return 'session';
+  return '';
+});
+const lintItems = computed(() => currentDbLint.value || []);
+const lintCounts = computed(() => {
+  const counts = { error: 0, warning: 0, info: 0 };
+  for (const item of lintItems.value) {
+    if (item?.severity === 'error') counts.error += 1;
+    else if (item?.severity === 'warning') counts.warning += 1;
+    else counts.info += 1;
+  }
+  return counts;
+});
+const lintOpen = ref(false);
+const historyOpen = ref(false);
+const historyMenuRef = ref(null);
 const stats = computed(() => (contract.value ? dbDesignStats(contract.value) : null));
 const dialect = computed(() => dbDialectOf());
 const selectedId = computed(() => (contract.value ? (tableOf(contract.value, S.dbSelected) ? S.dbSelected : contract.value.tables[0]?.id) : null));
@@ -32,7 +70,31 @@ const highlightedRel = ref(null);
 const adjustText = ref('');
 const caption = ref(GEN_CAPTIONS[0]);
 const er = ref(null);
+const oqRef = ref(null);
 let capT = null;
+
+function onDocClick(ev) {
+  if (!historyOpen.value) return;
+  if (historyMenuRef.value && !historyMenuRef.value.contains(ev.target)) {
+    historyOpen.value = false;
+  }
+}
+function onDocKeydown(ev) {
+  if (ev.key === 'Escape' && historyOpen.value) historyOpen.value = false;
+}
+onMounted(() => {
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onDocKeydown);
+  if (contract.value) void ensureDbSchemaBaseline(session.value);
+});
+watch(() => [session.value?.id, sessionRoot.value, !!contract.value], ([, , hasContract]) => {
+  if (hasContract) void ensureDbSchemaBaseline(session.value);
+});
+onBeforeUnmount(() => {
+  clearInterval(capT);
+  document.removeEventListener('click', onDocClick);
+  document.removeEventListener('keydown', onDocKeydown);
+});
 
 /* 生成中：阶段文案随时间推进（FR-10） */
 watch(generating, on => {
@@ -41,17 +103,15 @@ watch(generating, on => {
   let i = 0; caption.value = GEN_CAPTIONS[0];
   capT = setInterval(() => { i = Math.min(i + 1, GEN_CAPTIONS.length - 1); caption.value = GEN_CAPTIONS[i]; }, 1600);
 }, { immediate: true });
-onBeforeUnmount(() => clearInterval(capT));
 
 /* 讨论是否完成：v1.2 起是本 Tab 的门禁（FR-4a），未完成时不能生成 */
 const discussionComplete = computed(() => isDiscussionComplete(session.value));
-const remainingSteps = computed(() => GUIDE_STEPS.filter(g => !String(session.value?.guide?.[g.key] || '').trim()).length);
 
 /* 本次变更摘要（FR-22）：新增 / 修改 / 删除 三列 */
 const changeCols = computed(() => {
   const d = changes.value?.summary; if (!d || !contract.value) return null;
   const name = id => tableOf(contract.value, id)?.name || id;
-  const label = c => ({ comment: '注释', nullable: '可空' }[c] || c);
+  const label = c => DB_FIELD_CHANGE_LABEL[c] || c;
   const added = [
     ...d.addedTables.map(id => ({ id, kind: 'add', sub: '' })),
     ...d.modifiedTables.filter(m => m.addedFields.length).map(m => ({ id: m.id, kind: 'add', sub: `+ ${m.addedFields.join('、')}` })),
@@ -94,7 +154,7 @@ function onAdjustEnter(event) {
   event.preventDefault();
   void onAdjust();
 }
-function onDialect(ev) { setDbDialect(ev.target.value); }
+function onDialect(value) { setDbDialect(value); }
 function onSelect(id) { S.dbSelected = id; highlightedRel.value = null; }
 function onSelectRel(relId, tableId) {
   highlightedRel.value = relId;
@@ -105,7 +165,48 @@ function onRelationRow(r) {
   if (!er.value?.isFullscreen?.()) document.querySelector('.db-canvas-body')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 const relEnd = e => (e.columns?.length ? `${e.table}.${e.columns.join(', ')}` : `${e.table}（无引用字段）`);
-const openQuestions = computed(() => contract.value?.openQuestions || []);
+const openQuestionCount = computed(() => resolveOpenQuestionItems(contract.value).length);
+function onFillOpenQuestions(text) {
+  adjustText.value = text;
+  const input = document.querySelector('.db-adjust-input');
+  input?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  input?.focus({ preventScroll: true });
+}
+async function onApplyOpenQuestions(text) {
+  if (S.analyzing || !text) return;
+  const started = await adjustDbDesign(text);
+  if (started) oqRef.value?.clearSelections();
+}
+async function onRequestQuestionOptions() {
+  if (S.analyzing) return;
+  await adjustDbDesign(FILL_OPEN_QUESTION_OPTIONS_PROMPT);
+}
+
+function lintSeverityLabel(sev) {
+  return { error: '错误', warning: '警告', info: '提示' }[sev] || sev;
+}
+function onLintItemClick(item) {
+  if (!item?.tableId || !contract.value) return;
+  const target = tableOf(contract.value, item.tableId)
+    || (contract.value.tables || []).find(t => t.name === item.tableId);
+  if (!target) return;
+  onSelect(target.id);
+}
+function historySourceLabel(src) {
+  return { ai: 'AI 生成', manual: '手动修改', rollback: '回滚快照' }[src] || '快照';
+}
+function formatHistoryTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function onRollback(idx) {
+  historyOpen.value = false;
+  highlightedRel.value = null;
+  rollbackDbDesign(idx);
+}
 
 /* 头部主按钮（DetailPanel）复用面板的重新生成确认逻辑 */
 defineExpose({ regenerate, generate });
@@ -127,7 +228,7 @@ defineExpose({ regenerate, generate });
       </div>
       <h2 class="empty-title">还没有库表设计</h2>
       <p class="empty-desc">基于「需求讨论」与项目现有代码（只读），生成这个需求的库表设计：表、字段、索引与表关联，确认后再进入业务流程。</p>
-      <p v-if="!discussionComplete" class="db-empty-hint">🔒 需求讨论完成后才能生成表设计（还差 {{ remainingSteps }} 个步骤）</p>
+      <p v-if="!discussionComplete" class="db-empty-hint">请返回需求讨论，确认文档后再生成表设计。</p>
       <div class="db-empty-actions">
         <button type="button" class="btn-primary" :disabled="S.analyzing || !discussionComplete" @click="generate">⚙ 生成表设计</button>
         <button type="button" class="btn-ghost" @click="backToDiscussion">← 返回需求讨论</button>
@@ -191,9 +292,38 @@ defineExpose({ regenerate, generate });
             </span>
           </div>
           <div class="db-toolbar-actions">
+            <div v-if="canUndoDb || canRedoDb" class="db-undo-group">
+              <button type="button" class="btn-ghost btn-sm" :disabled="!canUndoDb" title="撤销最近一次手动修改" @click="undoDbEdit">↶ 撤销</button>
+              <button type="button" class="btn-ghost btn-sm" :disabled="!canRedoDb" title="重做最近一次撤销的修改" @click="redoDbEdit">↷ 重做</button>
+            </div>
+            <div v-if="currentDbHistory.length > 0" ref="historyMenuRef" class="db-history-menu">
+              <button type="button" class="btn-ghost btn-sm" :aria-expanded="historyOpen" title="查看并回滚历史快照" @click.stop="historyOpen = !historyOpen">
+                历史版本 ({{ currentDbHistory.length }})
+              </button>
+              <div v-if="historyOpen" class="db-history-popover" role="menu">
+                <div class="db-history-head">
+                  <span>历史快照</span>
+                  <span class="db-muted">回滚前保留当前版本</span>
+                </div>
+                <div class="db-history-list">
+                  <button
+                    v-for="(item, idx) in currentDbHistory"
+                    :key="`${item.version}-${item.at}-${idx}`"
+                    type="button"
+                    class="db-history-item"
+                    @click="onRollback(idx)"
+                  >
+                    <span class="db-history-ver mono">v{{ item.version }}</span>
+                    <span class="db-history-src">{{ historySourceLabel(item.source) }}</span>
+                    <span class="db-history-meta">{{ item.data?.tables?.length || 0 }} 表 · {{ formatHistoryTime(item.at) }}</span>
+                    <span class="db-history-act">回滚</span>
+                  </button>
+                </div>
+              </div>
+            </div>
             <label class="db-dialect-wrap" title="自动探测得到，可手动覆盖；DDL 即时按新方言重新生成，下一次生成 / 调整时作为目标方言写入提示词（FR-9）">
               <span>目标方言</span>
-              <select class="db-select" :value="dialect" @change="onDialect"><option v-for="d in DB_DIALECTS" :key="d.value" :value="d.value">{{ d.label }}</option></select>
+              <AppSelect :model-value="dialect" :options="DB_DIALECTS" aria-label="目标方言" placement="bottom-end" test-id="db-dialect-select" @update:model-value="onDialect" />
             </label>
           </div>
         </div>
@@ -204,14 +334,57 @@ defineExpose({ regenerate, generate });
         </div>
       </div>
 
+      <!-- 待决问题（置顶独立交互卡片：支持推荐项、多选项点选与一键汇总到调整设计） -->
+      <DbOpenQuestions
+        v-if="openQuestionCount"
+        ref="oqRef"
+        :contract="contract"
+        :session-id="session?.id ?? null"
+        :busy="S.analyzing"
+        @fill="onFillOpenQuestions"
+        @apply="onApplyOpenQuestions"
+        @request-options="onRequestQuestionOptions"
+      />
+
+      <!-- 规范检查（Lint）条：仅存在诊断项时展示，可折叠 -->
+      <div v-if="lintItems.length > 0" class="card db-lint-bar" :class="{ open: lintOpen }">
+        <button type="button" class="db-lint-head" :aria-expanded="lintOpen" @click="lintOpen = !lintOpen">
+          <span class="db-lint-title">规范检查（Lint）</span>
+          <span class="db-lint-pills">
+            <span v-if="lintCounts.error" class="lint-pill error">{{ lintCounts.error }} 错误</span>
+            <span v-if="lintCounts.warning" class="lint-pill warning">{{ lintCounts.warning }} 警告</span>
+            <span v-if="lintCounts.info" class="lint-pill info">{{ lintCounts.info }} 提示</span>
+          </span>
+          <span class="db-lint-summary db-muted">共 {{ lintItems.length }} 项</span>
+          <span class="db-lint-chevron" aria-hidden="true">
+            <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+          </span>
+        </button>
+        <ul v-if="lintOpen" class="db-lint-list">
+          <li v-for="(item, idx) in lintItems" :key="`${item.rule}-${item.tableId || ''}-${item.field || ''}-${idx}`">
+            <button
+              type="button"
+              class="db-lint-item"
+              :class="{ clickable: !!item.tableId }"
+              :disabled="!item.tableId"
+              @click="onLintItemClick(item)"
+            >
+              <span class="lint-pill" :class="item.severity">{{ lintSeverityLabel(item.severity) }}</span>
+              <span class="db-lint-rule mono">{{ item.rule }}</span>
+              <span class="db-lint-msg">{{ item.message }}</span>
+            </button>
+          </li>
+        </ul>
+      </div>
+
       <!-- 工作台：左栏表清单（FR-15）+ 右侧 ER 画布（FR-11 ~ FR-13） -->
       <div class="db-workbench">
-        <DbTableList v-model:filter="S.dbFilter" v-model:sort="S.dbSort" :contract="contract" :selected="selectedId" :changes="changes?.summary || null" @select="onSelect" />
-        <DbErGraph ref="er" v-model:only-related="S.dbOnlyRelated" :contract="contract" :selected="selectedId" :highlighted-rel="highlightedRel" @select="onSelect" @select-rel="onSelectRel" />
+        <DbTableList v-model:filter="S.dbFilter" v-model:sort="S.dbSort" :contract="contract" :selected="selectedId" :changes="effectiveChanges" @select="onSelect" />
+        <DbErGraph ref="er" v-model:only-related="S.dbOnlyRelated" :contract="contract" :selected="selectedId" :highlighted-rel="highlightedRel" :changes="effectiveChanges" @select="onSelect" @select-rel="onSelectRel" />
       </div>
 
       <!-- 表详情（FR-16 / FR-17 / FR-19 / FR-20） -->
-      <DbTableDetail v-model:editing="S.dbEditing" :contract="contract" :table-id="selectedId" :changes="changes?.summary || null" @select-rel="onSelectRel" />
+      <DbTableDetail v-model:editing="S.dbEditing" :contract="contract" :table-id="selectedId" :changes="effectiveChanges" :change-source="changeSource" @select-rel="onSelectRel" />
 
       <!-- 表关联列表（FR-14） -->
       <div class="card db-relations">
@@ -234,7 +407,6 @@ defineExpose({ regenerate, generate });
             </tbody>
           </table>
         </div>
-        <p v-if="openQuestions.length" class="db-open-questions"><strong>待决问题：</strong>{{ openQuestions.join('；') }}</p>
       </div>
 
       <!-- DDL 预览 / 导出（FR-24 / FR-25） -->

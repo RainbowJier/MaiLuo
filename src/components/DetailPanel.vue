@@ -36,13 +36,13 @@
                   running: isStepRunning(st.key),
                   locked: st.key === 'dbDesign' && !discussionComplete
                 }"
-                :title="st.key === 'dbDesign' && !discussionComplete ? `完成需求讨论（${GUIDE_STEPS.length} 个步骤都有答案）后解锁` : ''"
+                :title="st.key === 'dbDesign' && !discussionComplete ? '确认需求文档后即可进入数据库表设计' : ''"
                 :disabled="st.key === 'dbDesign' && !discussionComplete"
                 @click="setStage(st.key)">
           <!-- 等待 AI 回复时徽标换成 …（与 release/v1.2/ui 的 running 态一致），其余时候显示序号 / ✓ -->
           <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : i + 1) }}</span>
           <span class="wf-label">{{ st.label }}</span>
-          <span v-if="st.key === 'discuss'" class="wf-count" :title="`已覆盖 ${coveredSteps.length} / ${GUIDE_STEPS.length} 个步骤`">{{ coveredSteps.length }}/{{ GUIDE_STEPS.length }}</span>
+          <span v-if="st.key === 'discuss'" class="wf-count">{{ discussionBadge.text }}</span>
         </button>
         <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
@@ -52,6 +52,8 @@
 
     <div class="detail-body"
          :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign' }">
+      <RunProgressBar />
+
       <!-- 未配置项目 / 未选中需求 -->
       <div v-if="!session" class="pending-hero" :class="S.config.root ? 'empty-no-session' : 'empty-no-project'">
         <div class="empty-illustration" aria-hidden="true">
@@ -64,19 +66,27 @@
         </template>
         <template v-else>
           <p class="empty-title">暂无需求</p>
-          <p class="empty-desc">点击右上角「+」新建需求，开始引导式需求讨论。</p>
-          <p class="hint">按 {{ GUIDE_STEPS.length }} 步引导把需求聊清楚 · AI 自动沉淀结构化画像</p>
+          <p class="empty-desc">新建一个需求，和 MaiLuo 一起完善想法。</p>
+          <p class="hint">在左侧讨论业务选择，右侧随时查看和编辑需求文档。</p>
           <button class="btn-primary" @click="S.createOpen = true">+ 新建需求</button>
         </template>
       </div>
 
-      <!-- 阶段 1：需求讨论（双栏工作台：左侧讨论大纲，右侧处理选中的内容） -->
+      <!-- 阶段 1：需求讨论（双栏工作台：左侧自由讨论，右侧需求文档） -->
       <template v-else-if="stage === 'discuss'">
-        <DiscussWorkbench />
+        <DiscussWorkbench :key="`${session.id}:${session.claudeId}`" />
       </template>
 
       <!-- 阶段 2：数据库表设计（v1.2，第二个 Tab） -->
       <template v-else-if="stage === 'dbDesign'">
+        <div v-if="dbStale.status === 'stale'" class="stale-banner" role="status">
+          <span class="stale-dot" aria-hidden="true"></span>
+          <span class="stale-text">需求文档已更新，当前表设计可能过时</span>
+          <div class="stale-actions">
+            <button type="button" class="btn-ghost btn-sm" @click="markStageFresh('dbDesign')">忽略并标记最新</button>
+            <button type="button" class="btn-primary btn-sm" :disabled="S.analyzing" @click="onRegenerateStaleDb">按变更重新生成</button>
+          </div>
+        </div>
         <DbDesignPanel ref="dbPanel" :key="`${session.id}:${session.claudeId}`" />
       </template>
 
@@ -89,7 +99,7 @@
           </svg>
           <template v-if="S.analyzing">
             <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在生成每个接口的前后端节点流程图，实时输出见底部终端</p>
+            <p>Pi 正在生成每个接口的前后端节点流程图，实时输出见底部终端</p>
             <button class="btn-ghost" @click="cancelAnalysis">取消生成</button>
           </template>
           <template v-else>
@@ -190,12 +200,12 @@
           </svg>
           <template v-if="S.analyzing">
             <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在按接口设计拆分可并行子任务，实时输出见底部终端</p>
+            <p>Pi 正在按接口设计拆分可并行子任务，实时输出见底部终端</p>
             <button class="btn-ghost" @click="cancelAnalysis">取消拆分</button>
           </template>
           <template v-else>
             <span class="file-badge">{{ session.name }}</span>
-            <p>将已确认的接口流程图拆分为文件归属清晰、可由子代理并行实现的任务清单</p>
+            <p>将已确认的接口流程图拆分为文件归属清晰、依赖关系明确的任务清单</p>
             <div class="hero-btns">
               <button class="btn-ghost" @click="setStage('apiFlow')">← 返回接口图</button>
               <button class="btn-primary" :disabled="!canRun" @click="runStage('tasks')">拆分任务</button>
@@ -216,10 +226,12 @@
               <button class="btn-ghost" :disabled="S.analyzing" @click="setStage('apiFlow')">← 返回接口图</button>
               <button class="btn-ghost" :disabled="S.analyzing" @click="runStage('tasks')">↻ 重新拆分</button>
               <button class="btn-primary" :disabled="S.analyzing" @click="confirmAndAdvance('tasks')">
-                ▶ 确认任务，子代理并行实现
+                ▶ 确认任务，开始实现
               </button>
             </div>
           </div>
+
+          <ChainGraph v-if="tasksData.tasks?.length > 1" mode="tasks" :key="`tasks|${S.dataRev}`" />
 
           <div class="tasks-grid">
             <div v-for="t in tasksData.tasks" :key="t.id" class="task-card">
@@ -250,12 +262,12 @@
           </svg>
           <template v-if="S.analyzing">
             <span class="file-badge">{{ session.name }}</span>
-            <p>Claude Code 正在主终端中调度原生子代理并行实现各任务，实时过程见底部终端</p>
+            <p>Pi 正在按任务清单实现代码，实时过程见底部终端</p>
             <button class="btn-ghost" @click="cancelAnalysis">中止实现</button>
           </template>
           <template v-else>
             <span class="file-badge">{{ session.name }}</span>
-            <p>由 Claude Code 主会话调度原生子代理并行落地代码，并输出变更汇总</p>
+            <p>由 Pi 按依赖顺序实现任务，并输出变更汇总</p>
             <div class="hero-btns">
               <button class="btn-ghost" @click="setStage('tasks')">← 返回任务清单</button>
               <button class="btn-primary" :disabled="!canRun" @click="runStage('implement')">开始并行实现</button>
@@ -308,14 +320,17 @@ import {
   S, activeSession, currentStage, currentBizFlow, currentApiFlow, currentFunctions,
   currentTasks, currentImplement, currentDbDesign, stats, graphSubtitle,
   setStage, backToDiscussion, confirmAndAdvance,
-  runStage, cancelAnalysis, resetWorkflow, selectFn
+  runStage, cancelAnalysis, resetWorkflow, selectFn,
+  adjustDbDesign, stageStaleness, markStageFresh
 } from '../store.js';
-import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, GUIDE_STEPS, isDiscussionComplete } from '../session-key.js';
+import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, isDiscussionComplete } from '../session-key.js';
+import { getStagePlugin } from '../stores/stage-plugins.js';
 import DiscussWorkbench from './DiscussWorkbench.vue';
 import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
+import RunProgressBar from './RunProgressBar.vue';
 
-// ECharts 仅用于 apiFlow / bizFlow 图谱，按需懒加载，避免启动首屏解析整包图谱引擎
+// 阶段图谱按需懒加载（任务 DAG / 接口 / 业务流程），避免启动首屏解析整包渲染引擎
 const ChainGraph = defineAsyncComponent(() => import('./ChainGraph.vue'));
 
 /** 阶段流程条只列出已开放的阶段 */
@@ -326,8 +341,7 @@ const session = computed(() => activeSession());
 /** 未开放的阶段一律按需求讨论渲染（历史数据留在槽位里，不展示） */
 const stage = computed(() => ENABLED_STAGES.includes(currentStage()) ? currentStage() : 'discuss');
 
-/** 需求讨论里已有内容（基础回答或已确认问答）的步骤，用于流程条计数；与 isDiscussionComplete 同一口径 */
-const coveredSteps = computed(() => GUIDE_STEPS.filter(st => String(session.value?.guide?.[st.key] || '').trim()));
+const discussionBadge = computed(() => getStagePlugin('discuss').badge(session.value));
 
 const bizFlow = computed(() => currentBizFlow());
 const apiFlow = computed(() => currentApiFlow());
@@ -336,6 +350,15 @@ const tasksData = computed(() => currentTasks());
 const implementData = computed(() => currentImplement());
 const dbDesign = computed(() => currentDbDesign());
 const dbPanel = ref(null);
+const dbStale = computed(() => (stage.value === 'dbDesign' ? stageStaleness('dbDesign') : { status: 'missing', reasons: [] }));
+
+function onRegenerateStaleDb() {
+  if (S.analyzing) return;
+  if (dbDesign.value) {
+    return adjustDbDesign('需求文档已更新，请对照最新需求描述同步更新数据库表设计');
+  }
+  return runStage('dbDesign');
+}
 
 const title = computed(() => session.value?.name || '需求工作流');
 const subtitlePath = computed(() => {
@@ -348,7 +371,6 @@ const canRun = computed(() =>
   (!session.value.projectRoot || session.value.projectRoot === S.config.root)
 );
 
-/** v1.2 门禁：需求讨论（全部引导步骤）完成后才允许进入 / 生成数据库表设计（FR-4a） */
 const discussionComplete = computed(() => isDiscussionComplete(session.value));
 
 /** 头部主按钮 */
@@ -358,7 +380,7 @@ const primaryLabel = computed(() => {
   if (stage.value === 'apiFlow') return apiFlow.value ? '重新生成接口' : '生成接口流程图';
   if (stage.value === 'tasks') return tasksData.value ? '重新拆分任务' : '拆分任务';
   if (stage.value === 'dbDesign') return dbDesign.value ? '↻ 重新生成表设计' : '⚙ 生成表设计';
-  return implementData.value ? '补充实现' : '子代理并行实现';
+  return implementData.value ? '补充实现' : '开始实现';
 });
 
 function runPrimary() {
@@ -369,7 +391,6 @@ function runPrimary() {
   return runStage(stage.value);
 }
 
-/** 讨论步骤完成 = 全部引导步骤都有非空答案（v1.2 起是 dbDesign 的前置门禁） */
 function isStepDone(key) {
   const s = session.value;
   if (!s) return false;
@@ -393,7 +414,7 @@ const visibleFunctions = computed(() =>
 const graphKey = computed(() => `${S.activeId}|${stage.value}|${S.currentFn}|${S.dataRev}`);
 
 function onReset() {
-  if (window.confirm(`确定清空当前需求的全部内容吗？\n\n将清除：${GUIDE_STEPS.length} 步需求草稿、需求画像、未决问题、需求备注和所有阶段产物，并开启一个全新的 Claude 会话。此操作不可撤销。`)) {
+  if (window.confirm(`确定清空当前需求的全部内容吗？\n\n将清除讨论消息、业务决定、需求文档、版本历史和所有阶段产物，并开启一个全新的 pi 会话。此操作不可撤销。`)) {
     resetWorkflow();
   }
 }

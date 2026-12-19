@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 /**
- * Native Electron GUI regression runner for the 需求讨论 draft workbench
- * (left step list + right requirement draft) and the bottom terminal layout
- * in MaiLuo.
+ * Native Electron GUI regression runner for the discussion, live requirement
+ * document, database design and bottom terminal in MaiLuo.
  *
  * It launches `scripts/fixtures/ui-main.mjs` in a separate Electron process,
  * which loads the REAL built renderer (`out/renderer/index.html`) with the REAL
- * built preload and mocked IPC only. No production main, no `claude` CLI, no
+ * built preload and mocked IPC only. No production main, no `pi` CLI, no
  * original user config/sessions.
  *
  * Usage:
  *   node scripts/ui-regression.mjs                 # baseline; all tests, record failures
  *   node scripts/ui-regression.mjs --build         # run `node scripts/dev.mjs build` first
- *   node scripts/ui-regression.mjs --only=crud --only=digest
+ *   node scripts/ui-regression.mjs --only=crud --only=discussion
  *
  * Artifacts: .verify/ui-regression/<run-id>/
  *   findings.json, run.json, electron.log, runner.log,
@@ -85,7 +84,7 @@ function walkFiles(dir, out = []) {
 function buildInfo() {
   const outFiles = [
     path.join(REPO_ROOT, 'out', 'renderer', 'index.html'),
-    path.join(REPO_ROOT, 'out', 'preload', 'index.mjs'),
+    path.join(REPO_ROOT, 'out', 'preload', 'index.cjs'),
     path.join(REPO_ROOT, 'out', 'main', 'index.mjs'),
   ];
   const sourceFiles = [...walkFiles(path.join(REPO_ROOT, 'src')), ...walkFiles(path.join(REPO_ROOT, 'electron')),
@@ -376,20 +375,15 @@ async function waitTerminalReady(timeoutMs = 9000) {
 const GUIDE_KEYS = ['goal', 'flow', 'exceptions', 'nonfunc'];
 function emptyStages() {
   return {
+    dbDesign: { data: null, confirmed: false, updatedAt: null },
     bizFlow: { data: null, confirmed: false, updatedAt: null },
     apiFlow: { data: null, confirmed: false, updatedAt: null },
     tasks: { data: null, confirmed: false, updatedAt: null },
     implement: { data: null, confirmed: false, updatedAt: null },
   };
 }
-function emptyProfile(values = {}) {
-  return {
-    goal: String(values.goal || ''), background: String(values.background || ''),
-    scope: String(values.scope || ''), constraints: String(values.constraints || ''),
-    acceptance: Array.isArray(values.acceptance) ? values.acceptance : [],
-  };
-}
-/** 四步草稿的夹具：给了文字的步骤一行一条，都是「来自你的回答」（不需要认可）；没给的步骤留空。 */
+// 仅迁移用例预置旧版四步数据。新需求从空白讨论开始，靠真实渲染层创建文档。
+const LEGACY_GUIDE = { goal: '下单可用券', flow: '下单选券', exceptions: '无券不可用', nonfunc: '响应 1s 内' };
 function draftFromText(values = {}) {
   return Object.fromEntries(GUIDE_KEYS.map((key) => {
     const lines = String(values[key] || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -414,11 +408,7 @@ function makeSession(id, name, extra = {}) {
     claudeError: '',
     stage: extra.stage || 'discuss',
     stages: emptyStages(),
-    profile: emptyProfile(extra.profile),
-    // 每一步的需求草稿：给一段文字就一行一条；也可以直接给 extra.draft。
-    draft: extra.draft || draftFromText(extra.guide),
-    guideStep: Number(extra.guideStep || 0),
-    openQuestions: Array.isArray(extra.openQuestions) ? extra.openQuestions : [],
+    ...(extra.guide ? { guide: extra.guide, draft: draftFromText(extra.guide) } : {}),
     status: 'idle',
     runningStage: null,
     runningRequestId: null,
@@ -441,84 +431,37 @@ async function resetScenario(sessions, config = {}) {
       const title = String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).trim();
       return title === name;
     }, `reset to session ${name}`);
-    // 工作台停在 guideStep 指向的那一步：左栏选中它，右栏是这一步的草稿。
-    const key = GUIDE_KEYS[Math.max(0, Math.min(GUIDE_KEYS.length - 1, Number(sessions[0].guideStep) || 0))];
-    await waitFor(() => evalJs(`(() => {
-      const step = document.querySelector('.dr-step[data-step=${JSON.stringify(key)}]');
-      return step?.getAttribute('aria-current') === 'true' && !!document.querySelector('.dr-col[data-step=${JSON.stringify(key)}]');
-    })()`), 'fresh workbench state');
-    await waitTerminalReady();
+    if (sessions[0].stage === 'discuss') await waitVisible('discussion');
+    if (config.root !== '') await waitTerminalReady();
   }
 }
 
 /* ---------------- interaction helpers ---------------- */
-const STEP_TITLES = { goal: '需求目标', flow: '主流程场景', exceptions: '异常与边界', nonfunc: '非功能约束' };
-function stepKeyByTitle(title) {
-  return Object.keys(STEP_TITLES).find((key) => STEP_TITLES[key] === title) || null;
-}
-/** 在页面里读一个选择器的文字（去首尾空白）。 */
+const byId = (name) => `[data-testid="${name}"]`;
 const textOf = (selector) => `String((document.querySelector(${JSON.stringify(selector)}) || {}).textContent || '').trim()`;
-const stepSel = (stepKey) => `.dr-step[data-step=${JSON.stringify(stepKey)}]`;
-const paneSel = (stepKey) => `.dr-col[data-step=${JSON.stringify(stepKey)}]`;
-const entrySel = (stepKey, entryId) => `${paneSel(stepKey)} .dr-entry[data-entry-id=${JSON.stringify(entryId)}]`;
-/** 等待中右栏的「停止等待」：起草、续写、改写或别处的请求都在这里停。 */
-const STOP_BUTTON = '.dr-write[data-mode="stop"]';
-const CONTINUE_BUTTON = '.dr-write[data-mode="continue"]';
-/** 一句草稿在页面里的片段：序号、整句、标签、方框、可用的操作。 */
-const ENTRY_SNAPSHOT = `(() => [...document.querySelectorAll(SCOPE + ' .dr-entry')].map((el) => ({
-  id: el.dataset.entryId, no: Number(el.dataset.no), text: el.querySelector('.dr-text')?.textContent || '',
-  tag: (el.querySelector('.dr-tag') || {}).textContent?.trim() || '',
-  slots: [...el.querySelectorAll('.dr-slot')].map((s) => s.textContent.trim()),
-  acts: [...el.querySelectorAll('.dr-act')].map((a) => a.dataset.act),
-  revising: el.classList.contains('dr-st-revise'),
-  old: el.querySelector('.dr-old')?.textContent || '', next: el.querySelector('.dr-new')?.textContent || '',
-})))()`;
-async function entriesDom(stepKey) {
-  return evalJs(`(() => { const SCOPE = ${JSON.stringify(paneSel(stepKey))}; return ${ENTRY_SNAPSHOT}; })()`);
-}
-async function activeTitle() {
-  return evalJs(textOf('.dr-h2'));
-}
+const visible = (name) => evalJs(`!!document.querySelector(${json(byId(name))})?.getClientRects().length`);
+const waitVisible = (name) => waitFor(() => visible(name), `${name} visible`);
+const enabled = (name) => evalJs(`!!document.querySelector(${json(byId(name) + ':enabled')})?.getClientRects().length`);
+const readText = (name) => evalJs(textOf(byId(name)));
+const readValue = (name) => evalJs(`document.querySelector(${json(byId(name))})?.value`);
 async function bodyText() {
   return String(await evalJs(`document.body.innerText || ''`));
 }
-async function currentStepKey() {
-  return String(await evalJs(`document.querySelector('.dr-step[aria-current="true"]')?.dataset.step || ''`));
+async function fill(name, text) {
+  await click(byId(name));
+  await selectAll();
+  await typeText(text);
+  assert(await readValue(name) === text, `${name} did not receive the typed text`);
 }
-/** 选中左栏的一步（幂等）：右栏换成这一步的草稿；从备注 / 画像视图回来也走这里。 */
-async function openStep(stepKey) {
-  const showing = () => evalJs(`document.querySelector(${JSON.stringify(stepSel(stepKey))})?.getAttribute('aria-current') === 'true'
-    && !!document.querySelector(${JSON.stringify(paneSel(stepKey))})`);
-  if (await showing()) return;
-  await click(stepSel(stepKey));
-  await waitFor(showing, `step ${stepKey} opens`);
-}
-/** 等左栏某一步显示指定的条数说明，例如「2 条 · 待确认 1」。 */
-async function waitStepCount(stepKey, label) {
-  return waitFor(() => evalJs(`${textOf(`${stepSel(stepKey)} .dr-step-count`)} === ${JSON.stringify(label)}`), `step ${stepKey} shows ${label}`);
-}
-async function openNotes() {
-  await click('.dr-docbtn[data-view="notes"]');
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-notes textarea.dr-area')`), 'notes editor opens');
-}
-async function openProfile() {
-  await click('.dr-docbtn[data-view="profile"]');
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-profile')`), 'profile view opens');
-}
-async function clickDigest() {
-  return click('.dr-side-foot .dr-digest');
-}
-async function digestEnabled() {
-  return evalJs(`(() => {
-    const btn = document.querySelector('.dr-side-foot .dr-digest');
-    return !!btn && !btn.disabled;
-  })()`);
-}
+const STOP_BUTTON = '.detail-header .btn-primary';
 async function busyHasCancel() {
-  return evalJs(`!!document.querySelector(${JSON.stringify(STOP_BUTTON)})`);
+  return evalJs(`!!document.querySelector('.wf-step.running') && ${textOf(STOP_BUTTON)}.includes('取消')
+    && !document.querySelector('${STOP_BUTTON}').disabled`);
 }
 async function clickBusyCancel() {
-  return click(STOP_BUTTON);
+  await click(STOP_BUTTON, { text: '取消' });
+  await waitFor(() => evalJs(`!document.querySelector('.wf-step.running')`), 'cancel clears running stage');
+  await waitTerminalReady();
 }
 async function pendingRequests(kind) {
   const state = await getState();
@@ -551,85 +494,100 @@ async function completeAnalysis(request, data) {
   });
 }
 
-/* ---------------- 需求草稿 helpers ---------------- */
-/** 等一步里出现指定数量的条目，并且不在等待 MaiLuo。 */
-async function waitEntries(stepKey, count) {
-  return waitFor(() => evalJs(`(() => {
-    const entries = document.querySelectorAll(${JSON.stringify(`${paneSel(stepKey)} .dr-entry`)}).length;
-    return entries === ${count} && !document.querySelector(${JSON.stringify(STOP_BUTTON)});
-  })()`), `step ${stepKey} shows ${count} entries`);
+/* ---------------- v1.3 需求讨论与实时文档 ---------------- */
+const LIMIT = {
+  key: 'order.coupon.limit', question: '单笔订单最多用几张券？', why: '影响优惠计算的复杂度',
+  options: [
+    { label: '3 张', desc: '计算最快', suggested: true },
+    { label: '5 张', desc: '可选范围更大' },
+  ],
+};
+const COUPON_DOC = '# 优惠券叠加\n\n下单时可叠加使用优惠券。';
+const QUESTION_REPLY = { message: '已整理叠加规则。', document: COUPON_DOC, decisions: [], question: LIMIT };
+function reply(document, message = '已更新需求文档。', decisions = []) {
+  return { message, document, decisions, question: null };
 }
-/** 等落盘的草稿满足条件。 */
-const waitDraft = (predicate, label) => waitPersisted((data) => {
-  const s = data.sessions?.[0];
-  return !!s?.draft && predicate(s.draft, s);
-}, label);
-/** 让 MaiLuo 起草一步（步骤必须为空），返回挂起的注入请求。 */
-async function startSeed(stepKey) {
-  await openStep(stepKey);
-  const before = (await pendingRequests('inject')).length;
-  await click('.dr-empty button[data-act="draft"]');
-  return waitNewPending('inject', before);
+function limitReply(answer) {
+  return reply(`${COUPON_DOC}\n\n每笔订单最多使用 ${answer}券。`, `已记录上限为 ${answer}。`, [
+    { key: LIMIT.key, question: LIMIT.question, answer, status: 'confirmed' },
+  ]);
 }
-/** 起草并回一封信封，等条目出现。 */
-async function seedStep(stepKey, entries, summary = '初始草稿') {
-  const request = await startSeed(stepKey);
-  await completeDiscussion(request, json({ entries, summary }));
-  await waitEntries(stepKey, entries.length);
+async function waitDiscussion(predicate, label) {
+  const saved = await waitPersisted(({ sessions, activeId }) => {
+    const d = sessions.find(s => s.id === activeId)?.discussion;
+    return d && predicate(d);
+  }, label);
+  return saved.sessions.find(s => s.id === saved.activeId).discussion;
 }
-/** 让 MaiLuo 续写一步，返回挂起的注入请求。 */
-async function startContinue(stepKey) {
-  await openStep(stepKey);
-  const before = (await pendingRequests('inject')).length;
-  await click(CONTINUE_BUTTON);
-  return waitNewPending('inject', before);
+async function waitDiscussionRequest(...expected) {
+  const req = await waitNewPending('inject', 0);
+  const prompt = String(req.payload?.text || '');
+  assert(prompt.includes('【需求讨论】') && expected.every(text => prompt.includes(text)),
+    'discussion prompt is missing its marker or user context', { expected, prompt });
+  await waitFor(busyHasCancel, 'pending discussion offers cancellation');
+  return req;
 }
-/** 对某一条说「不对」：写下原因发给 MaiLuo，返回挂起的改写请求。 */
-async function startRewrite(stepKey, entryId, reason) {
-  const entry = entrySel(stepKey, entryId);
-  await click(`${entry} .dr-act[data-act="wrong"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} textarea.dr-ta`)})`), `the rewrite editor opens on ${entryId}`);
-  await click(`${entry} textarea.dr-ta`);
-  await typeText(reason);
-  const before = (await pendingRequests('inject')).length;
-  await click(`${entry} [data-act="send-wrong"]`);
-  return waitNewPending('inject', before);
+async function sendDiscussion(text) {
+  await fill('discuss-input', text);
+  await click(byId('discuss-send'));
+  return waitDiscussionRequest(text);
 }
-/**
- * 点开一个方框并确定：choice 是 { option } （按文字选一项）、{ other }（自己填）或 null（用预选的建议）。
- */
-async function confirmSlot(stepKey, entryId, index, choice = null) {
-  const pop = `${entrySel(stepKey, entryId)} .dr-pop`;
-  await click(`${entrySel(stepKey, entryId)} .dr-slot[data-index="${index}"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(pop)})`), `the slot popover opens on ${entryId}[${index}]`);
-  if (choice?.option != null) await click(`${pop} .dr-opt`, { text: choice.option });
-  if (choice?.other != null) {
-    await click(`${pop} .dr-input`);
-    await selectAll();
-    await typeText(choice.other);
-  }
-  await click(`${pop} [data-popact="confirm"]`);
+async function waitDocument(document) {
+  // 预览可能将 Markdown 标题渲染为 h1，完整原文另在持久化快照中比较。
+  const lines = document.split('\n').map(line => line.replace(/^#+\s+/, '').trim()).filter(Boolean);
+  await waitFor(async () => {
+    const preview = await readText('doc-read');
+    return lines.every(line => preview.includes(line));
+  }, `document preview: ${lines[0]}`);
 }
-/** 空步骤里「自己写」：一行一条，保存为草稿。 */
-async function writeOwn(stepKey, text) {
-  await openStep(stepKey);
-  await click('.dr-empty button[data-act="self"]');
-  await waitFor(() => evalJs(`!!document.querySelector('#dr-self')`), 'the self-write editor opens');
-  await click('#dr-self');
-  await typeText(text);
-  await click('button[data-act="save-self"]');
+async function finishTurn(req, result) {
+  await completeDiscussion(req, json(result));
+  await waitTerminalReady();
+  await waitDocument(result.document);
+  const saved = await waitDiscussion(d => d.document === result.document && d.messages.at(-1)?.role === 'assistant'
+    && d.messages.at(-1).text === result.message, 'assistant message and document saved');
+  assert((await readText('discussion')).includes(result.message), 'assistant message missing from discussion', result);
+  return saved;
 }
-/** 左栏与流程条上的全部计数。 */
+async function startQuestion() {
+  const saved = await finishTurn(await sendDiscussion('允许下单时叠加优惠券'), QUESTION_REPLY);
+  await waitVisible('decision-card');
+  return saved;
+}
 async function readGates() {
   return evalJs(`(() => {
-    const text = (sel) => String((document.querySelector(sel) || {}).textContent || '').trim();
+    const [discussion, db] = document.querySelectorAll('.wf-step');
+    const confirm = document.querySelector('${byId('doc-confirm')}');
     return {
-      pill: text('.wf-count'), num: text('.dr-prog-label'), badge: text('.dr-count'), hint: text('.dr-hint'),
-      segs: document.querySelectorAll('.dr-prog-segs i.on').length,
-      digestDisabled: document.querySelector('.dr-digest')?.disabled ?? null,
-      dbDisabled: document.querySelectorAll('.wf-step')[1]?.disabled ?? null,
+      pill: discussion.querySelector('.wf-count')?.textContent.trim(),
+      confirmed: discussion.classList.contains('done'),
+      canConfirm: !!confirm?.getClientRects().length && !confirm.disabled,
+      dbDisabled: db.disabled,
     };
   })()`);
+}
+async function confirmDocument() {
+  await waitFor(() => enabled('doc-confirm'), 'document can be confirmed');
+  await click(byId('doc-confirm'));
+  await waitDiscussion(d => d.confirmed, 'document confirmation persisted');
+  await waitFor(async () => !(await readGates()).dbDisabled, 'confirmed document unlocks database design');
+}
+async function openEmptyDbDesign() {
+  await waitFor(async () => !(await readGates()).dbDisabled, 'database design tab unlocked');
+  if (!await evalJs(`!!document.querySelector('.tab-db')`)) await click('.wf-step', { text: '数据库表设计' });
+  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-empty .btn-primary:enabled')`), 'database design ready for generation');
+}
+async function switchTo(session) {
+  await click('.req-card', { text: session.name });
+  await waitFor(() => evalJs(`${textOf('.detail-title h1')} === ${json(session.name)}`), `switch to ${session.name}`);
+  await waitTerminalReady();
+  assert((await getState()).terminal?.sessionId === session.claudeId, 'terminal did not follow the active requirement');
+}
+async function reloadRenderer() {
+  await rpc.call('reload', {}, 30000);
+  await waitRenderer();
+  await shimConfirm();
+  await waitTerminalReady();
 }
 
 /* ------------------------------------------------------------------ */
@@ -739,14 +697,17 @@ async function testBootTerminalAndLayout(record) {
     const rect = (sel) => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
     return {
       sidebar: rect('.sidebar'), detail: rect('.detail-panel'), drawer: rect('.terminal-drawer'),
-      stack: rect('.main-stack'), xterm: rect('.xterm-screen'), app: rect('.app-shell')
+      stack: rect('.main-stack'), xterm: rect('.xterm-screen'), app: rect('.app-shell'),
+      input: rect('${byId('discuss-input')}'), confirm: rect('${byId('doc-confirm')}')
     };
   })()`);
   assert(layout.xterm && layout.xterm.width > 200 && layout.xterm.height > 40, 'xterm screen has no usable size', layout);
   assert(Math.abs(layout.sidebar.width - 232) < 3, 'sidebar width should be 232px', layout.sidebar);
-  // 展开的终端悬浮在详情面板底部之上（面板不被挤短），下沿与面板对齐。
-  assert(Math.abs(layout.drawer.bottom - layout.detail.bottom) <= 1, 'terminal drawer must be anchored to the bottom edge of the detail panel', layout);
-  assert(Math.abs(layout.detail.bottom - layout.drawer.top - 300) < 3, 'terminal drawer must overlay the bottom 300px of the detail panel', layout);
+  // 抽屉锚定主工作区底部。讨论双栏在上方留出空间，输入框和确认按钮仍可操作。
+  assert(Math.abs(layout.drawer.bottom - layout.stack.bottom) <= 1 && Math.abs(layout.stack.bottom - layout.drawer.top - 300) < 3,
+    'the expanded terminal must occupy the bottom 300px of the main stack', layout);
+  assert(layout.input?.height > 0 && layout.confirm?.height > 0 && Math.max(layout.input.bottom, layout.confirm.bottom) <= layout.drawer.top + 1,
+    'the expanded terminal must not cover the discussion composer or document confirmation', layout);
   assert(Math.abs(layout.drawer.height - 300) < 3, 'terminal drawer should start at 300px', layout.drawer);
   record.notes.push(`boot layout ${JSON.stringify({ sidebar: layout.sidebar, drawer: layout.drawer, xterm: layout.xterm })}`);
   await shot('01-boot');
@@ -806,706 +767,690 @@ async function testRequirementCrud(record) {
   await shot('03-requirements-crud');
 }
 
-async function testDraftProgressLabel(record) {
-  await resetScenario([makeSession(1, '草稿进度')]);
-  let g = await readGates();
-  assert(g.pill === '0/4' && g.num.replace(/\s+/g, ' ') === '0 / 4 步' && g.segs === 0 && g.badge === '4 步未起草'
-    && g.digestDisabled === true && g.hint.includes('4 个步骤都定稿后解锁'),
-    'an empty requirement must report 0 of 4 drafted in every counter', g);
-  // 输入框里写了但还没保存的文字不算起草。
-  await click('.dr-empty button[data-act="self"]');
-  await click('#dr-self');
-  await typeText('草稿目标：先写但不保存');
-  await sleep(300);
-  g = await readGates();
-  assert(g.pill === '0/4' && g.segs === 0 && g.digestDisabled === true, 'an unsaved text must not count as drafted', g);
-  let persisted = await readMockSessions();
-  assert(persisted.sessions[0].draft.goal.entries.length === 0 && persisted.sessions[0].guide.goal === '',
-    'typing must not write into the draft before it is saved', persisted.sessions[0].draft.goal);
-  await click('button[data-act="save-self"]');
-  persisted = await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '1. 草稿目标：先写但不保存', 'own entry saved');
-  assert(persisted.sessions[0].draft.goal.entries[0].origin === 'me' && persisted.sessions[0].guideStep === 0,
-    'a saved entry is the user\'s own and must not move the selected step', persisted.sessions[0]);
-  g = await readGates();
-  assert(g.pill === '1/4' && g.num.replace(/\s+/g, ' ') === '1 / 4 步' && g.segs === 1 && g.badge === '3 步未起草'
-    && g.digestDisabled === true && g.hint.includes('「主流程场景」「异常与边界」「非功能约束」还没有草稿'),
-    'a saved entry must count as 1 of 4 drafted and name the steps still missing', g);
-  record.notes.push(`progress ${JSON.stringify(g)}`);
-  await shot('04-draft-progress');
-}
-
-async function testOutOfOrderStep(record) {
-  await resetScenario([makeSession(1, '乱序引导')]);
-  await writeOwn('goal', '第一问回答');
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '1. 第一问回答', 'goal saved');
-  await openStep('flow');
-  assert((await activeTitle()).includes('主流程场景'), 'selecting a step moves the right pane to it');
-  const moved = await evalJs(`(() => ({
-    panes: document.querySelectorAll('.dr-col').length,
-    key: document.querySelector('.dr-col')?.dataset.step || '',
-    goalCount: ${textOf('.dr-step[data-step="goal"] .dr-step-count')},
-    goalCurrent: document.querySelector('.dr-step[data-step="goal"]').getAttribute('aria-current'),
-    flowCurrent: document.querySelector('.dr-step[data-step="flow"]').getAttribute('aria-current'),
-  }))()`);
-  assert(moved.panes === 1 && moved.key === 'flow' && moved.goalCount === '1 条' && moved.goalCurrent === 'false' && moved.flowCurrent === 'true',
-    'switching steps must show exactly one pane for the selected step and keep the drafted step counted', moved);
-  await writeOwn('flow', '第二问回答');
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.flow === '1. 第二问回答', 'flow saved');
-  const req = await startContinue('flow');
-  const prompt = String(req.payload?.text || '');
-  assert(prompt.startsWith('【需求草稿 · 主流程场景 · 续写】') && prompt.includes('【需求目标】\n1. 第一问回答')
-    && prompt.includes('【主流程场景】\n1. 第二问回答') && prompt.includes('【异常与边界】\n（未起草）'),
-    'a continuation must carry the drafts of all four steps, not only the current one', { prompt: prompt.slice(0, 420) });
-  await completeDiscussion(req, json({ entries: ['MaiLuo 补充的一条'], summary: '补充' }));
-  await waitEntries('flow', 2);
-  const persisted = await waitDraft((d) => d.flow.entries.length === 2, 'continuation persisted');
-  assert(persisted.sessions[0].guide.goal === '1. 第一问回答' && persisted.sessions[0].guide.flow === '1. 第二问回答\n2. MaiLuo 补充的一条',
-    'the guide mirror must follow both steps', persisted.sessions[0].guide);
-  assert(persisted.sessions[0].guideStep === 1, 'staying on a step must not move guideStep', { guideStep: persisted.sessions[0].guideStep });
-  // 步骤只随左栏的选择移动：选中「异常与边界」后 guideStep 才前进。
-  await openStep('exceptions');
-  const advanced = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 2, 'selecting another step advances guideStep');
-  record.notes.push(`guideStep ${persisted.sessions[0].guideStep} -> ${advanced.sessions[0].guideStep}`);
-  await shot('05-out-of-order');
-}
-
-async function testEmptyStepStays(record) {
-  await resetScenario([makeSession(1, '空答停留')]);
-  const empty = await evalJs(`(() => ({
-    card: !!document.querySelector('.dr-empty'),
-    textarea: !!document.querySelector('.dr-col textarea'),
-    buttons: [...document.querySelectorAll('.dr-empty button')].map((b) => b.textContent.trim()),
-    continueButton: !!document.querySelector(${JSON.stringify(CONTINUE_BUTTON)}),
-  }))()`);
-  assert(empty.card && !empty.textarea && empty.buttons.includes('让 MaiLuo 先起草') && empty.buttons.includes('自己写') && !empty.continueButton,
-    'a never-started step shows the empty card with both ways to start and no editor', empty);
-  // 没配置项目根路径时「让 MaiLuo 先起草」置灰并说明原因；点了也不发请求。
-  await resetScenario([makeSession(1, '空答停留')], { root: '' });
-  const blocked = await evalJs(`(() => {
-    const b = document.querySelector('.dr-empty button[data-act="draft"]');
-    return { disabled: b?.disabled, title: b?.title || '', selfDisabled: document.querySelector('.dr-empty button[data-act="self"]')?.disabled };
+async function testDiscussionProgress(record) {
+  await resetScenario([makeSession(1, '自由讨论')]);
+  const empty = await readGates();
+  assert(empty.pill && !/\/\s*4|四步|4\s*步/.test(empty.pill) && empty.dbDisabled && !empty.canConfirm,
+    'an empty discussion must show a status and keep database design locked', empty);
+  assert(await evalJs(`!document.querySelector('.dr-step, .dr-digest, .dr-profile')`)
+    && !/提炼画像|需求画像|四步草稿/.test(await bodyText()), 'legacy guide or profile still visible');
+  assert(await enabled('discuss-input') && await enabled('discuss-seed') && !await enabled('discuss-send'),
+    'an empty discussion offers free input and name-based seeding');
+  const text = '收银员需要在结算时叠加优惠券';
+  await fill('discuss-input', text);
+  const draft = await waitDiscussion(d => d.input === text, 'unsent input saved independently');
+  assert(!draft.document && draft.version === 0 && !draft.messages.length && !draft.confirmed
+    && (await readGates()).pill === empty.pill, 'typing must not create a message or a document', draft);
+  assert(!await enabled('discuss-seed') && await enabled('discuss-send'), 'a shortcut must not overwrite unsent input');
+  await click(byId('discuss-send'));
+  const req = await waitDiscussionRequest(text);
+  const saved = await finishTurn(req, reply(COUPON_DOC));
+  const after = await readGates();
+  assert(saved.version === 1 && !saved.confirmed && saved.input === '' && await readValue('discuss-input') === ''
+    && saved.messages.length === 2 && saved.messages[0].role === 'user' && saved.messages[0].text === text,
+    'the first exchange should produce one document version and clear the composer', saved);
+  assert(after.pill && after.pill !== empty.pill && after.canConfirm && after.dbDisabled,
+    'the document is ready for confirmation but the database tab is still locked', after);
+  const layout = await evalJs(`(() => {
+    const input = document.querySelector('${byId('discuss-input')}').getBoundingClientRect();
+    const doc = document.querySelector('${byId('doc-read')}').getBoundingClientRect();
+    const chat = document.querySelector('[aria-label="讨论消息"]').innerText;
+    return { left: input.left, inputRight: input.right, docLeft: doc.left, docRight: doc.right, chat };
   })()`);
-  assert(blocked.disabled === true && blocked.title.includes('请先配置项目根路径') && blocked.selfDisabled !== true,
-    'without a project root the AI draft button is disabled with a reason, while writing yourself stays available', blocked);
-  await click('.dr-empty button[data-act="draft"]').catch(() => {});
-  await sleep(400);
-  assert((await pendingRequests('inject')).length === 0, 'a blocked draft button must not send a request');
-  const persisted = await readMockSessions();
-  assert(persisted.sessions[0].draft.goal.entries.length === 0 && persisted.sessions[0].guideStep === 0, 'nothing is written or advanced', persisted.sessions[0]);
-  await shot('06-empty-step-stays');
+  assert(layout.inputRight > layout.left && layout.inputRight <= layout.docLeft && layout.docRight > layout.docLeft,
+    'discussion must be to the left of the document', layout);
+  assert(layout.chat.includes(text) && layout.chat.includes(saved.messages[1].text) && !layout.chat.includes('下单时可叠加使用优惠券')
+    && !layout.chat.includes('"document"'), 'chat must render the exchange without the JSON envelope or document', layout);
+  record.notes.push(`discussion status ${empty.pill} -> ${after.pill}`);
+  await shot('04-discussion-progress');
 }
 
-async function testEmptyStepHint(record) {
-  await resetScenario([makeSession(1, '空步骤提示')]);
-  const hint = await evalJs(`(() => {
-    const el = document.querySelector('.dr-empty');
-    return el ? {
-      title: el.querySelector('h3')?.textContent || '',
-      question: el.querySelector('.dr-empty-q')?.textContent || '',
-      lead: el.querySelector('.dr-empty-sub')?.textContent || '',
-      textarea: !!el.querySelector('textarea'),
-    } : null;
-  })()`);
-  assert(hint && hint.title.includes('需求目标') && hint.question.includes('这个需求要解决什么问题') && !hint.textarea,
-    'a never-started step names itself and the question it answers, without an editor', hint);
-  await click('.dr-empty button[data-act="self"]');
-  await waitFor(() => evalJs(`document.activeElement === document.querySelector('#dr-self')`), '自己写 opens and focuses the editor');
-  assert(await evalJs(`!document.querySelector('.dr-empty')`), 'the empty card makes way for the editor');
-  // Esc 收起编辑器，空卡片回来，草稿仍是空的。
-  await key('Escape');
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-empty') && !document.querySelector('#dr-self')`), 'Esc puts the empty card back');
-  // 空内容保存不了。
-  await click('.dr-empty button[data-act="self"]');
-  await click('button[data-act="save-self"]');
-  await sleep(300);
-  assert(await evalJs(`!!document.querySelector('#dr-self') && !document.querySelector('.dr-entry')`), 'saving nothing keeps the editor and writes no entry');
-  await shot('05-empty-step-hint');
+async function testDiscussionContext() {
+  await resetScenario([makeSession(1, '订单结算')]);
+  const first = await finishTurn(await sendDiscussion('先约定用券数量，最多 3 张'), limitReply('3 张'));
+  const correction = '补充超时回滚，返还未使用的券';
+  const req = await sendDiscussion(correction);
+  assert(req.payload.text.includes('每笔订单最多使用 3 张券') && req.payload.text.includes(LIMIT.question),
+    'the next turn must carry the current document and previous decision', req.payload);
+  await waitDocument(first.document);
+  const nextDoc = '# 订单结算\n\n每单限用 3 张券，超时自动返还。';
+  const saved = await finishTurn(req, reply(nextDoc, '已补充超时回滚。'));
+  assert(saved.version === first.version + 1 && saved.messages.map(m => m.role).join(',') === 'user,assistant,user,assistant'
+    && saved.messages[2].text === correction && saved.decisions.some(d => d.key === LIMIT.key && d.answer === '3 张'),
+    'a follow-up retains the conversation and previously confirmed decision', saved);
+  assert(!(await readText('doc-read')).includes('下单时可叠加使用优惠券'), 'a new document replaces the complete prior text');
+  await shot('05-discussion-context');
 }
 
-/** 一条带方框的典型起草回复：一句结论 + 一句中间留了一个决定的句子。 */
-const SEED_WITH_SLOT = {
-  entries: [
-    '下单可以叠加优惠券',
-    { parts: ['单笔订单最多用 ', {
-      question: '最多用几张券？', why: '影响优惠计算的复杂度', value: '3 张',
-      options: [{ label: '3 张', desc: '最稳妥，计算最快', suggested: true }, { label: '5 张', desc: '更灵活，计算更慢' }],
-    }, ' 张券'] },
-  ],
-  summary: '初始草稿',
-};
+async function testDiscussionBlocked() {
+  await resetScenario([makeSession(1, '空白输入')]);
+  await fill('discuss-input', '   ');
+  assert(!await enabled('discuss-send'), 'whitespace alone must not enable sending');
+  await key('Enter');
+  await click(byId('discuss-send'));
+  assert(!(await getState()).calls.some(c => c.channel === 'terminal:inject'), 'blank input must not invoke the terminal');
 
-async function testEmptyStepAiDraft(record) {
-  await resetScenario([makeSession(1, 'MaiLuo 起草')]);
-  const req = await startSeed('goal');
-  const prompt = String(req.payload?.text || '');
-  assert(prompt.startsWith('【需求草稿 · 需求目标 · 起草】') && prompt.includes('这个需求要解决什么问题') && prompt.includes('【四步草稿】'),
-    'the seed request states the step, its question and the whole draft context', { prompt: prompt.slice(0, 300) });
-  const busy = await evalJs(`(() => ({
-    label: ${textOf('.dr-busy-line')},
-    skeletons: document.querySelectorAll('.dr-busy .sk-line').length,
-    ring: !!document.querySelector('.dr-busy .dr-breathe'),
-    stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
-    running: document.querySelector('.dr-step[data-step="goal"]').classList.contains('running'),
-    empty: !!document.querySelector('.dr-empty'),
-  }))()`);
-  assert(busy.label.includes('MaiLuo 正在起草') && busy.skeletons === 2 && busy.ring && busy.stop && busy.running && !busy.empty,
-    'seeding shows the breathing light, a skeleton and a stop button in place of the empty card', busy);
+  await resetScenario([makeSession(1, '未配置项目')], { root: '' });
+  assert(!await enabled('discuss-seed') && (await readText('discussion')).includes('请先配置项目根路径'),
+    'a missing project root must block seeding and explain why');
+  await click(byId('discuss-seed'));
+  await fill('discuss-input', '保留这段说明');
+  assert(!await enabled('discuss-send'), 'sending also requires a project root');
+  await key('Enter');
+  await click(byId('discuss-send'));
+  const saved = await waitDiscussion(d => d.input === '保留这段说明', 'blocked composer keeps input');
+  assert(!saved.document && !saved.messages.length && !(await getState()).calls.some(c => c.channel === 'terminal:inject'),
+    'blocked interactions must leave the requirement unchanged', saved);
+  await shot('05-discussion-blocked');
+}
+
+async function testDiscussionScenario() {
+  await resetScenario([makeSession(1, '退款推演')]);
+  const first = await finishTurn(await sendDiscussion('退款时原路退回现金'), reply('# 退款\n\n退款时原路退回现金。'));
+  assert(await enabled('discuss-scenario'), 'a document should offer scenario exploration');
+  await click(byId('discuss-scenario'));
+  const req = await waitDiscussionRequest('场景推演', '退款时原路退回现金');
+  const result = await finishTurn(req, reply(`${first.document}\n\n支付渠道不可用时转人工处理。`, '已补充渠道异常场景。'));
+  const user = result.messages.at(-2);
+  assert(user.role === 'user' && user.text.includes('场景推演') && req.payload.text.includes(user.text)
+    && result.version === first.version + 1, 'the scenario shortcut sends a real user turn and revises the document', result);
+  await shot('05-discussion-scenario');
+}
+
+async function testDiscussionSeed() {
+  const name = '收银优惠券方案';
+  await resetScenario([makeSession(1, name)]);
+  await click(byId('discuss-seed'));
+  const req = await waitDiscussionRequest(name, '起草');
+  assert(await enabled('discuss-input') && !await visible('discuss-send') && !await visible('discuss-seed') && await visible('discuss-stop')
+    && await evalJs(`!!document.querySelector('${byId('discussion')} [role="status"]')`),
+    'seeding must show progress, a stop button and an editable composer');
   await shot('05-seed-busy');
-  await completeDiscussion(req, '```json\n' + json(SEED_WITH_SLOT) + '\n```');
-  await waitEntries('goal', 2);
-  const entries = await entriesDom('goal');
-  assert(entries[0].id === 'e1' && entries[0].no === 1 && entries[0].text === '下单可以叠加优惠券' && entries[0].tag === 'AI 新增 · 待确认'
-    && entries[0].slots.length === 0 && ['wrong', 'add', 'ok', 'edit', 'delete'].every((a) => entries[0].acts.includes(a)),
-    'a conclusion without boxes waits for approval and offers every entry action', entries[0]);
-  assert(entries[1].id === 'e2' && entries[1].text === '单笔订单最多用3 张张券' && entries[1].tag === 'AI 推断' && entries[1].slots.length === 1
-    && entries[1].slots[0].includes('3 张') && !entries[1].acts.includes('edit') && !entries[1].acts.includes('ok'),
-    'a sentence with an open box shows the inferred value as a dashed box and cannot be edited in place', entries[1]);
-  await waitStepCount('goal', '2 条 · 待确认 2');
-  const after = await evalJs(`(() => ({
-    badge: ${textOf('.dr-count')}, version: ${textOf('.dr-ver')},
-    stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}), continue: !!document.querySelector(${JSON.stringify(CONTINUE_BUTTON)}),
-  }))()`);
-  assert(after.badge === '待确认 2' && after.version === '草稿 v1' && !after.stop && after.continue, 'the waiting state clears and the header offers a continuation', after);
-  const persisted = await waitDraft((d) => d.goal.version === 1, 'seeded draft persisted');
-  assert(persisted.sessions[0].guide.goal === '1. 下单可以叠加优惠券\n2. 单笔订单最多用3 张（待确认）张券',
-    'the guide mirror spells open boxes out as 待确认', persisted.sessions[0].guide.goal);
-  assert(!(await digestEnabled()), 'two open entries must not unlock 提炼画像');
-  await shot('05-seeded-draft-light');
-}
-
-async function testSlotPopover(record) {
-  await resetScenario([makeSession(1, '点方框')]);
-  await seedStep('goal', SEED_WITH_SLOT.entries);
-  const entry = entrySel('goal', 'e2');
-  const pop = `${entry} .dr-pop`;
-  await click(`${entry} .dr-slot[data-index="1"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(pop)})`), 'the slot popover opens');
-  const opened = await evalJs(`(() => {
-    const el = document.querySelector(${JSON.stringify(pop)});
-    const checked = el.querySelector('input[type="radio"]:checked');
-    return {
-      question: el.querySelector('.dr-pop-q')?.textContent || '',
-      why: el.querySelector('.dr-pop-why')?.textContent || '',
-      options: [...el.querySelectorAll('.dr-opt-name')].map((n) => n.textContent.trim()),
-      suggested: [...el.querySelectorAll('.dr-sug')].map((n) => n.textContent.trim()),
-      checked: checked ? checked.closest('.dr-opt').querySelector('.dr-opt-name').textContent.replace('MaiLuo 建议', '').trim() : null,
-      confirmDisabled: el.querySelector('[data-popact="confirm"]')?.disabled,
-      expanded: document.querySelector(${JSON.stringify(`${entry} .dr-slot`)})?.getAttribute('aria-expanded'),
-    };
-  })()`);
-  assert(opened.question === '最多用几张券？' && opened.why.includes('优惠计算的复杂度') && opened.options.length === 2
-    && opened.options[0].includes('3 张') && opened.options[1].includes('5 张') && opened.suggested.length === 1
-    && opened.checked === '3 张' && opened.confirmDisabled === false && opened.expanded === 'true',
-    'the popover asks the question, explains why, lists the options with costs and pre-selects MaiLuo\'s suggestion', opened);
-  await shot('05-slot-popover-open');
-  // 先放着：什么都不改。
-  await click(`${pop} [data-popact="dismiss"]`);
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(pop)}) && !!document.querySelector(${JSON.stringify(`${entry} .dr-slot`)})`), '先放着 closes the popover and keeps the box open');
-  let persisted = await waitDraft((d) => d.goal.entries[1].parts[1].slot.answer === null, 'nothing confirmed');
-  assert(persisted.sessions[0].guide.goal.includes('3 张（待确认）'), '先放着 must not change the draft', persisted.sessions[0].guide.goal);
-
-  // 选第二项：方框变成句子的一部分，这一条不再待确认。
-  await confirmSlot('goal', 'e2', 1, { option: '5 张' });
-  persisted = await waitDraft((d) => d.goal.entries[1].parts[1].slot.answer === '5 张', 'slot answer persisted');
-  let entries = await entriesDom('goal');
-  assert(entries[1].slots.length === 0 && entries[1].text === '单笔订单最多用5 张张券' && entries[1].tag === '已确认',
-    'a confirmed box reads as its answer and the entry is confirmed', entries[1]);
-  assert(await evalJs(`!!document.querySelector(${JSON.stringify(`${entry} .dr-set.dr-justset`)})`), 'the confirmed value flashes once');
-  assert(persisted.sessions[0].guide.goal === '1. 下单可以叠加优惠券\n2. 单笔订单最多用5 张张券', 'the mirror reads the confirmed value', persisted.sessions[0].guide.goal);
-  await waitStepCount('goal', '2 条 · 待确认 1');
-  await waitFor(async () => (await bodyText()).includes('已更新第 2 条'), 'the toast names the updated entry');
-
-  // 没有方框的 AI 条目点「没问题」即认可。
-  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
-  await waitDraft((d) => d.goal.entries[0].confirmed === true, 'entry approved');
-  entries = await entriesDom('goal');
-  assert(entries[0].tag === '已确认' && !entries[0].acts.includes('ok'), 'an approved entry is 已确认 and no longer offers 没问题', entries[0]);
-  await waitStepCount('goal', '2 条');
-
-  // 没有选项、只有推断值：推断值放进「其他」，Esc 收起。
-  await seedStep('flow', [{ parts: ['删除入口为 ', { question: '删除入口放在哪里？', value: '节点右键菜单' }, '，支持批量删除。'] }]);
-  const flowEntry = entrySel('flow', 'e1');
-  await click(`${flowEntry} .dr-slot[data-index="1"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${flowEntry} .dr-pop`)})`), 'popover for an optionless box');
-  const optionless = await evalJs(`(() => {
-    const el = document.querySelector(${JSON.stringify(`${flowEntry} .dr-pop`)});
-    return { radios: el.querySelectorAll('input[type="radio"]').length, value: el.querySelector('.dr-input').value, confirmDisabled: el.querySelector('[data-popact="confirm"]').disabled };
-  })()`);
-  assert(optionless.radios === 0 && optionless.value === '节点右键菜单' && optionless.confirmDisabled === false,
-    'without options the inferred value sits in the free-text field', optionless);
-  await key('Escape');
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${flowEntry} .dr-pop`)})`), 'Esc closes the popover');
-  // 自己填：替换推断值。
-  await confirmSlot('flow', 'e1', 1, { other: '工具栏按钮' });
-  persisted = await waitDraft((d) => d.flow.entries[0].parts[1].slot.answer === '工具栏按钮', 'own answer persisted');
-  assert((await entriesDom('flow'))[0].text === '删除入口为工具栏按钮，支持批量删除。', 'the own answer becomes part of the sentence');
-
-  // 点浮层和方框以外的位置也收起。
-  await seedStep('exceptions', [{ parts: ['部门下还有员工时，删除请求会被 ', { question: '拒绝删除时要如何提示？', value: '直接拒绝并提示原因', options: ['直接拒绝并提示原因', '拒绝并列出未处理的员工'] }, '。'] }]);
-  const exEntry = entrySel('exceptions', 'e1');
-  await click(`${exEntry} .dr-slot[data-index="1"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${exEntry} .dr-pop`)})`), 'third popover opens');
-  await click('.dr-h2');
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${exEntry} .dr-pop`)})`), 'clicking outside closes the popover');
-  // 同一条里换一个方框：上一个方框里填过的内容不能跟过来。
-  await seedStep('nonfunc', [{ parts: ['订单超过 ', { question: '每单最多几件？', value: '99 件' }, ' 件时拆单，', { question: '拆单后运费怎么算？', options: [{ label: '按单收', desc: '每单都算一次' }, { label: '合并收', desc: '只算一次', suggested: true }] }, '。'] }]);
-  const multi = entrySel('nonfunc', 'e1');
-  await click(`${multi} .dr-slot[data-index="1"]`);
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(`${multi} .dr-pop`)})?.querySelector('.dr-input')?.value === '99 件'`), 'the first box puts its inferred value into the free-text field');
-  await click(`${multi} .dr-slot[data-index="3"]`);
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(`${multi} .dr-pop`)})?.querySelector('.dr-pop-q')?.textContent === '拆单后运费怎么算？'`), 'the popover follows the second box');
-  const switched = await evalJs(`(() => {
-    const el = document.querySelector(${JSON.stringify(`${multi} .dr-pop`)});
-    const checked = el.querySelector('input[type="radio"]:checked');
-    return { other: el.querySelector('.dr-input').value, checked: checked ? checked.closest('.dr-opt').querySelector('.dr-opt-name').textContent.replace('MaiLuo 建议', '').trim() : null };
-  })()`);
-  assert(switched.other === '' && switched.checked === '合并收', 'switching boxes starts from the new box, not the previous answer', switched);
-  await click(`${multi} .dr-pop [data-popact="confirm"]`);
-  await waitDraft((d) => d.nonfunc.entries[0].parts[3].slot.answer === '合并收', 'the second box takes its own answer');
-  record.notes.push('Slot popover: switching boxes inside one entry starts from the new box.');
-
-  record.notes.push('Slot popover: suggestion pre-selected, 先放着 keeps the box, options and own answers confirm the entry, Esc and outside clicks close it.');
-}
-
-async function testRewriteAcceptReject(record) {
-  await resetScenario([makeSession(1, '说不对')]);
-  await seedStep('goal', [
-    '提供部门的停用功能',
-    { parts: ['部门树默认展开到 ', { question: '默认展开几层？', why: '树很深时全部展开会让首屏变慢', value: '第 1 层', options: ['只展开第 1 层', '展开到第 2 层'] }, '，节点按创建时间排序。'] },
-  ]);
-  await confirmSlot('goal', 'e2', 1, { option: '只展开第 1 层' });
-  await waitDraft((d) => d.goal.entries[1].parts[1].slot.answer === '只展开第 1 层' && d.goal.version === 2, 'slot confirmed first');
-  const entry = entrySel('goal', 'e1');
-  // 空原因发不出去。
-  await click(`${entry} [data-act="wrong"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} textarea.dr-ta`)})`), 'the 不对 editor opens');
-  const beforeEmpty = (await pendingRequests('inject')).length;
-  await click(`${entry} [data-act="send-wrong"]`);
-  await sleep(300);
-  assert((await pendingRequests('inject')).length === beforeEmpty && await evalJs(`!!document.querySelector(${JSON.stringify(`${entry} textarea.dr-ta`)})`),
-    'an empty reason sends nothing and keeps the editor');
-  await click(`${entry} textarea.dr-ta`);
-  await typeText('停用会让历史单据对不上部门');
-  await click(`${entry} [data-act="send-wrong"]`);
-  const req = await waitNewPending('inject', beforeEmpty);
-  const prompt = String(req.payload?.text || '');
-  assert(prompt.startsWith('【需求草稿 · 需求目标 · 改写】') && prompt.includes('我认为「需求目标」第 1 条不对。')
-    && prompt.includes('原条目：提供部门的停用功能') && prompt.includes('哪里不对：停用会让历史单据对不上部门')
-    && prompt.includes('2. 部门树默认展开到只展开第 1 层，节点按创建时间排序。'),
-    'the rewrite request quotes the entry, the reason and the rest of the step', { prompt: prompt.slice(0, 420) });
-  const rewriting = await evalJs(`(() => ({
-    text: ${textOf(`${entry} .dr-busy-line`)}, ring: !!document.querySelector(${JSON.stringify(`${entry} .dr-breathe`)}),
-    tag: !!document.querySelector(${JSON.stringify(`${entry} .dr-tag`)}), stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
-  }))()`);
-  assert(rewriting.text.includes('MaiLuo 正在改写第 1 条') && rewriting.ring && !rewriting.tag && rewriting.stop,
-    'while rewriting only this entry turns into a breathing status line', rewriting);
-  await shot('05-rewrite-busy');
-  await completeDiscussion(req, json({ entries: ['删除部门前必须先转移或删除它的全部子部门和员工'], summary: '改写' }));
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entry)})?.classList.contains('dr-st-revise')`), 'the rewrite shows as a comparison');
-  let entries = await entriesDom('goal');
-  assert(entries[0].old === '提供部门的停用功能' && entries[0].next === '删除部门前必须先转移或删除它的全部子部门和员工' && entries[0].tag === 'AI 改写 · 待你确认',
-    'the old text is struck through above MaiLuo\'s new wording', entries[0]);
-  let persisted = await waitDraft((d) => !!d.goal.proposals.e1, 'proposal persisted');
-  assert(persisted.sessions[0].draft.goal.entries[0].parts[0].text === '提供部门的停用功能' && persisted.sessions[0].draft.goal.version === 2
-    && persisted.sessions[0].guide.goal.startsWith('1. 提供部门的停用功能'),
-    'a proposal never changes the entry or the version until it is accepted', persisted.sessions[0].draft.goal);
-  await waitStepCount('goal', '2 条 · 待确认 1');
-  await shot('05-rewrite-compare');
-  // 还原：原文不动，这次改写记为否决。
-  await click(`${entry} [data-act="reject"]`);
-  persisted = await waitDraft((d) => !d.goal.proposals.e1 && d.goal.objections.length === 1, 'rejection persisted');
-  entries = await entriesDom('goal');
-  assert(!entries[0].revising && entries[0].text === '提供部门的停用功能', 'rejecting restores the original sentence', entries[0]);
-  assert(persisted.sessions[0].draft.goal.objections[0].reason === '停用会让历史单据对不上部门'
-    && persisted.sessions[0].draft.goal.objections[0].proposalText === '删除部门前必须先转移或删除它的全部子部门和员工'
-    && persisted.sessions[0].draft.goal.version === 2, 'the rejected wording is remembered as an objection', persisted.sessions[0].draft.goal);
-  // 再说一次不对，这回认可。
-  const second = await startRewrite('goal', 'e1', '还是太绝对');
-  await completeDiscussion(second, json({ entries: ['一般不允许删除部门；确需删除时先转移或删除它的全部子部门和员工'] }));
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entry)})?.classList.contains('dr-st-revise')`), 'second comparison');
-  await click(`${entry} [data-act="accept"]`);
-  persisted = await waitDraft((d) => d.goal.entries[0].parts[0].text === '一般不允许删除部门；确需删除时先转移或删除它的全部子部门和员工', 'accepted rewrite persisted');
-  entries = await entriesDom('goal');
-  assert(!entries[0].revising && entries[0].tag === '已确认' && !entries[0].acts.includes('ok'), 'the accepted wording becomes the entry and counts as confirmed', entries[0]);
-  assert(persisted.sessions[0].draft.goal.version === 3 && persisted.sessions[0].draft.goal.log[0].text === '你指出问题，改写了第 1 条'
-    && persisted.sessions[0].guide.goal.startsWith('1. 一般不允许删除部门'), 'accepting records a version and a revision entry', persisted.sessions[0].draft.goal);
-  await waitFor(async () => (await bodyText()).includes('第 1 条已更新'), 'the toast confirms the update');
-  // 修订记录可展开，最新一版在前。
-  await click('.dr-log summary');
-  await waitFor(() => evalJs(`document.querySelector('.dr-log')?.open === true`), 'the revision log opens');
-  const log = await evalJs(`[...document.querySelectorAll('.dr-log li')].map((li) => li.textContent.replace(/\\s+/g, ' ').trim())`);
-  assert(log.length === 3 && log[0].includes('v3') && log[0].includes('你指出问题，改写了第 1 条') && log[2].includes('v1') && log[2].includes('MaiLuo 起草了'),
-    'the revision log lists every version, newest first', log);
-  // 之后的请求都带着这条否决。
-  const next = await startContinue('goal');
-  const carried = String(next.payload?.text || '');
-  assert(carried.includes('【用户否决过的改写】') && carried.includes('- 需求目标：停用会让历史单据对不上部门（被否决的改写：删除部门前必须先转移或删除它的全部子部门和员工）'),
-    'later requests carry the rejected rewrite so MaiLuo does not propose it again', { carried: carried.slice(-400) });
-  await completeDiscussion(next, json({ entries: [] }));
-  record.notes.push('不对 → comparison → 还原 keeps the original and records an objection; 认可 replaces the entry, bumps the version and logs it.');
-}
-
-async function testContinueDedupes(record) {
-  await resetScenario([makeSession(1, '续写去重')]);
-  await seedStep('goal', ['下单可以叠加优惠券']);
-  const req = await startContinue('goal');
-  await completeDiscussion(req, json({ entries: [
-    '下单可以叠加优惠券！',
-    '库存不足时推荐替代商品', '库存不足时推荐替代商品',
-    '优惠按到期时间从近到远使用',
-  ] }));
-  await waitEntries('goal', 3);
-  const entries = await entriesDom('goal');
-  assert(entries.map((e) => e.text).join('|') === '下单可以叠加优惠券|库存不足时推荐替代商品|优惠按到期时间从近到远使用'
-    && entries.slice(1).every((e) => e.tag === 'AI 新增 · 待确认' && e.acts.includes('ok')),
-    'a continuation drops what the step already says and in-reply repeats, and appends the rest as AI 新增', entries);
-  let persisted = await waitDraft((d) => d.goal.version === 2, 'continuation recorded');
-  assert(persisted.sessions[0].draft.goal.log[0].text === 'MaiLuo 新增了第 2–3 条，待你认可', 'the log names the appended range', persisted.sessions[0].draft.goal.log[0]);
-  await waitStepCount('goal', '3 条 · 待确认 3');
-  await waitFor(async () => (await bodyText()).includes('MaiLuo 新增了 2 条'), 'the toast reports how many were added');
-  await click(`${entrySel('goal', 'e2')} [data-act="ok"]`);
-  persisted = await waitDraft((d) => d.goal.entries[1].confirmed === true, 'entry approved');
-  await waitStepCount('goal', '3 条 · 待确认 2');
-  // 没有要补的：草稿和版本都不动。
-  const again = await startContinue('goal');
-  await completeDiscussion(again, json({ entries: [], summary: '没有要补充的' }));
-  await waitFor(async () => (await bodyText()).includes('这一步 MaiLuo 没有要补充的'), 'the toast says there was nothing to add');
-  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'nothing added');
-  assert(persisted.sessions[0].draft.goal.version === 3 && persisted.sessions[0].draft.goal.log[0].text === '你认可了第 2 条'
-    && !(await evalJs(`document.querySelector('.dr-step[data-step="goal"]').classList.contains('running')`)),
-    'an empty continuation leaves the draft and the version untouched', persisted.sessions[0].draft.goal);
-  // 全是重复也一样。
-  const dup = await startContinue('goal');
-  await completeDiscussion(dup, json({ entries: ['库存不足时推荐替代商品。'] }));
-  await waitFor(async () => (await busyHasCancel()) === false, 'busy clears after a duplicated continuation');
-  persisted = await waitDraft((d) => d.goal.entries.length === 3 && d.goal.version === 3, "duplicates dropped");
-  record.notes.push('Continuation appends only new conclusions as unconfirmed AI entries; empty or repeated replies change nothing.');
-}
-
-async function testOwnEntries(record) {
-  await resetScenario([makeSession(1, '自己写')]);
-  await writeOwn('goal', '第一条\n第二条');
-  let persisted = await waitDraft((d) => d.goal.entries.length === 2, 'two own entries saved');
-  let entries = await entriesDom('goal');
-  assert(entries.map((e) => e.text).join('|') === '第一条|第二条' && entries.every((e) => e.tag === '来自你的回答'),
-    '自己写 turns each line into one of your own entries', entries);
-  assert(persisted.sessions[0].guide.goal === '1. 第一条\n2. 第二条', 'the mirror numbers them', persisted.sessions[0].guide.goal);
-  // 在某一条后面补充。
-  await click(`${entrySel('goal', 'e1')} [data-act="add"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})`), 'the 补充 editor opens');
-  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
-  await typeText('插在第一条之后');
+  await click('.dc-compose .dc-row');
+  const draft = '继续讨论用券范围';
+  await typeText(draft);
   await key('Enter');
-  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'supplement saved');
-  entries = await entriesDom('goal');
-  assert(entries.map((e) => [e.id, e.text]).join('|') === 'e1,第一条|e3,插在第一条之后|e2,第二条', 'the supplement lands right after its anchor', entries);
-  assert(persisted.sessions[0].draft.goal.log[0].text === '你补充了第 2 条', 'the log names the added entry', persisted.sessions[0].draft.goal.log[0]);
-  // Esc 收起，不保存。
-  await click(`${entrySel('goal', 'e1')} [data-act="add"]`);
-  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
-  await typeText('不会保存的一条');
-  await key('Escape');
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})`), 'Esc closes the 补充 editor');
-  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'nothing saved from the canceled editor');
-  // 列表末尾也能补一条。
-  await click('.dr-addbtn');
-  await click('#dr-add');
-  await typeText('最后一条');
-  await click('[data-act="send-add"]');
-  persisted = await waitDraft((d) => d.goal.entries.length === 4, 'trailing supplement saved');
-  assert((await entriesDom('goal')).at(-1).text === '最后一条', 'the trailing supplement goes to the end');
-  // 编辑一条没有方框的条目。
-  await click(`${entrySel('goal', 'e1')} [data-act="edit"]`);
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})?.value === '第一条'`), 'the edit editor opens with the current text');
-  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
-  await selectAll();
-  await typeText('改过的第一条');
-  await key('Enter');
-  persisted = await waitDraft((d) => d.goal.entries[0].parts[0].text === '改过的第一条', 'edit saved');
-  assert(persisted.sessions[0].draft.goal.log[0].text === '你修改了第 1 条', 'the log records the edit', persisted.sessions[0].draft.goal.log[0]);
-  // 编辑后按 Esc：保持已保存的措辞。
-  await click(`${entrySel('goal', 'e1')} [data-act="edit"]`);
-  await click(`${entrySel('goal', 'e1')} textarea.dr-ta`);
-  await selectAll();
-  await typeText('被放弃的修改');
-  await key('Escape');
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${entrySel('goal', 'e1')} textarea.dr-ta`)})`), 'Esc closes the edit editor');
-  assert((await entriesDom('goal'))[0].text === '改过的第一条', 'a canceled edit keeps the saved wording');
-  // 删除可撤销。
-  const versionBefore = (await waitDraft((d) => d.goal.entries.length === 4, 'four entries')).sessions[0].draft.goal.version;
-  await click(`${entrySel('goal', 'e3')} [data-act="delete"]`);
-  persisted = await waitDraft((d) => d.goal.entries.length === 3, 'entry deleted');
-  entries = await entriesDom('goal');
-  assert(entries.map((e) => e.text).join('|') === '改过的第一条|第二条|最后一条' && persisted.sessions[0].draft.goal.log[0].text === '你删除了第 2 条',
-    'deleting removes the entry and logs it', { entries, log: persisted.sessions[0].draft.goal.log[0] });
-  await waitFor(() => evalJs(`!!document.querySelector('.toast-item .toast-action')`), 'the toast offers undo');
-  await click('.toast-item .toast-action');
-  persisted = await waitDraft((d) => d.goal.entries.length === 4, 'undo restores the entry');
-  entries = await entriesDom('goal');
-  assert(entries.map((e) => e.text).join('|') === '改过的第一条|插在第一条之后|第二条|最后一条'
-    && persisted.sessions[0].draft.goal.log[0].text === '你撤销了删除' && persisted.sessions[0].draft.goal.version === versionBefore + 2,
-    'undo puts the entry back where it was and records both versions', entries);
-  // 带方框的条目不能直接编辑，只能走「不对」。
-  await seedStep('flow', [SEED_WITH_SLOT.entries[1]]);
-  const boxed = (await entriesDom('flow'))[0];
-  assert(boxed.acts.includes('wrong') && !boxed.acts.includes('edit') && boxed.acts.includes('delete'), 'a boxed entry offers 不对 but no 编辑', boxed);
-  await shot('05-own-entries');
+  assert(await readValue('discuss-input') === draft && (await pendingRequests('inject')).length === 1,
+    'clicking the composer background must allow drafting without submitting while busy');
+  const saved = await finishTurn(req, QUESTION_REPLY);
+  assert(saved.input === draft && await readValue('discuss-input') === draft && await enabled('discuss-send'),
+    'the reply must preserve the next draft and unlock sending');
+  assert(saved.version === 1 && saved.messages[0].role === 'user' && saved.messages[0].text.includes(name)
+    && req.payload.text.includes(saved.messages[0].text), 'seed turn must contain the requirement name and instruction', saved);
+  assert(saved.decisions.length === 1 && saved.decisions[0].key === LIMIT.key && saved.decisions[0].status === 'open'
+    && !await visible('discuss-stop') && await enabled('discuss-input'), 'seed reply must open a decision and release the composer', saved);
+  await waitVisible('decision-card');
+  await shot('05-seed-question');
+  await click(byId('decision-option'));
+  await click('.dc-custom svg');
+  await typeText('每单限两张');
+  assert(await readValue('decision-input') === '每单限两张' && await enabled('decision-submit'),
+    'clicking the pencil must focus the custom input even after selecting an option');
+  await click(byId('doc-edit'));
+  await fill('decision-input', '最多四张');
+  assert(!await enabled('decision-submit'), 'document editing allows typing but blocks decision submission');
+  await click(byId('doc-cancel'));
+  assert(await readValue('decision-input') === '最多四张' && await enabled('decision-submit'),
+    'the custom draft survives closing the editor');
 }
 
-async function testPendingFilter(record) {
-  await resetScenario([makeSession(1, '只看待确认')]);
-  await seedStep('goal', SEED_WITH_SLOT.entries);
-  await click('[data-filter="open"]');
-  await waitFor(() => evalJs(`document.querySelector('[data-filter="open"]').getAttribute('aria-pressed') === 'true'`), 'the filter switches');
-  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
-  await waitDraft((d) => d.goal.entries[0].confirmed === true, 'entry approved under the filter');
-  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 1`), 'the filter hides the approved entry');
-  let entries = await entriesDom('goal');
-  assert(entries[0].id === 'e2' && entries[0].no === 2, 'a filtered entry keeps its number in the whole step', entries);
-  await confirmSlot('goal', 'e2', 1);
-  await waitFor(() => evalJs(`${textOf('.dr-nopending')}.includes(${JSON.stringify('没有待确认的条目')})`), 'the filter explains when nothing is left');
-  assert(await evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 0`), 'no entry is shown when nothing is pending');
-  await click('[data-filter="all"]');
-  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 2`), '全部 shows the whole draft again');
-  // 有一条改写建议等着的条目也算待确认。
-  const req = await startRewrite('goal', 'e1', '想要一个更明确的说法');
-  await completeDiscussion(req, json({ entries: ['下单时可以叠加使用多张优惠券'] }));
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entrySel('goal', 'e1'))})?.classList.contains('dr-st-revise')`), 'the comparison appears');
-  await waitStepCount('goal', '2 条 · 待确认 1');
-  await click('[data-filter="open"]');
-  await waitFor(() => evalJs(`document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length === 1`), 'only the entry awaiting a decision remains');
-  await shot('05-pending-filter');
-}
-
-async function testDraftErrorRetry(record) {
-  await resetScenario([makeSession(1, '出错重试')]);
-  const errorState = () => evalJs(`(() => {
-    const el = document.querySelector('.dr-error');
-    return {
-      shown: !!el, title: el?.querySelector('.dr-error-title')?.textContent || '', message: el?.querySelector('.dr-error-msg')?.textContent || '',
-      retryDisabled: el?.querySelector('[data-erract="retry"]')?.disabled, stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
-      flagged: !!document.querySelector('.dr-step.has-error'), empty: !!document.querySelector('.dr-empty'),
-    };
+async function testDiscussionFlow() {
+  const session = makeSession(1, '订单创建与库存管理');
+  const steps = ['用户提交订单', '系统校验可售库存', '处理订单库存', '等待用户支付', '支付成功，订单待发货'];
+  const question = {
+    key: 'order.stock.policy', question: '下单后，库存应该怎么处理？',
+    anchor: steps[2], why: '这会影响超卖风险，以及未付款订单如何释放库存。',
+    options: [
+      { label: '下单预占，支付后扣减', desc: '保留 15 分钟，超时自动释放库存。', suggested: true },
+      { label: '下单时直接扣减', desc: '避免超卖，取消订单时需要回补库存。' },
+      { label: '支付成功后扣减', desc: '不占用库存，支付时需要再次校验。' },
+    ],
+  };
+  const doc = ['# 订单创建与库存管理', '', '用户提交订单后，系统校验库存并引导支付。', '', '## 核心流程',
+    '1. ' + steps[0], '2. ' + steps[1], '   - 库存不足 → 提示调整购买数量', '3. ' + steps[2],
+    '4. ' + steps[3], '   - 支付超时 → 关闭未支付订单', '5. ' + steps[4],
+    '', '## 业务规则', '', '库存校验失败时保留购物车，用户可以修改数量后重新提交。'].join('\n');
+  session.discussion = { document: doc, version: 1, decisions: [{ ...question, status: 'open' }],
+    messages: [{ role: 'assistant', text: '已梳理下单流程，补充了缺货和支付超时两个分支。' }] };
+  await resetScenario([session]);
+  await waitVisible('decision-card');
+  await shot('05-flow-document');
+  await click(byId('flow-tab'));
+  await waitVisible('discussion-flow');
+  const viewport = () => evalJs(`(() => {
+    const canvas = document.querySelector('.dc-flow-canvas').getBoundingClientRect();
+    const matrix = new DOMMatrix(getComputedStyle(document.querySelector('.dc-flow-stage')).transform);
+    const nodes = [...document.querySelectorAll('.dc-flow-edit-node')];
+    const node = nodes.find(n => n.title === '处理订单库存');
+    const rect = node.getBoundingClientRect();
+    const pos = new DOMMatrix(getComputedStyle(node).transform);
+    return { zoom: matrix.a, x: matrix.e, y: matrix.f, width: canvas.width, height: canvas.height,
+      left: rect.left, top: rect.top, nodeX: pos.e, nodeY: pos.f,
+      edges: [...document.querySelectorAll('.dc-flow-edges > path')].map(p => p.getAttribute('d')).join(),
+      fits: nodes.every(n => {
+        const r = n.getBoundingClientRect();
+        return r.left >= canvas.left && r.top >= canvas.top && r.right <= canvas.right && r.bottom <= canvas.bottom;
+      }) };
   })()`);
-  // 模型没有返回可解析的草稿：内容不变，出错条可重试。
-  let req = await startSeed('goal');
-  await completeDiscussion(req, '抱歉，我无法完成这个请求。');
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-error')`), 'the error bar appears');
-  let err = await errorState();
-  assert(err.title === 'MaiLuo 起草失败' && err.message.includes('模型没有返回可解析的草稿') && err.message.includes('v0') && err.retryDisabled === false
-    && !err.stop && err.flagged && err.empty, 'an unparsable reply explains itself, leaves the step empty and offers a retry', err);
-  await shot('05-draft-error');
-  await click('.dr-error [data-erract="retry"]');
-  req = await waitNewPending('inject', 0);
-  assert(String(req.payload?.text || '').startsWith('【需求草稿 · 需求目标 · 起草】'), 'retry resends the same kind of request', req.payload?.text?.slice(0, 60));
-  err = await errorState();
-  assert(!err.shown && !err.flagged && err.stop, 'a new request clears the error bar', err);
-  await completeDiscussion(req, json({ entries: ['重试后起草的一条'], summary: '重试' }));
-  await waitEntries('goal', 1);
-  // 传输失败落在出错条上；取消只去掉提示。
-  req = await startContinue('goal');
-  await failDiscussion(req, '等待回复超时');
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-error')`), 'the transport error shows on the bar');
-  err = await errorState();
-  assert(err.title === 'MaiLuo 续写失败' && err.message === '等待回复超时' && err.flagged && !err.stop, 'a failed request names the step type and the reason', err);
-  await click('.dr-error [data-erract="cancel"]');
-  await waitFor(() => evalJs(`!document.querySelector('.dr-error') && !document.querySelector('.dr-step.has-error')`), '取消 removes the bar and the flag');
-  let persisted = await waitDraft((d) => d.goal.entries.length === 1, 'draft untouched');
-  assert(persisted.sessions[0].draft.goal.entries[0].parts[0].text === '重试后起草的一条', 'errors never change the draft', persisted.sessions[0].draft.goal);
-  // 改写失败：重试仍带着原来的那一条和原因。
-  const failed = await startRewrite('goal', 'e1', '太笼统');
-  await completeDiscussion(failed, json({ entries: [] }));
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-error')`), 'the rewrite error shows on the bar');
-  err = await errorState();
-  assert(err.title === 'MaiLuo 改写失败' && err.message.includes('第 1 条没有变化'), 'a rewrite that returns nothing says which entry is unchanged', err);
-  await click('.dr-error [data-erract="retry"]');
-  const retried = await waitNewPending('inject', 0);
-  const prompt = String(retried.payload?.text || '');
-  assert(prompt.includes('原条目：重试后起草的一条') && prompt.includes('哪里不对：太笼统'), 'the retry carries the same entry and reason', { prompt: prompt.slice(0, 300) });
-  await completeDiscussion(retried, json({ entries: ['一条更具体的规则：每笔订单最多叠加三张券'] }));
-  await waitFor(() => evalJs(`document.querySelector(${JSON.stringify(entrySel('goal', 'e1'))})?.classList.contains('dr-st-revise')`), 'the retried rewrite lands as a comparison');
-  persisted = await waitDraft((d) => !!d.goal.proposals.e1 && d.goal.version === 1, 'proposal persisted, version untouched');
-  record.notes.push('Unparsable replies, transport failures and empty rewrites all land on one error bar; retry resends the same request, cancel only hides it.');
+  await waitFor(async () => (await viewport()).fits, 'flow initially fits the canvas');
+  await click(byId('flow-reset-view'));
+  await click(byId('flow-zoom-in'));
+  assert(await readText('flow-reset-view') === '110%', 'zoom button enlarges flow');
+  await click(byId('flow-zoom-out'));
+  const before = await viewport();
+  assert(before.zoom === 1, 'zoom out returns to actual size');
+  await evalJs(`(() => {
+    const el = document.querySelector('.dc-flow-canvas'), r = el.getBoundingClientRect();
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true,
+      clientX: r.left + r.width * .4, clientY: r.top + r.height * .4 }));
+  })()`);
+  const enlarged = await viewport();
+  assert(enlarged.zoom === 1.1 && Math.abs(enlarged.x - (before.x * 1.1 - before.width * .04)) < 1
+    && Math.abs(enlarged.y - (before.y * 1.1 - before.height * .04)) < 1, 'wheel zoom keeps cursor anchor', enlarged);
+  await rpc.call('drag', { selector: '.dc-flow-canvas', dx: 70, dy: 30, steps: 4 });
+  const panned = await viewport();
+  assert(Math.abs(panned.x - enlarged.x - 70) < 1 && Math.abs(panned.y - enlarged.y - 30) < 1
+    && panned.edges === enlarged.edges && !await enabled('flow-remove'), 'canvas pans without changing nodes', panned);
+  await rpc.call('drag', { selector: '.dc-flow-edit-node', text: steps[2], dx: 33, dy: 11, steps: 5 });
+  const moved = await viewport();
+  assert(moved.zoom === panned.zoom && moved.x === panned.x && moved.y === panned.y
+    && Math.abs(moved.left - panned.left - 33) < 1 && Math.abs(moved.top - panned.top - 11) < 1
+    && moved.edges !== panned.edges, 'zoomed node follows the pointer with its edges', moved);
+  await waitDiscussion(d => d.flow?.nodes.some(n => n.label === steps[2]
+    && n.x === before.nodeX + 30 && n.y === before.nodeY + 10), 'node saves unscaled coordinates');
+  await shot('05-flow-zoomed');
+  await click(byId('flow-expand'));
+  await waitFor(async () => {
+    const wide = await viewport();
+    return wide.width > moved.width && wide.height > moved.height && wide.fits;
+  }, 'expand flow across discussion pane');
+  await shot('05-flow-expanded');
+  await key('Escape');
+  await waitFor(async () => (await viewport()).width === moved.width, 'Escape restores split view');
+  await reloadRenderer();
+  await waitVisible('decision-card');
+  await click(byId('flow-tab'));
+  await waitVisible('discussion-flow');
+  const restored = await viewport();
+  assert(restored.nodeX === moved.nodeX && restored.nodeY === moved.nodeY, 'dragged position survives reload');
+  await click(byId('flow-reset-view'));
+  assert((await viewport()).zoom === 1, 'percentage resets zoom');
+  await click(byId('flow-fit'));
+  assert((await viewport()).fits, 'fit restores all nodes');
+  await click('.dc-flow-edit-node', { text: steps[2] });
+  await click(byId('flow-add'));
+  await waitFor(async () => (await readText('discussion-flow')).includes('新步骤'), 'flow node added');
+  await dblclick('.dc-flow-edit-node', { text: '新步骤' });
+  await waitVisible('flow-node-input');
+  await fill('flow-node-input', '人工复核');
+  await key('Enter');
+  assert((await readText('discussion-flow')).includes('人工复核'), 'flow node can be renamed');
+  await click('.dc-flow-edit-node', { text: '人工复核' });
+  await click(byId('flow-remove'));
+  assert(!(await readText('discussion-flow')).includes('人工复核'), 'selected flow node can be removed');
+  const flow = await readText('discussion-flow');
+  assert(steps.every(step => flow.includes(step)) && flow.includes('库存不足') && flow.includes('支付超时')
+    && !flow.includes('保留购物车'), 'flow must reflect the business steps and branches only', flow);
+  await click(byId('decision-option'), { text: '直接扣减' });
+  await waitFor(async () => (await readText('flow-question')).includes('下单时直接扣减') && (await readText('discussion-flow')).includes('方案预览'), 'preview alternative');
+  await click(byId('decision-option'), { text: '下单预占' });
+  await waitFor(async () => (await readText('flow-question')).includes('下单预占，支付后扣减') && (await readText('discussion-flow')).includes('方案预览'), 'preview recommended option');
+  assert(!await enabled('doc-confirm') && !(await pendingRequests('inject')).length, 'preview cannot submit a decision');
+  await shot('05-business-flow');
+  const { bounds } = await getState();
+  try {
+    await evalJs("document.documentElement.dataset.theme = 'dark'");
+    await rpc.call('resize-window', { width: 1000, height: 720 });
+    await shot('05-flow-dark');
+    assert(await evalJs(`[...document.querySelectorAll('.dc-doc .dc-bar, .dc-thread, .dc-decision, .dc-flow')]
+      .every(el => el.scrollWidth <= el.clientWidth + 1)`), 'options and document controls fit a narrow window');
+  } finally {
+    await evalJs("document.documentElement.dataset.theme = 'light'");
+    await rpc.call('resize-window', { width: bounds.width, height: bounds.height });
+  }
+  await click(byId('decision-records'));
+  await click(byId('flow-question'));
+  await waitVisible('decision-card');
+  await click(byId('doc-tab'));
+  await waitVisible('doc-read');
+  await click(byId('decision-submit'));
+  await finishTurn(await waitDiscussionRequest('下单预占'), reply('# 订单创建\n\n## 核心流程\n\n提交订单 → 预占库存 → 等待支付'));
+  await click(byId('flow-tab'));
+  await waitFor(async () => (await readText('discussion-flow')).includes('文档已变更') && await visible('flow-sync'), 'flow keeps edits, marks document changes, and offers sync');
 }
 
-async function testGateCoverage(record) {
-  await resetScenario([makeSession(1, '两道门禁')]);
-  let g = await readGates();
-  assert(g.pill === '0/4' && g.segs === 0 && g.digestDisabled === true && g.dbDisabled === true && g.hint.includes('4 个步骤都定稿后解锁'),
-    'an empty requirement locks both the database design and the profile', g);
-  await writeOwn('goal', '目标已定');
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.goal === '1. 目标已定', 'goal saved');
-  g = await readGates();
-  assert(g.pill === '1/4' && g.segs === 1 && g.dbDisabled === true && g.hint.includes('「主流程场景」「异常与边界」「非功能约束」还没有草稿'),
-    'one drafted step is reported everywhere and the missing steps are named', g);
-  // 其余三步：主流程由 MaiLuo 起草（还没认可），另外两步自己写。
-  await seedStep('flow', ['在部门树上新增、修改、删除部门']);
-  await writeOwn('exceptions', '有子部门或员工时不能删除');
-  await writeOwn('nonfunc', '下单接口 P95 在 300ms 以内');
-  await waitPersisted((data) => ['flow', 'exceptions', 'nonfunc'].every((k) => data.sessions?.[0]?.draft?.[k]?.entries?.length > 0), 'all four steps drafted');
-  g = await readGates();
-  assert(g.pill === '4/4' && g.segs === 4 && g.num.replace(/\s+/g, ' ') === '4 / 4 步' && g.dbDisabled === false,
-    'four drafted steps open the database design gate even though one entry is unconfirmed', g);
-  assert(g.digestDisabled === true && g.hint.includes('还有 1 条等你确认'), '提炼画像 still waits for the unconfirmed entry', g);
-  await openStep('flow');
-  await click(`${entrySel('flow', 'e1')} [data-act="ok"]`);
-  await waitDraft((d) => d.flow.entries[0].confirmed === true, 'flow entry approved');
-  await waitFor(() => digestEnabled(), 'digest unlocks once every step is finalized');
-  g = await readGates();
-  assert(g.badge === '已全部定稿' && g.hint.includes('四步草稿已全部定稿'), 'the hint and the button agree with the gate', g);
-  // 新出现一个方框，门禁重新关上。
-  const req = await startContinue('goal');
-  await completeDiscussion(req, json({ entries: [{ parts: ['优惠按 ', { question: '按什么顺序用券？', value: '到期时间从近到远', options: ['到期时间从近到远', '面额从大到小'] }, ' 使用'] }] }));
-  await waitEntries('goal', 2);
-  g = await readGates();
-  assert(g.digestDisabled === true && g.dbDisabled === false && g.hint.includes('还有 1 条等你确认'),
-    'an open box closes the profile gate again but leaves the database design open', g);
+async function testDecisionConflictLoop() {
+  await resetScenario([makeSession(1, '需求决策闭环')]);
+  const baseDoc = ['# 订单创建与库存管理', '', '## 核心流程', '1. 提交订单', '2. 处理订单库存', '3. 等待支付', '', '## 规则', '单笔订单最多使用 3 张券。'].join('\n');
+  const richQuestion = {
+    key: 'order.stock.policy', question: '下单后库存怎么处理？', why: '影响超卖风险与超时释放。', anchor: '处理订单库存',
+    affects: ['核心流程'],
+    options: [
+      { label: '下单预占', desc: '保留 15 分钟，超时自动释放。', affects: ['库存表', '超时分支'], suggested: true },
+      { label: '直接扣减', desc: '取消订单时需要回补库存。', affects: ['库存表'] },
+    ],
+  };
+  const req = await sendDiscussion('做一个订单库存管理，单笔订单最多使用 3 张券。');
+  await completeDiscussion(req, json({
+    document: baseDoc,
+    message: '已整理流程与规则。',
+    decisions: [{
+      key: 'order.coupon.limit', question: '单笔订单最多用几张券？', answer: '3 张',
+      status: 'confirmed', evidence: '单笔订单最多使用 3 张券。', anchor: '单笔订单最多使用 3 张券。',
+      affects: ['订单表'],
+    }],
+    question: richQuestion,
+  }));
+  await waitTerminalReady();
+  await waitDiscussion(d => d.document === baseDoc, 'base flow document persisted');
+  const cardText = await readText('decision-card');
+  assert(cardText.includes('核心流程') && cardText.includes('库存表') && cardText.includes('超时分支') && cardText.includes('处理订单库存'),
+    'decision card must display affects tags and anchor hint', cardText);
+  await click(byId('flow-tab'));
+  await waitFor(async () => (await evalJs(textOf('.dc-flow-edit-node .dc-flow-badge'))).includes('待决定'), 'flow node shows linked open badge');
+  await click(byId('decision-option'), { text: '下单预占' });
+  await click(byId('decision-submit'));
+  const follow = await waitDiscussionRequest('下单预占');
+  const syncedDoc = baseDoc.replace('处理订单库存', '预占订单库存');
+  await completeDiscussion(follow, json(reply(syncedDoc, '已同步预占策略。')));
+  await waitTerminalReady();
+  await waitDiscussion(d => d.document === syncedDoc, 'synced flow document persisted');
+  await click(byId('decision-records'));
+  const recText = await evalJs(textOf('.dc-records'));
+  assert(recText.includes('选择选项') && recText.includes('核心流程') && recText.includes('库存表') && recText.includes('超时分支'),
+    'records must retain option affects and source metadata', recText);
+
+  // 手动改写锚点 → 触发冲突卡并阻塞确认
+  const edited5 = syncedDoc.replace('3 张券', '5 张券');
+  await click(byId('doc-edit'));
+  await fill('doc-input', edited5);
+  await click(byId('doc-save'));
+  await waitVisible('decision-conflict');
+  await waitFor(async () => !await enabled('doc-confirm') && await visible('doc-conflicts'), 'conflict blocks confirmation');
+  assert((await readValue('conflict-answer-input')) === '5 张', 'conflict input must pre-fill extracted replacement value');
+  await shot('05-decision-conflict-light');
+  const { bounds } = await getState();
+  try {
+    await evalJs("document.documentElement.dataset.theme = 'dark'");
+    await rpc.call('resize-window', { width: 1000, height: 720 });
+    await shot('05-decision-conflict-dark');
+    assert(await evalJs(`[...document.querySelectorAll('.dc-conflict-card, .dc-doc .dc-bar, .dc-thread')]
+      .every(el => el.scrollWidth <= el.clientWidth + 1)`), 'conflict card must fit narrow dark layout');
+  } finally {
+    await evalJs("document.documentElement.dataset.theme = 'light'");
+    await rpc.call('resize-window', { width: bounds.width, height: bounds.height });
+  }
+
+  // 1) 恢复原文档内容
+  await click(byId('conflict-restore-doc'));
+  await waitFor(async () => !await visible('decision-conflict') && await enabled('doc-confirm'), 'restore clears conflict');
+  assert((await readText('doc-read')).includes('3 张券'), 'restore recovers original rule text');
+
+  // 2) 更新决定为当前正文
+  await click(byId('doc-edit'));
+  const edited8 = syncedDoc.replace('3 张券', '8 张券');
+  await fill('doc-input', edited8);
+  await click(byId('doc-save'));
+  await waitVisible('decision-conflict');
+  await click(byId('conflict-update-decision'));
+  const afterUpdate = await waitDiscussion(d => d.decisions.find(x => x.key === 'order.coupon.limit')?.answer === '8 张', 'decision updated from document');
+  assert(afterUpdate.decisions.find(x => x.key === 'order.coupon.limit').source === '冲突更新' && await enabled('doc-confirm'), 'updated decision clears conflict');
+
+  // 3) 保留修改并标记下游待更新
+  const edited9 = edited8.replace('8 张券', '9 张券');
+  await click(byId('doc-edit'));
+  await fill('doc-input', edited9);
+  await click(byId('doc-save'));
+  await waitVisible('decision-conflict');
+  await click(byId('conflict-keep-edit'));
+  await waitFor(async () => !await visible('decision-conflict') && await enabled('doc-confirm'), 'keep-edit unblocks while marking stale');
+  await click(byId('decision-records'));
+  assert((await evalJs(textOf('.dc-records'))).includes('下游待更新'), 'records must show downstream stale badge');
+  await click(byId('flow-tab'));
+  await waitVisible('flow-sync');
+  await click(byId('flow-sync'));
+  await waitFor(async () => !await visible('flow-sync'), 'sync updates flow from document');
+  assert((await readText('discussion-flow')).includes('预占订单库存'), 'synced flow contains updated step');
+  await shot('05-decision-loop-synced');
+}
+
+async function testDecisionOption() {
+  await resetScenario([makeSession(1, '用券上限')]);
+  const first = await startQuestion();
+  const card = await readText('decision-card');
+  const options = await evalJs(`[...document.querySelectorAll('${byId('decision-card')} ${byId('decision-option')}')].map(el => el.innerText)`);
+  assert(card.includes(LIMIT.question) && card.includes(LIMIT.why) && options.length === 2
+    && LIMIT.options.every((o, i) => options[i].includes(o.label) && options[i].includes(o.desc))
+    && options[0].includes('推荐') && !options[1].includes('推荐'), 'decision card must explain both choices and mark the recommendation', { card, options });
+  await shot('05-decision-open');
+  await click(byId('decision-option'), { text: '5 张' });
+  await click(byId('decision-submit'));
+  const req = await waitDiscussionRequest('5 张', LIMIT.question);
+  const selected = await waitDiscussion(d => d.decisions.some(x => x.key === LIMIT.key && x.status === 'confirmed'), 'choice saved before the next reply');
+  assert(selected.decisions[0].answer === '5 张' && !await visible('decision-card'), 'the selected option must replace the open decision', selected);
+  const saved = await finishTurn(req, limitReply('5 张'));
+  assert(saved.version > first.version && saved.decisions.length === 1 && saved.decisions[0].answer === '5 张'
+    && saved.decisions[0].status === 'confirmed' && saved.messages.at(-2).text.includes('5 张'),
+    'automatic follow-up must update the document without duplicating the decision', saved);
+  assert((await getState()).calls.filter(c => c.channel === 'terminal:inject').length === 2, 'choosing an option should send exactly one follow-up');
+  await click(byId('decision-records'));
+  const record = await evalJs(textOf('.dc-record'));
+  assert(record.includes('已确认') && record.includes('5 张') && record.includes(LIMIT.question), 'decision record must show the actual choice', record);
+  await shot('05-decision-confirmed');
+}
+
+async function testDocumentHistory() {
+  await resetScenario([makeSession(1, '还原历史版本')]);
+  const v1 = await startQuestion();
+  assert(!await enabled('doc-history'), 'a first version has no earlier snapshot');
+  await click(byId('decision-option'), { text: '3 张' });
+  await click(byId('decision-submit'));
+  const current = await finishTurn(await waitDiscussionRequest('3 张'), limitReply('3 张'));
+  assert(current.history.at(-1).document === v1.document && current.history.at(-1).version === v1.version
+    && current.history[0].version === current.version - 1, 'older versions must be preserved newest first', current.history);
+  await click(byId('doc-history'));
+  await waitVisible('doc-restore');
+  assert(!await visible('doc-edit') && !await visible('doc-confirm'), 'history preview should be read-only');
+  await click(byId('doc-current'));
+  await waitDocument(current.document);
+  await click(byId('doc-history'));
+  await evalJs(`document.querySelector('${byId('doc-version')}').focus()`);
+  await key('End');
+  await waitFor(async () => await readValue('doc-version') === String(v1.version), 'select original version');
+  await waitDocument(v1.document);
+  assert(!(await readText('doc-read')).includes('每笔订单最多使用')
+    && (await readMockSessions()).sessions[0].discussion.document === current.document,
+    'previewing v1 must leave the current document intact');
+  await shot('05-document-history');
+  await click(byId('doc-restore'));
+  await waitVisible('decision-card');
+  const restored = await waitDiscussion(d => d.version === current.version + 1, 'restoring records a new version');
+  assert(restored.document === v1.document && restored.history[0].document === current.document
+    && restored.decisions[0].status === 'open' && !restored.decisions[0].answer && !restored.confirmed,
+    'restore must recover the older decision and preserve the displaced version', restored);
+  await shot('05-document-restored');
+}
+
+async function testDecisionDeduplication() {
+  await resetScenario([makeSession(1, '重复追问')]);
+  const first = await finishTurn(await sendDiscussion('每笔订单最多用 3 张券'), limitReply('3 张'));
+  const req = await sendDiscussion('检查当前规则是否完整');
+  // 同一 key 换问法，不应重新打开已确认的问题，也不应凭空创建版本。
+  await completeDiscussion(req, json({ ...limitReply('3 张'), question: { ...LIMIT, question: '每单用券上限是多少？' } }));
+  await waitTerminalReady();
+  const repeated = await waitDiscussion(d => d.messages.length === 4, 'duplicate question processed');
+  assert(repeated.version === first.version && repeated.history.length === first.history.length
+    && repeated.decisions.length === 1 && repeated.decisions[0].answer === '3 张' && repeated.decisions[0].status === 'confirmed'
+    && !await visible('decision-card') && await enabled('doc-confirm'), 'repeated questions should keep the existing decision', repeated);
+  const custom = { key: 'order.refund.deadline', question: '退款保留多久？', why: '影响对账周期', options: [] };
+  const next = await sendDiscussion('增加退款保留期限');
+  await finishTurn(next, { ...reply(first.document, '已检查退款场景。'), question: custom });
+  assert((await readText('decision-card')).includes(custom.question) && !await visible('decision-option')
+    && !await enabled('decision-submit'), 'an optionless question requires a custom answer');
+  await fill('decision-input', '15 天');
+  await click(byId('decision-submit'));
+  const follow = await waitDiscussionRequest(custom.question, '15 天');
+  const saved = await finishTurn(follow, reply(`${first.document}\n\n退款保留 15 天。`));
+  assert(saved.decisions.length === 2 && saved.decisions.some(d => d.key === custom.key && d.answer === '15 天' && d.status === 'confirmed'),
+    'a distinct decision must accept a custom answer independently', saved);
+  await shot('05-decision-custom');
+}
+
+async function testDocumentEdit() {
+  await resetScenario([makeSession(1, '自己写文档')]);
+  await click(byId('doc-edit'));
+  await waitFor(() => evalJs(`document.activeElement.matches('${byId('doc-input')}')`), 'editor receives focus');
+  assert(!await enabled('doc-save') && !await enabled('doc-confirm'), 'a blank editor cannot save or confirm');
+  await fill('doc-input', COUPON_DOC);
+  await click(byId('doc-save'));
+  await waitDocument(COUPON_DOC);
+  const saved = await waitDiscussion(d => d.document === COUPON_DOC && d.edit == null, 'manual version saved');
+  assert(saved.version === 1 && !saved.messages.length && !saved.confirmed, 'manual editing should be local', saved);
+  await click(byId('doc-edit'));
+  assert(await readValue('doc-input') === COUPON_DOC, 'editor should load the Markdown source');
+  await fill('doc-input', '放弃的改动');
+  await click(byId('doc-cancel'));
+  await waitDocument(COUPON_DOC);
+  await click(byId('doc-edit'));
+  assert(await readValue('doc-input') === COUPON_DOC, 'cancel should discard unsaved changes');
+  const edited = `${COUPON_DOC}\n\n## 退款\n\n退款时返还优惠券。`;
+  await fill('doc-input', edited);
+  await click(byId('doc-save'));
+  await waitDocument(edited);
+  const result = await waitDiscussion(d => d.document === edited, 'edited document saved');
+  assert(result.version === 2 && result.history[0].document === COUPON_DOC && !result.confirmed,
+    'only saved changes should enter history', result);
+  assert(await evalJs(`!!document.querySelector('${byId('doc-read')} h2[data-changed]')
+    && !document.querySelector('${byId('doc-read')} h1[data-changed]')`), 'preview should mark only changed Markdown blocks');
+  assert(!(await getState()).calls.some(c => c.channel === 'terminal:inject'), 'manual edits must never send prompts');
+  await shot('05-document-edit');
+}
+
+async function testDecisionDefer() {
+  await resetScenario([makeSession(1, '暂缓和排除')]);
+  await startQuestion();
+  await click(byId('decision-defer'));
+  const saved = await waitDiscussion(d => d.decisions[0]?.status === 'deferred', 'deferral persisted');
+  assert(!saved.decisions[0].answer && saved.document === COUPON_DOC && !await visible('decision-card') && await enabled('doc-confirm'),
+    'a deferred decision must not count as an answer or block confirmation', saved);
+  await click(byId('decision-records'));
+  assert((await evalJs(textOf('.dc-record'))).includes('已暂缓'), 'deferred question missing from records');
+  await click(byId('decision-reopen'));
+  await waitVisible('decision-card');
+  assert(!await enabled('doc-confirm'), 'reopening the question should block confirmation again');
+  await click(byId('decision-exclude'));
+  const excluded = await waitDiscussion(d => d.decisions[0]?.status === 'excluded', 'exclusion persisted');
+  assert(excluded.decisions.length === 1 && await enabled('doc-confirm') && !await visible('decision-card'),
+    'excluded decisions stay in records without blocking confirmation', excluded);
+  assert((await getState()).calls.filter(c => c.channel === 'terminal:inject').length === 1,
+    'defer, reopen and exclude must be local actions');
+  await shot('05-decision-deferred-excluded');
+}
+
+async function testDiscussionErrorRetry() {
+  await resetScenario([makeSession(1, '讨论出错重试')]);
+  const retry = async (failed, text, error) => {
+    await waitFor(() => enabled('discuss-retry'), 'discussion retry available');
+    const alert = await evalJs(textOf(`${byId('discussion')} [role="alert"]`));
+    assert(alert.includes(error) && !await busyHasCancel(), 'failure should explain the error and release the busy state', alert);
+    const snapshot = await waitDiscussion(d => d.retry === text, 'retry preserves original input');
+    assert(snapshot.messages.at(-1).text === text && snapshot.messages.at(-1).role === 'user',
+      'a failed answer must not become a message', snapshot);
+    await shot(`05-discussion-error-v${snapshot.version}`);
+    await click(byId('discuss-retry'));
+    const next = await waitDiscussionRequest(text);
+    assert(next.requestId !== failed.requestId && next.sessionId === failed.sessionId && !await visible('discuss-retry'),
+      'retry should clear the error and issue a new request for the same session', next);
+    return next;
+  };
+  const initial = '先起草用券规则，每单最多 3 张';
+  const first = await sendDiscussion(initial);
+  await completeDiscussion(first, '这不是完整的文档回复。');
+  const second = await retry(first, initial, '完整的需求文档');
+  assert(!await visible('doc-read'), 'malformed reply must not produce a document');
+  const original = await finishTurn(second, limitReply('3 张'));
+  assert(!original.retry && original.messages.length === 2, 'retry must not duplicate the user turn', original);
+
+  const text = '增加到期提醒';
+  const failed = await sendDiscussion(text);
+  await failDiscussion(failed, '等待回复超时');
+  const third = await retry(failed, text, '等待回复超时');
+  await waitDocument(original.document);
+  assert(third.payload.text.includes(original.document), 'retry must carry the unchanged document');
+  await completeDiscussion(third, json(limitReply('5 张')));
+  const last = await retry(third, text, '决定冲突');
+  await waitDocument(original.document);
+  const saved = await finishTurn(last, reply(`${original.document}\n\n到期前一天提醒。`, '已补充提醒规则。'));
+  assert(saved.version === original.version + 1 && saved.messages.length === 4 && saved.decisions[0].answer === '3 张'
+    && !saved.retry && !await visible('discuss-retry'), 'only a valid retry may advance the document', saved);
+  await shot('05-discussion-recovered');
+}
+
+async function testGateCoverage() {
+  await resetScenario([makeSession(1, '文档确认门禁')]);
+  const initial = await readGates();
+  assert(initial.dbDisabled && !initial.canConfirm && initial.pill === '待起草', 'empty document must lock both actions', initial);
+  await startQuestion();
+  const pending = await readGates();
+  assert(pending.pill === '1 项待定' && pending.dbDisabled && !pending.canConfirm, 'an open decision blocks confirmation', pending);
+  await click(byId('doc-confirm'));
+  await click('.wf-step', { text: '数据库表设计' });
+  assert(await visible('decision-card') && !await evalJs(`!!document.querySelector('.tab-db')`), 'disabled actions must not navigate');
+  await click(byId('decision-option'), { text: '3 张' });
+  await click(byId('decision-submit'));
+  const follow = await waitDiscussionRequest('3 张');
+  assert(!await enabled('doc-confirm'), 'confirmation must wait for the follow-up document');
+  await finishTurn(follow, limitReply('3 张'));
+  const ready = await readGates();
+  assert(ready.pill === '草稿' && ready.canConfirm && ready.dbDisabled && !ready.confirmed,
+    'all decisions resolved still requires explicit document confirmation', ready);
+  await confirmDocument();
+  const confirmed = await readGates();
+  assert(confirmed.confirmed && confirmed.pill === '已确认' && !confirmed.dbDisabled
+    && await evalJs(`!!document.querySelector('.tab-db .db-empty')`), 'confirmation enters database design', confirmed);
+  assert(!(await getState()).calls.some(c => c.channel === 'terminal:analyze'), 'confirmation must not start analysis automatically');
+  await click('.wf-step', { text: '需求讨论' });
+  await click(byId('doc-edit'));
+  const editing = await readGates();
+  assert(!editing.canConfirm && editing.dbDisabled, 'unsaved edits must block downstream navigation', editing);
+  await fill('doc-input', '# 新规则\n\n每单仅允许一张券。');
+  await click(byId('doc-save'));
+  const changed = await waitDiscussion(d => d.document.includes('仅允许一张券'), 'revised document saved');
+  assert(!changed.confirmed && changed.decisions.some(d => d.answer === '3 张' && d.conflict)
+    && (await readGates()).dbDisabled && !(await readGates()).canConfirm && await visible('decision-conflict'),
+    'editing a confirmed rule invalidates confirmation, keeps the record, and flags a conflict', changed);
   await shot('05-gate-coverage');
 }
 
-async function testDraftDarkNarrowLong(record) {
-  const long = '当前组织与已授权的子组织可以导出扫描仪配置，导出前按权限、脱敏与审计规则逐项校验，任何一项不满足都整单拒绝并写明原因；'.repeat(6);
-  await resetScenario([makeSession(1, '长条目')]);
+async function testDiscussionDarkNarrowLong() {
+  const long = '允许当前组织及已授权子组织导出配置，导出前逐项校验权限和脱敏规则，拒绝时记录原因。'.repeat(16);
+  await resetScenario([makeSession(1, '长文档与决策卡')]);
+  const { bounds } = await getState();
   try {
-    await seedStep('goal', [
-      long,
-      { parts: ['导出范围默认为 ', { question: '默认导出哪个范围？', why: '范围决定数据量，也决定导出耗时', value: '当前组织', options: [{ label: '当前组织', desc: '数据量最小' }, { label: '当前组织及子组织', desc: '数据量大，导出慢' }] }, '，可在导出前调整。'] },
-      { parts: [long.slice(0, 120), { question: '导出文件保留多久？', value: '7 天', options: [{ label: '7 天', desc: '够下载，不长期占空间' }, { label: '30 天', desc: '方便回查，占空间多' }] }, '后自动清理END'] },
-    ]);
-    await shot('05-long-entries-light');
+    const req = await sendDiscussion(long);
+    const doc = `# 导出规则\n\n${long}\n\n导出完成后通知申请人。`;
+    await finishTurn(req, {
+      ...reply(doc, '已记录导出前的校验流程。'),
+      question: { key: 'export.retention.days', question: '导出文件保留多久？', why: '保留期限影响下载和空间占用。',
+        options: [{ label: '7 天', desc: '短期内允许下载', suggested: true }, { label: '30 天', desc: '便于回查，占用更多空间' }] },
+    });
+    await shot('05-discussion-long-light');
     await evalJs(`document.documentElement.dataset.theme = 'dark'`);
     await rpc.call('resize-window', { width: 1000, height: 720 });
-    const entry = entrySel('goal', 'e2');
-    await click(`${entry} .dr-slot[data-index="1"]`);
-    await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} .dr-pop`)})`), 'the popover opens in the narrow window');
     const layout = await evalJs(`(() => {
-      const pane = document.querySelector('.dr-col');
-      const entries = [...pane.querySelectorAll('.dr-entry')];
-      const pop = pane.querySelector('.dr-pop');
-      const rect = (el) => { const b = el.getBoundingClientRect(); return { left: Math.round(b.left), right: Math.round(b.right), top: Math.round(b.top), bottom: Math.round(b.bottom) }; };
-      const small = ['.dr-tag', '.dr-act', '.dr-step-count', '.dr-hint', '.dr-count', '.dr-prog-label', '.dr-log summary', '.dr-busy-line', '.dr-slot', '.dr-opt-desc', '.dr-sug', '.dr-error-msg']
-        .map((sel) => { const el = document.querySelector(sel); return el ? [sel, parseFloat(getComputedStyle(el).fontSize)] : null; }).filter(Boolean);
-      const first = entries[0];
-      const meta = first.querySelector('.dr-meta').getBoundingClientRect();
-      const text = first.querySelector('.dr-text').getBoundingClientRect();
-      return {
-        inner: window.innerWidth, docScroll: document.documentElement.scrollWidth,
-        paneOverflow: pane.scrollWidth - pane.clientWidth,
-        entryOverflow: entries.map((el) => el.scrollWidth - el.clientWidth),
-        pop: rect(pop), sideRight: rect(document.querySelector('.dr-side')).right,
-        scroller: rect(pane.querySelector('.dr-scroll')), under: rect(entries[2].querySelector('.dr-stmain')),
-        metaBelowText: meta.top >= text.bottom - 1,
-        small,
-      };
+      const chat = document.querySelector('[aria-label="讨论消息"]');
+      const doc = document.querySelector('${byId('doc-read')}');
+      const input = document.querySelector('${byId('discuss-input')}').getBoundingClientRect();
+      const confirm = document.querySelector('${byId('doc-confirm')}').getBoundingClientRect();
+      const bottom = document.querySelector('.terminal-drawer').getBoundingClientRect().top;
+      const card = document.querySelector('${byId('decision-card')}');
+      const fonts = ['discuss-input', 'doc-read', 'decision-option', 'decision-defer', 'doc-confirm']
+        .map(id => parseFloat(getComputedStyle(document.querySelector('[data-testid="' + id + '"]')).fontSize));
+      const before = chat.scrollTop;
+      doc.scrollTop = doc.scrollHeight;
+      return { pageOverflow: document.documentElement.scrollWidth - innerWidth,
+        overflow: [chat, doc, card].map(el => el.scrollWidth - el.clientWidth), fonts,
+        leftRight: chat.getBoundingClientRect().right, rightLeft: doc.getBoundingClientRect().left,
+        scrolled: doc.scrollTop, independent: chat.scrollTop === before, chatRange: chat.scrollHeight - chat.clientHeight,
+        inputBottom: input.bottom, confirmBottom: confirm.bottom, bottom };
     })()`);
-    assert(layout.docScroll <= layout.inner + 1 && layout.paneOverflow <= 1 && layout.entryOverflow.every((v) => v <= 1),
-      'long entries must not overflow the narrow window', layout);
-    assert(layout.pop.left >= layout.sideRight && layout.pop.right <= layout.inner + 1, 'the popover stays inside the right column', layout);
-    assert(layout.pop.top >= layout.scroller.top - 1 && layout.pop.bottom <= layout.scroller.bottom + 1,
-      'the popover is fully visible inside the scroll area', layout);
-    assert(layout.pop.left <= layout.under.left + 1 && layout.pop.right >= layout.under.right - 1,
-      'in a narrow column the popover covers the sentence underneath instead of leaving its line ends showing', layout);
-    assert(layout.metaBelowText, 'in a narrow column the tag and actions drop below the sentence', layout);
-    assert(layout.small.every(([, size]) => size >= 12), 'no text in the draft is smaller than 12px', layout.small);
-    await shot('05-dark-narrow-long');
-
-    // 最后一条上的方框：浮层开在列表末尾，下面的空间不够，要自动滚进可视区。
-    // 这里直接在页面里触发点击：夹具的 click 会先把目标滚到滚动区中间，就把这个场景滚没了。
-    await key('Escape');
-    await waitFor(() => evalJs(`!document.querySelector('.dr-pop')`), 'Escape closes the popover');
-    const last = entrySel('goal', 'e3');
-    await evalJs(`(() => {
-      const sc = document.querySelector('.dr-scroll');
-      sc.scrollTop = sc.scrollHeight;
-      window.__scrollBefore = sc.scrollTop;
-      document.querySelector(${JSON.stringify(`${last} .dr-slot[data-index="1"]`)}).click();
-    })()`);
-    await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${last} .dr-pop`)})`), 'the popover opens on the last entry');
-    const low = await evalJs(`(() => {
-      const sc = document.querySelector('.dr-scroll');
-      const pop = document.querySelector('.dr-pop').getBoundingClientRect(), v = sc.getBoundingClientRect();
-      return { top: Math.round(pop.top), bottom: Math.round(pop.bottom), viewTop: Math.round(v.top), viewBottom: Math.round(v.bottom),
-        before: Math.round(window.__scrollBefore), scrollTop: Math.round(sc.scrollTop),
-        // 自动滚之前浮层底边的位置：现在的位置加上滚过的距离
-        cutBy: Math.round(pop.bottom + sc.scrollTop - window.__scrollBefore - v.bottom) };
-    })()`);
-    // cutBy > 0：不自动滚的话浮层会露出滚动区底边这么多。
-    assert(low.cutBy > 0 && low.scrollTop > low.before && low.top >= low.viewTop - 1 && low.bottom <= low.viewBottom + 1,
-      'a box on the last entry scrolls the popover fully into view', low);
-    await shot('05-dark-narrow-popover-last');
+    assert(layout.pageOverflow <= 1 && layout.overflow.every(v => v <= 1) && layout.leftRight <= layout.rightLeft,
+      'long content must fit both columns in a narrow window', layout);
+    assert(layout.fonts.every(size => size >= 12) && Math.max(layout.inputBottom, layout.confirmBottom) <= layout.bottom + 1,
+      'discussion controls must be legible and remain above the collapsed terminal', layout);
+    assert(layout.scrolled > 0 && layout.chatRange > 0 && layout.independent,
+      'the document and discussion must scroll independently', layout);
+    await shot('05-discussion-dark-narrow-long');
+    await click(byId('decision-defer'));
+    await waitFor(() => enabled('doc-confirm'), 'last decision action reachable in the narrow layout');
   } finally {
     await evalJs(`document.documentElement.dataset.theme = 'light'`);
-    await rpc.call('resize-window', { width: 1320, height: 860 });
+    await rpc.call('resize-window', { width: bounds.width, height: bounds.height });
   }
 }
 
-async function testFinalStepAndDigest(record) {
-  // 提炼画像要四步全部定稿：先预置前三步，最后一步在界面里自己写。
-  await resetScenario([makeSession(1, '末步定稿', { guide: { goal: '目标已定', flow: '流程已定', exceptions: '异常已定' } })]);
-  assert(!(await digestEnabled()), 'three steps out of four must not unlock 提炼画像');
-  await writeOwn('nonfunc', '最终非功能回答');
-  await waitPersisted((data) => data.sessions?.[0]?.guide?.nonfunc === '1. 最终非功能回答', 'final step saved');
-  await sleep(450);
-  assert((await pendingRequests('analyze')).length === 0, 'finishing the last step must not start the digest by itself');
-  await waitFor(() => digestEnabled(), 'digest unlocks once the fourth step is finalized');
-  const analyzeBefore = (await pendingRequests('analyze')).length;
-  await clickDigest();
-  const digestReq = await waitNewPending('analyze', analyzeBefore);
-  assert(digestReq.stage === 'digest' && digestReq.requestIdProvided === true, 'the digest button starts a digest analysis with its own requestId', digestReq);
-  const notes = String(digestReq.payload?.context?.notes || '');
-  assert(notes.includes('【非功能约束】1. 最终非功能回答') && notes.includes('【需求目标】1. 目标已定'), 'the digest prompt carries all four steps', { notes: notes.slice(0, 300) });
-  await shot('07-digest-busy');
-  await completeAnalysis(digestReq, {
-    goal: '目标X', background: '背景X', scope: '范围X', constraints: '约束X',
-    acceptance: ['验收X'], openQuestions: ['问题X'],
-  });
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`), 'digest adds the profile to the left column');
-  await openProfile();
-  await waitFor(async () => (await bodyText()).includes('目标X'), 'digest profile rendered');
-  assert((await bodyText()).includes('验收X') && (await bodyText()).includes('问题X'), 'acceptance criteria and open questions render in the profile');
-  await shot('07-final-discussion-and-digest');
+async function testLegacyDiscussionMigration() {
+  const partial = makeSession(1, '旧需求未完成', { guide: { goal: LEGACY_GUIDE.goal } });
+  const complete = makeSession(2, '旧需求已完成', { guide: LEGACY_GUIDE, notes: '迁移时保留原始备注' });
+  await resetScenario([partial, complete]);
+  assert((await readText('doc-read')).includes(LEGACY_GUIDE.goal) && (await readGates()).dbDisabled,
+    'incomplete legacy work must be readable without bypassing confirmation');
+  await switchTo(complete);
+  const doc = await readText('doc-read');
+  const gate = await readGates();
+  assert(Object.values(LEGACY_GUIDE).every(text => doc.includes(text)) && doc.includes(complete.notes)
+    && gate.confirmed && !gate.dbDisabled, 'completed legacy work must migrate with all four answers and notes', { doc, gate });
+  await openEmptyDbDesign();
+  await waitPersisted(data => data.activeId === complete.id && data.sessions.find(s => s.id === complete.id)?.stage === 'dbDesign',
+    'migrated requirement enters database design');
+  await reloadRenderer();
+  assert(await evalJs(`!!document.querySelector('.tab-db .db-empty')`) && !(await readGates()).dbDisabled,
+    'reload must preserve access to the legacy design tab');
+  await click('.wf-step', { text: '需求讨论' });
+  assert(await readText('doc-read') === doc, 'reloading must not migrate the same document twice');
+  assert(!(await getState()).calls.some(c => ['terminal:inject', 'terminal:analyze'].includes(c.channel)),
+    'migration must not generate a new discussion or analysis');
+  await shot('06-legacy-discussion');
 }
 
-async function testDuplicateClickBusyCancel(record) {
-  await resetScenario([makeSession(1, '重复点击')]);
-  let before = (await pendingRequests('inject')).length;
-  await click('.dr-empty button[data-act="draft"]');
-  await sleep(60);
-  await click('.dr-empty button[data-act="draft"]').catch(() => {});
-  await sleep(500);
-  assert((await pendingRequests('inject')).length === before + 1, 'a rapid double click on the draft button sends exactly one request', { before, after: (await pendingRequests('inject')).length });
-  assert(await busyHasCancel(), 'the stop control appears while waiting');
-  const persisted = await waitPersisted((data) => data.sessions?.[0]?.status === 'idle' && !data.sessions?.[0]?.runningRequestId && data.sessions?.[0]?.draft?.goal?.entries?.length === 0,
-    'an in-flight draft request is never persisted as running');
-  assert(!('runningDraft' in persisted.sessions[0]) && !('draftFailure' in persisted.sessions[0]), 'transient draft state stays out of the saved session', Object.keys(persisted.sessions[0]));
-  await shot('08a-seed-busy');
-  await clickBusyCancel();
-  await waitFor(async () => !(await busyHasCancel()), 'stop clears the waiting state');
+async function assertCanceled(req) {
   const state = await getState();
-  const cancels = state.calls.filter((c) => c.channel === 'terminal:cancel');
-  assert(cancels.length >= 1, 'stop must call terminal:cancel', { calls: state.calls.slice(-10) });
-  assert(await evalJs(`!!document.querySelector('.dr-empty') && !document.querySelector('.dr-error') && !document.querySelector('.dr-step.has-error')`),
-    'stopping brings the empty step back and is not an error');
-  const afterCancel = await waitPersisted((data) => !data.sessions?.[0]?.runningRequestId && data.sessions?.[0]?.draft?.goal?.entries?.length === 0, 'nothing lands after stop');
-  assert(afterCancel.sessions[0].guide.goal === '', 'a stopped request leaves the step empty', afterCancel.sessions[0].guide);
-  // 续写同样防重复；等待中条目仍在，末尾是呼吸灯加骨架。
-  await seedStep('goal', ['已经起草的一条']);
-  before = (await pendingRequests('inject')).length;
-  await click(CONTINUE_BUTTON);
-  await sleep(60);
-  await click(CONTINUE_BUTTON).catch(() => {});
-  await sleep(500);
-  assert((await pendingRequests('inject')).length === before + 1, 'a rapid double click on the continuation button sends exactly one request');
-  const busy = await evalJs(`(() => ({
-    entries: document.querySelectorAll(${JSON.stringify(`${paneSel('goal')} .dr-entry`)}).length,
-    skeletons: document.querySelectorAll('.dr-busy .sk-line').length, stop: !!document.querySelector(${JSON.stringify(STOP_BUTTON)}),
-  }))()`);
-  assert(busy.entries === 1 && busy.skeletons === 2 && busy.stop, 'while continuing the entries stay and a skeleton waits at the end', busy);
-  await shot('08b-continue-busy');
+  const entry = state.pending.find(p => p.requestId === req.requestId);
+  const cancels = state.calls.filter(c => c.channel === 'terminal:cancel' && c.payload.requestId === req.requestId);
+  assert(entry?.done && entry.cancelled && cancels.length === 1 && cancels[0].payload.sessionId === req.sessionId,
+    'cancellation must target exactly the pending request and its session', { entry, cancels });
+}
+
+async function assertInterruptedDiscussion() {
+  await waitFor(() => enabled('discuss-retry'), 'interrupted turn can be retried');
+  const status = await evalJs(textOf(`${byId('discussion')} [role="status"]`));
+  const gate = await readGates();
+  assert(status.includes('上次讨论未完成') && !await evalJs(`!!document.querySelector('${byId('discussion')} [role="alert"]')`)
+    && !await visible('discuss-stop') && await enabled('discuss-input') && !gate.canConfirm && gate.dbDisabled,
+    'an interrupted turn must show a neutral retry status and block confirmation', { status, gate });
+}
+
+async function testDuplicateClickBusyCancel() {
+  await resetScenario([makeSession(1, '重复点击')]);
+  const injectCount = async () => (await getState()).calls.filter(c => c.channel === 'terminal:inject').length;
+  await dblclick(byId('discuss-seed'));
+  const seed = await waitDiscussionRequest('重复点击');
+  const persisted = await waitPersisted(data => data.sessions[0]?.discussion?.messages.length === 1,
+    'the user message is saved during the pending turn');
+  const session = persisted.sessions[0];
+  assert(session.status === 'idle' && !session.runningRequestId && !session.runningStage && !session.discussion.document
+    && !('runningDraft' in session) && !('draftFailure' in session), 'transient request state must not be persisted', session);
+  assert(await injectCount() === 1 && await enabled('discuss-stop'), 'rapid seed clicks must send exactly one request');
+  await shot('08a-seed-busy');
+  await click(byId('discuss-stop'));
+  await waitTerminalReady();
+  await assertCanceled(seed);
+  await assertInterruptedDiscussion();
+  assert(!await visible('doc-read'), 'canceling a first turn must not generate a document');
+  await click(byId('discuss-retry'));
+  const resumed = await waitDiscussionRequest('重复点击', '起草');
+  assert(resumed.requestId !== seed.requestId, 'retry after cancel must use a new request ID');
+  const saved = await finishTurn(resumed, reply(COUPON_DOC));
+  assert(saved.messages.length === 2, 'retrying the seed must not duplicate its user message');
+  const before = await injectCount();
+  await dblclick(byId('discuss-scenario'));
+  const scenario = await waitDiscussionRequest('场景推演');
+  assert(await injectCount() === before + 1 && !await enabled('discuss-scenario') && !await enabled('doc-edit'),
+    'the scenario shortcut must block duplicate requests and concurrent editing');
+  await waitDocument(saved.document);
+  await shot('08b-scenario-busy');
   await clickBusyCancel();
-  await waitFor(async () => !(await busyHasCancel()), 'stop clears the continuation');
-  const kept = await waitDraft((d) => d.goal.entries.length === 1, 'the drafted entry survives the stop');
-  assert(kept.sessions[0].draft.goal.version === 1 && !kept.sessions[0].claudeError, 'stopping changes nothing', kept.sessions[0]);
+  await assertCanceled(scenario);
+  await waitDocument(saved.document);
+  await assertInterruptedDiscussion();
+  const after = await waitDiscussion(d => d.retry.includes('场景推演'), 'canceled scenario can be retried');
+  assert(after.version === saved.version && after.document === saved.document,
+    'canceling the follow-up should preserve the last completed version', after);
+  await click(byId('doc-edit'));
+  await click(byId('doc-save'));
+  const kept = await waitDiscussion(d => !d.retry && d.edit == null, 'explicit save abandons unfinished turn');
+  assert(kept.version === saved.version && await enabled('doc-confirm') && !await visible('discuss-retry'),
+    'saving the unchanged document must clear retry without creating another version', kept);
 }
 
 async function testWorkflowRunningMotion(record) {
@@ -1536,9 +1481,8 @@ async function testWorkflowRunningMotion(record) {
     await resetScenario([makeSession(1, '等待动效')]);
     const idle = await sample('idle', 250);
     assert(idle.every(f => f.text === '1' && f.name === 'none'), 'idle step must keep its number without a breathing light');
-    // 让 MaiLuo 起草第一步：等待期间流程条上的「需求讨论」亮起呼吸灯。
-    await click('.dr-empty button[data-act="draft"]');
-    await waitNewPending('inject', 0);
+    await click(byId('discuss-seed'));
+    await waitDiscussionRequest('等待动效');
     await waitFor(() => evalJs(`document.querySelector('.wf-step.running .wf-num')?.textContent.trim() === '…'`), 'running ellipsis');
     for (const [theme, preference] of [['light', 'no-preference'], ['dark', 'no-preference'], ['dark', 'reduce']]) {
       // 隔离呼吸灯本身，不触发整页主题切换动画。
@@ -1569,23 +1513,9 @@ async function testWorkflowRunningMotion(record) {
         }
       }
     }
-    // 左栏正在起草的那一步用同一款呼吸灯：只变亮度，序号不动。
-    const side = await evalJs(`new Promise(resolve => {
-      const badge = document.querySelector('.dr-step.running .dr-stepno');
-      const rect0 = badge.getBoundingClientRect();
-      const seen = { min: 1, max: 0, same: true, text: badge.textContent.trim(), name: getComputedStyle(badge, '::before').animationName };
-      const start = performance.now();
-      (function tick(now) {
-        const r = badge.getBoundingClientRect();
-        const o = Number(getComputedStyle(badge, '::before').opacity);
-        seen.min = Math.min(seen.min, o); seen.max = Math.max(seen.max, o);
-        seen.same = seen.same && Math.abs(r.x - rect0.x) < 0.1 && Math.abs(r.y - rect0.y) < 0.1 && r.width === rect0.width && badge.textContent.trim() === seen.text;
-        if (now - start < 1600) requestAnimationFrame(tick); else resolve(seen);
-      })(performance.now());
-    })`);
-    assert(side.name === 'wfBreathe' && side.same && side.text === '1', 'the step being drafted shows the same breathing ring around its number without moving it', side);
+    assert(await enabled('discuss-stop'), 'the composer must keep its stop control during the animation');
     await clickBusyCancel();
-    await waitFor(() => evalJs(`!document.querySelector('.wf-step.running') && !document.querySelector('.dr-step.running')`), 'cancel removes the running state');
+    assert(!await visible('discuss-stop'), 'cancel removes the composer stop control');
     const canceled = await sample('canceled', 250);
     assert(canceled.every(f => f.name === 'none' && f.currentTime === null && f.text === '1' && f.shadow === 'none'),
       'cancel must stop the breathing light and restore the number without residual glow');
@@ -1595,103 +1525,87 @@ async function testWorkflowRunningMotion(record) {
   }
 }
 
-async function testStaleCrossSessionDiscussion(record) {
-  const a = makeSession(1, '会话A', { guide: { flow: '流程A', exceptions: '异常A', nonfunc: '约束A' } });
+async function testStaleCrossSessionDiscussion() {
+  const a = makeSession(1, '会话A');
   const b = makeSession(2, '会话B');
   await resetScenario([a, b]);
-  await seedStep('goal', ['仅A可见的草稿条目']);
-  // A 已经有了一条落盘的草稿；第二个没完成的请求会因切换需求而取消。
-  const canceled = await startContinue('goal');
-  assert(canceled.sessionId === a.claudeId, 'the draft request must be bound to session A', { canceled });
-  await click('.req-card', { text: '会话B' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('会话B'), 'switch to session B');
-  const cancellation = (await getState()).calls.find((c) => c.channel === 'terminal:cancel' && c.payload.requestId === canceled.requestId);
-  assert(cancellation, 'switching must cancel the exact pending request');
+  const original = await finishTurn(await sendDiscussion('整理会话A'), reply('# 文档A\n\n仅A可见的内容。', '已整理会话A。'));
+  const canceled = await sendDiscussion('会话A尚未完成的补充');
+  assert(canceled.sessionId === a.claudeId, 'discussion must be bound to A', canceled);
+  await switchTo(b);
+  await assertCanceled(canceled);
+  const current = await sendDiscussion('整理会话B');
+  assert(current.sessionId === b.claudeId && !current.payload.text.includes('仅A可见'), 'B must start with its own context', current);
   await rpc.call('event', { event: {
     type: 'discussion', sessionId: a.claudeId, requestId: canceled.requestId,
-    ok: true, text: json({ entries: ['取消后的迟到条目'] }),
+    ok: true, text: json(reply('# 迟到的文档\n\n取消后的迟到内容', '迟到回复。')),
   } });
-  await sleep(400);
-  const bText = await bodyText();
-  assert(!bText.includes('仅A可见的草稿条目') && !bText.includes('取消后的迟到条目'), 'session A entries must not render in B');
-  const persistedB = await readMockSessions();
-  const sb = persistedB.sessions.find((x) => x.id === 2);
-  assert(sb.draft.goal.entries.length === 0 && sb.guide.goal === '', 'session A result must not mutate B', sb.draft.goal);
-  await click('.req-card', { text: '会话A' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('会话A'), 'switch back to session A');
-  await waitEntries('goal', 1);
-  assert(!(await bodyText()).includes('取消后的迟到条目'), 'a late canceled reply must not be appended to A');
-  const persistedA = await waitPersisted((data) => data.sessions.find((x) => x.id === 1)?.draft?.goal?.entries?.length === 1, 'A keeps its landed entry');
-  assert(persistedA.sessions.find((x) => x.id === 1).draft.goal.entries[0].parts[0].text === '仅A可见的草稿条目', 'the completed entry is what stays', persistedA.sessions[0].draft.goal);
-  await rpc.call('reload', {}, 30000);
-  await waitRenderer();
-  await shimConfirm();
-  await waitEntries('goal', 1);
-  assert(!(await bodyText()).includes('取消后的迟到条目'), 'the canceled reply must stay discarded after a reload');
+  assert(await busyHasCancel() && !await visible('doc-read') && !/仅A可见|取消后的迟到/.test(await bodyText()),
+    'the late event for A must not interrupt B or publish a document');
+  const result = await finishTurn(current, reply('# 文档B\n\n仅B可见的内容。', '已整理会话B。'));
+  assert(result.version === 1 && result.messages.length === 2 && !json(result).includes('迟到'), 'B must contain only its own turn', result);
+  await switchTo(a);
+  await waitDocument(original.document);
+  const saved = await waitDiscussion(d => d.document === original.document, 'A keeps its completed document');
+  assert(saved.version === original.version && !/仅B可见|取消后的迟到/.test(json(saved)), 'A must discard the late reply', saved);
+  await reloadRenderer();
+  await waitDocument(original.document);
+  assert(!/仅B可见|取消后的迟到/.test(await bodyText()), 'stale discussion must stay discarded after reload');
   await shot('09-stale-cross-session-discussion');
 }
 
-async function testStaleCrossSessionAnalysis(record) {
-  // 提炼画像要四步定稿：两个会话都预置全部步骤。
-  const a = makeSession(1, '分析会话A', { guide: { goal: '目标A', flow: '流程A', exceptions: '异常A', nonfunc: '约束A' } });
-  const b = makeSession(2, '分析会话B', { guide: { goal: '目标B', flow: '流程B', exceptions: '异常B', nonfunc: '约束B' } });
+async function testStaleCrossSessionAnalysis() {
+  const a = makeSession(1, '分析会话A', { guide: LEGACY_GUIDE });
+  const b = makeSession(2, '分析会话B', { guide: LEGACY_GUIDE });
   await resetScenario([a, b]);
-  await waitFor(() => digestEnabled(), 'digest available for session A');
-  await clickDigest();
+  await openEmptyDbDesign();
+  await click('.db-empty .btn-primary');
   const req = await waitNewPending('analyze', 0);
-  assert(req.sessionId === a.claudeId && req.stage === 'digest', 'digest analysis should be bound to session A', { req });
-  await click('.req-card', { text: '分析会话B' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('分析会话B'), 'switch to analysis session B');
+  assert(req.sessionId === a.claudeId && req.stage === 'dbDesign', 'database analysis should be bound to A', req);
+  await switchTo(b);
+  await assertCanceled(req);
+  await openEmptyDbDesign();
   await rpc.call('event', { event: {
-    type: 'analysis', stage: 'digest', sessionId: a.claudeId, requestId: req.requestId,
-    ok: true, data: { goal: '已取消的A端目标', acceptance: [], openQuestions: ['已取消的问题'] },
+    type: 'analysis', stage: 'dbDesign', sessionId: a.claudeId, requestId: req.requestId,
+    ok: true, data: dbAdjustedContract(),
   } });
-  await sleep(450);
-  assert(!(await bodyText()).includes('已取消的A端目标'), 'stale analysis result must not render in B');
-  await click('.req-card', { text: '分析会话A' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('分析会话A'), 'switch back to analysis A');
-  assert(!(await bodyText()).includes('已取消的A端目标') && !(await evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`)),
-    'a canceled analysis must not mutate its original session either');
-  await waitFor(() => digestEnabled(), 'digest is retryable');
-  await clickDigest();
+  assert(await evalJs(`!!document.querySelector('.db-empty') && !document.querySelector('.db-result')`),
+    'stale analysis must not render a design in B');
+  await switchTo(a);
+  await openEmptyDbDesign();
+  assert((await readMockSessions()).sessions.every(s => !s.stages.dbDesign.data), 'canceled analysis must not mutate either session');
+  await click('.db-empty .btn-primary');
   const fresh = await waitNewPending('analyze', 0);
-  assert(fresh.requestId !== req.requestId, 'retry must get a new identity');
-  await completeAnalysis(fresh, { goal: 'A端新目标', background: '', scope: '', constraints: '', acceptance: [], openQuestions: ['A端新问题'] });
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`), 'the profile appears after the retry');
-  await openProfile();
-  await waitFor(async () => (await bodyText()).includes('A端新目标'), 'new analysis completed');
-  assert((await bodyText()).includes('A端新问题'), 'new analysis open question was not rendered');
+  assert(fresh.requestId !== req.requestId && fresh.sessionId === a.claudeId, 'retry must have a new identity for A', fresh);
+  await completeAnalysis(fresh, dbFixtureContract());
+  await waitFor(() => evalJs(`document.querySelectorAll('.db-result .er-node').length === 3`), 'fresh analysis rendered');
+  const saved = await waitPersisted(data => data.sessions.find(s => s.id === a.id)?.stages.dbDesign.data?.tables.length === 3,
+    'retry result persisted to A');
+  assert(!saved.sessions.find(s => s.id === b.id).stages.dbDesign.data && !(await bodyText()).includes('t_refund'),
+    'only the new analysis may land, only in A');
   await shot('10-stale-cross-session-analysis');
 }
 
-async function testDigestEmptyArraysClear(record) {
-  await resetScenario([makeSession(1, '画像清空', { guide: { goal: '目标0', flow: '流程0', exceptions: '异常0', nonfunc: '约束0' } })]);
-  let before = (await pendingRequests('analyze')).length;
-  await clickDigest();
-  const req1 = await waitNewPending('analyze', before);
-  await completeAnalysis(req1, {
-    goal: 'G1', background: 'B1', scope: 'S1', constraints: 'C1',
-    acceptance: ['旧验收项'], openQuestions: ['旧问题项'],
-  });
-  await waitFor(() => evalJs(`!!document.querySelector('.dr-docbtn[data-view="profile"]')`), 'profile appears');
-  await openProfile();
-  await waitFor(async () => (await bodyText()).includes('旧问题项'), 'old unresolved question rendered');
-  assert(await evalJs(`!!document.querySelector('.dr-sub-title.oq')`), 'the unresolved-questions block renders before the empty digest');
-  await waitFor(() => digestEnabled(), 'digest idle again');
-  before = (await pendingRequests('analyze')).length;
-  await clickDigest();
-  const req2 = await waitNewPending('analyze', before);
-  await completeAnalysis(req2, {
-    goal: 'G2', background: 'B2', scope: 'S2', constraints: 'C2',
-    acceptance: [], openQuestions: [],
-  });
-  await waitFor(async () => (await bodyText()).includes('G2'), 'second digest applied');
-  await sleep(350);
-  const text = await bodyText();
-  assert(!text.includes('旧问题项'), 'an empty openQuestions array from digest should clear the old unresolved questions');
-  assert(!text.includes('旧验收项'), 'an empty acceptance array from digest should clear the old acceptance list');
-  assert(!(await evalJs(`!!document.querySelector('.dr-sub-title.oq')`)), 'the unresolved-questions block should disappear after an empty digest result');
-  await shot('11-digest-clears-arrays');
+async function testResetDiscussion() {
+  const session = makeSession(1, '清空讨论');
+  await resetScenario([session]);
+  await startQuestion();
+  await click(byId('decision-defer'));
+  await fill('discuss-input', '即将清空的输入');
+  await waitDiscussion(d => d.history.length && d.input && d.decisions[0].status === 'deferred', 'discussion populated before reset');
+  await click('.detail-header button[aria-label="清空当前需求全部内容"]');
+  await waitTerminalReady();
+  const data = await waitPersisted(d => d.sessions[0].claudeId !== session.claudeId, 'reset starts a new terminal session');
+  const saved = data.sessions[0];
+  const d = saved.discussion;
+  assert(saved.id === session.id && saved.name === session.name && isUuid(saved.claudeId)
+    && !d.messages.length && !d.history.length && !d.decisions.length && !d.input && !d.document && d.version === 0 && !d.confirmed,
+    'reset must clear the discussion and preserve the requirement identity', saved);
+  await reloadRenderer();
+  assert(await enabled('discuss-seed') && !await visible('decision-records') && !await visible('doc-read')
+    && (await readGates()).dbDisabled && (await getState()).terminal.sessionId === saved.claudeId,
+    'reset must persist and return to an empty discussion on the new terminal');
+  await shot('11-discussion-reset');
 }
 
 async function testThemeGradient(record) {
@@ -1747,8 +1661,8 @@ async function testThemeGradient(record) {
           `${preference}-${mode}: theme must reveal gradually, not flash`,
           { frames: probe.frames, ticks: probe.ticks, gaps: probe.gaps });
         assert(controls?.buttons === 3 && (mode === 'dark'
-          ? controls.background === 'rgb(26, 25, 23)' && controls.color === 'rgb(241, 238, 230)'
-          : controls.background === 'rgb(250, 249, 245)' && controls.color === 'rgb(31, 30, 29)'),
+          ? controls.background === 'rgb(30, 28, 26)' && controls.color === 'rgb(241, 236, 229)'
+          : controls.background === 'rgb(247, 247, 245)' && controls.color === 'rgb(41, 38, 33)'),
           `${preference}-${mode}: window control buttons must follow the theme color`, controls);
         const first = probe.frames[0].maskPosition.split(' ').map(parseFloat);
         const last = probe.frames.at(-1).maskPosition.split(' ').map(parseFloat);
@@ -1757,7 +1671,7 @@ async function testThemeGradient(record) {
         assert(state.mode === mode && state.saved === mode && !state.transitioning,
           'theme must finish, persist, and release its transition state', state);
         if (mode === 'dark') {
-          assert(state.background.includes('to right top') && state.sidebar === 'rgba(0, 0, 0, 0)'
+          assert((state.background.includes('135deg') || state.background.includes('to right top')) && state.sidebar === 'rgba(0, 0, 0, 0)'
             && state.panel === 'rgba(0, 0, 0, 0)', 'dark gradient must show through the whole workspace', state);
           await shot(`theme-${preference}-dark`);
         }
@@ -2058,202 +1972,156 @@ async function testSidebarPhysicalCollapse(record) {
   record.notes.push(`open=${JSON.stringify(open)} closed=${JSON.stringify(closed)} reopened=${JSON.stringify(reopened)}`);
 }
 
-async function testPersistenceReloadDrafts(record) {
-  await resetScenario([makeSession(1, '草稿持久化')]);
-  await seedStep('goal', [
-    '建设懒加载的树形部门管理，支持多级子部门',
-    { parts: ['部门树默认展开到 ', { question: '默认展开几层？', value: '第 1 层', options: ['只展开第 1 层', '展开到第 2 层'] }, '，节点按创建时间排序。'] },
-  ]);
-  // 这个槽位没有建议项：没选之前「确定」不可用，选了一项才能确定。
-  const pop = `${entrySel('goal', 'e2')} .dr-pop`;
-  await click(`${entrySel('goal', 'e2')} .dr-slot[data-index="1"]`);
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(pop)})`), 'the slot popover opens');
-  const unchosen = await evalJs(`(() => {
-    const el = document.querySelector(${JSON.stringify(pop)});
-    return { checked: !!el.querySelector('input[type="radio"]:checked'), confirmDisabled: el.querySelector('[data-popact="confirm"]')?.disabled };
-  })()`);
-  assert(unchosen.checked === false && unchosen.confirmDisabled === true, 'without a suggestion nothing is pre-selected and 确定 stays disabled', unchosen);
-  await click(`${pop} .dr-opt`, { text: '只展开第 1 层' });
-  assert(await evalJs(`document.querySelector(${JSON.stringify(`${pop} [data-popact="confirm"]`)})?.disabled === false`), 'picking an option enables 确定');
-  await click(`${pop} [data-popact="confirm"]`);
-  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
-  await waitDraft((d) => d.goal.entries[0].confirmed === true && d.goal.entries[1].parts[1].slot.answer === '只展开第 1 层', 'approval and slot answer saved');
-  await click('.dr-addbtn');
-  await click('#dr-add');
-  await typeText('自己补的一条');
-  await click('[data-act="send-add"]');
-  await waitDraft((d) => d.goal.entries.length === 3, 'own entry saved');
-  // 一条改写建议挂着不处理，刷新后应原样回来。
-  const req = await startRewrite('goal', 'e1', '想要更具体的说法');
-  await completeDiscussion(req, json({ entries: ['建设懒加载的树形部门管理，最多支持十级子部门'] }));
-  await waitDraft((d) => !!d.goal.proposals.e1, 'proposal saved');
-  await writeOwn('flow', '另一步的一条');
-  await openNotes();
-  await click('.dr-notes textarea.dr-area');
-  await typeText('备注草稿-持久化');
-  const beforeReload = await waitPersisted((data) => data.sessions?.[0]?.notes === '备注草稿-持久化' && data.sessions?.[0]?.draft?.flow?.entries?.length === 1, 'notes and the other step saved');
-  await openStep('goal');
-  await waitPersisted((data) => data.sessions?.[0]?.guideStep === 0, 'back on the first step');
-  const snapshot = beforeReload.sessions[0].draft.goal;
-  assert(snapshot.version === 4 && snapshot.log.length === 4, 'four revisions before the reload', { version: snapshot.version, log: snapshot.log });
+async function testPersistenceReloadDiscussion() {
+  await resetScenario([makeSession(1, '讨论持久化')]);
+  const original = await finishTurn(await sendDiscussion('先限制每单最多 3 张券'), limitReply('3 张'));
+  const refund = {
+    key: 'order.refund.coupon', question: '退款后是否返还券？', why: '影响退款流程',
+    options: [{ label: '原路返还', desc: '恢复可用' }, { label: '直接作废', desc: '不再使用' }],
+  };
+  const req = await sendDiscussion('补充退款流程');
+  const snapshot = await finishTurn(req, { ...reply(`${original.document}\n\n允许申请退款。`, '已增加退款流程。'), question: refund });
+  const input = '保留还没发出的讨论';
+  const edit = `${snapshot.document}\n\n尚未保存的正文。`;
+  await fill('discuss-input', input);
+  await click(byId('doc-edit'));
+  await fill('doc-input', edit);
+  await waitDiscussion(d => d.edit === edit && d.input === input, 'local composer and editor saved separately');
   await shot('15-before-reload');
-
-  const startsBefore = (await getState()).calls.filter((c) => c.channel === 'terminal:start').length;
-  await rpc.call('reload', {}, 30000);
-  await waitRenderer();
-  await shimConfirm();
-  await waitTerminalReady();
-  assert(!(await busyHasCancel()), 'reload must not restore an in-flight request');
-  await waitEntries('goal', 3);
-  const restored = await entriesDom('goal');
-  assert(restored[0].revising && restored[0].next === '建设懒加载的树形部门管理，最多支持十级子部门', 'the pending rewrite comparison comes back', restored[0]);
-  assert(restored[1].slots.length === 0 && restored[1].text === '部门树默认展开到只展开第 1 层，节点按创建时间排序。' && restored[1].tag === '已确认',
-    'a confirmed box reads as its answer after the reload', restored[1]);
-  assert(restored[2].text === '自己补的一条' && restored[2].tag === '来自你的回答', 'own entries keep their origin', restored[2]);
-  const after = await waitDraft((d) => d.goal.version === snapshot.version && d.flow.entries.length === 1, 'draft persisted across the reload');
-  assert(after.sessions[0].draft.goal.proposals.e1?.parts?.[0]?.text === snapshot.proposals.e1.parts[0].text
-    && after.sessions[0].draft.goal.log.length === 4 && after.sessions[0].guideStep === 0 && after.sessions[0].notes === '备注草稿-持久化',
-    'entries, the proposal, the revision log, the selected step and the notes all survive a reload', after.sessions[0]);
-  const startsAfter = (await getState()).calls.filter((c) => c.channel === 'terminal:start').length;
-  assert(startsAfter > startsBefore, 'terminal should restart after a renderer reload', { startsBefore, startsAfter });
-  // 回来的改写建议仍然可以处理。
-  await click(`${entrySel('goal', 'e1')} [data-act="accept"]`);
-  await waitDraft((d) => d.goal.entries[0].parts[0].text === '建设懒加载的树形部门管理，最多支持十级子部门', 'the restored proposal can still be accepted');
-  await openNotes();
-  assert(String(await evalJs(`(document.querySelector('.dr-notes textarea.dr-area') || {}).value || ''`)) === '备注草稿-持久化', 'notes were restored after reload');
+  const starts = async () => (await getState()).calls.filter(c => c.channel === 'terminal:start').length;
+  const before = await starts();
+  await reloadRenderer();
+  assert(await starts() > before && !await busyHasCancel(), 'reload should reconnect without restoring an in-flight request');
+  assert(await readValue('doc-input') === edit && await readValue('discuss-input') === input && !await enabled('discuss-send'),
+    'both unsaved text buffers must be restored after reload');
+  await click(byId('doc-cancel'));
+  await waitDocument(snapshot.document);
+  await waitVisible('decision-card');
+  const restored = await waitDiscussion(d => d.edit == null, 'cancel stale edit after reload');
+  assert(restored.version === snapshot.version && restored.history[0].document === original.document
+    && json(restored.messages) === json(snapshot.messages) && restored.decisions.some(x => x.key === LIMIT.key && x.answer === '3 张')
+    && restored.decisions.some(x => x.key === refund.key && x.status === 'open'),
+    'reload must preserve the exchanges, confirmed decision, open question and history', restored);
+  assert((await readText('decision-card')).includes(refund.question) && !(await readText('decision-card')).includes('推荐'),
+    'restored options must not invent a recommendation');
+  await click(byId('decision-option'), { text: '原路返还' });
+  await click(byId('decision-submit'));
+  const follow = await waitDiscussionRequest(refund.question, '原路返还');
+  const final = await finishTurn(follow, reply(`${snapshot.document}\n\n退款后原路返还券。`));
+  assert(final.input === input && final.decisions.some(x => x.key === refund.key && x.answer === '原路返还' && x.status === 'confirmed'),
+    'the restored question must still accept an answer without losing typed input', final);
   await shot('16-after-reload');
 }
 
-async function testKeyboardNavigation(record) {
+async function testKeyboardNavigation() {
   await resetScenario([makeSession(1, '键盘导航')]);
-  await seedStep('goal', SEED_WITH_SLOT.entries);
-  // 左栏的步骤、句子里的方框、条目上的操作都是原生 button：可聚焦，键盘激活即原生 click。
-  const info = await evalJs(`(() => {
-    const pick = (el) => el ? { tag: el.tagName, tabIndex: el.tabIndex, role: el.getAttribute('role') } : null;
-    const step = document.querySelector('.dr-step[data-step="flow"]');
-    const slot = document.querySelector(${JSON.stringify(entrySel('goal', 'e2') + ' .dr-slot')});
-    const act = document.querySelector(${JSON.stringify(entrySel('goal', 'e1') + ' .dr-act[data-act="wrong"]')});
-    return { step: pick(step), slot: pick(slot), popup: slot?.getAttribute('aria-haspopup'), act: pick(act) };
-  })()`);
-  assert(info.step?.tag === 'BUTTON' && info.step.tabIndex >= 0 && info.step.role === null, 'steps must be focusable native buttons', info.step);
-  assert(info.slot?.tag === 'BUTTON' && info.slot.tabIndex >= 0 && info.slot.role === null && info.popup === 'dialog', 'boxes must be focusable native buttons that announce a dialog', info.slot);
-  assert(info.act?.tag === 'BUTTON' && info.act.tabIndex >= 0, 'entry actions must be focusable native buttons', info.act);
-  // 注：fixture 的 sendInputEvent 合成键不会触发 Enter 的 keydown 激活；Space 的 keyup 激活走原生
-  // button 点击路径，用它在真实键盘事件里验证「焦点 + 激活」语义。
-  await evalJs(`document.querySelector('.dr-step[data-step="flow"]').focus()`);
-  await key('Space');
-  await waitFor(() => evalJs(`document.querySelector('.dr-step[data-step="flow"]').getAttribute('aria-current') === 'true' && !!document.querySelector('.dr-col[data-step="flow"]')`),
-    'Space on a step selects it', 4000);
-  let persisted = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 1, 'keyboard selection persists guideStep');
-  assert(persisted.sessions[0].guideStep === 1, 'selecting a step must move guideStep to it', persisted.sessions[0]);
-  await evalJs(`document.querySelector('.dr-step[data-step="goal"]').focus()`);
-  await key('Space');
-  await waitFor(() => evalJs(`document.querySelector('.dr-step[data-step="goal"]').getAttribute('aria-current') === 'true' && !!document.querySelector('.dr-col[data-step="goal"]')`),
-    'Space moves back to the first step', 4000);
-  persisted = await waitPersisted((data) => data.sessions?.[0]?.guideStep === 0, 'keyboard selection moves guideStep back');
-  assert(persisted.sessions[0].guideStep === 0, 'selecting the first step must move guideStep back to 0', persisted.sessions[0]);
-  const entry = entrySel('goal', 'e2');
-  await evalJs(`document.querySelector(${JSON.stringify(`${entry} .dr-slot[data-index="1"]`)}).focus()`);
-  await key('Space');
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(`${entry} .dr-pop`)}) && document.querySelector(${JSON.stringify(`${entry} .dr-slot`)}).getAttribute('aria-expanded') === 'true'`),
-    'Space on a box opens its popover', 4000);
+  // sendInputEvent 的 Space keyup 可以激活原生按钮，Enter 用于输入框自己的 keydown 处理。
+  const activate = async name => {
+    const focused = await evalJs(`(() => {
+      const button = document.querySelector('${byId(name)}');
+      button?.focus();
+      return button?.tagName === 'BUTTON' && button.tabIndex >= 0 && button === document.activeElement;
+    })()`);
+    assert(focused, `${name} must be a focusable native button`);
+    await key('Space');
+  };
+  await fill('discuss-input', '讨论叠加用券');
+  await key('Enter', ['shift']);
+  assert((await pendingRequests('inject')).length === 0, 'Shift+Enter must not submit');
+  await key('Enter');
+  await finishTurn(await waitDiscussionRequest('讨论叠加用券'), QUESTION_REPLY);
+  await activate('decision-option');
+  await evalJs(`document.querySelector('${byId('decision-input')}').focus()`);
+  assert(await enabled('decision-submit'), 'tabbing past the custom input keeps the selected option');
+  await activate('decision-submit');
+  await finishTurn(await waitDiscussionRequest('3 张'), limitReply('3 张'));
+  await activate('doc-edit');
+  await waitFor(() => evalJs(`document.activeElement.matches('${byId('doc-input')}')`), 'keyboard editing focuses the document');
+  const edited = `${limitReply('3 张').document}\n\n退款可退券。`;
+  await fill('doc-input', edited);
+  await key('S', ['control']);
+  await waitDocument(edited);
+  await waitDiscussion(d => d.document === edited && d.edit == null, 'Ctrl+S saved Markdown');
+  await activate('doc-history');
+  await waitVisible('doc-restore');
+  await evalJs(`document.querySelector('${byId('doc-current')}').focus()`);
   await key('Escape');
-  await waitFor(() => evalJs(`!document.querySelector(${JSON.stringify(`${entry} .dr-pop`)})`), 'Escape closes the popover');
-  const wrong = entrySel('goal', 'e1') + ' [data-act="wrong"]';
-  await evalJs(`document.querySelector(${JSON.stringify(wrong)}).focus()`);
-  await key('Space');
-  await waitFor(() => evalJs(`!!document.querySelector(${JSON.stringify(entrySel('goal', 'e1') + ' textarea.dr-ta')})`), 'Space on 不对 opens the inline editor', 4000);
-  record.notes.push(`step=${JSON.stringify(info.step)} slot=${JSON.stringify(info.slot)}; activation via Space keyup (Enter keydown activation cannot be synthesized by sendInputEvent)`);
+  await waitFor(async () => !await visible('doc-restore'), 'Escape closes the history preview');
+  await waitDocument(edited);
   await shot('17-keyboard-navigation');
 }
 
-async function testRequestIdProtocol(record) {
-  // 提炼画像要四步定稿：预置其余三步，协议校验完成后认可起草的条目即可提炼。
-  await resetScenario([makeSession(1, '请求协议', { guide: { flow: '流程P', exceptions: '异常P', nonfunc: '约束P' } })]);
-  const req = await startSeed('goal');
-  assert(req.requestIdProvided === true, 'terminal:inject payload should include an explicit requestId from the renderer', req);
-  assert(isUuid(req.payload?.requestId), 'inject requestId should be a UUID', req.payload);
-  assert(req.sessionId === (await readMockSessions()).sessions[0].claudeId, 'inject requestId must be paired with the active sessionId', req);
-  await waitFor(() => busyHasCancel(), 'discussion busy with stop available');
-  const wrongId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+async function testRequestIdProtocol() {
+  const session = makeSession(1, '请求协议');
+  await resetScenario([session]);
+  const req = await sendDiscussion('每笔最多用 3 张券');
+  assert(req.requestIdProvided && isUuid(req.payload.requestId) && req.sessionId === session.claudeId,
+    'terminal:inject requires a renderer UUID paired with the active session', req);
+  const wrongId = randomUUID();
   await rpc.call('event', { event: {
     type: 'discussion', sessionId: req.sessionId, requestId: wrongId,
-    ok: true, text: json({ entries: ['错误请求 ID 的回复不应显示'] }),
+    ok: true, text: json(reply('# 错误请求 ID 的回复', '错误请求 ID 的消息。')),
   } });
-  await sleep(150);
-  assert(await busyHasCancel(), 'a wrong request ID must not release the real request busy state');
-  assert(!(await bodyText()).includes('错误请求 ID 的回复不应显示'), 'wrong-ID result was rendered');
-  const persisted = await waitPersisted((data) => data.sessions?.[0]?.status === 'idle' && !data.sessions?.[0]?.runningRequestId, 'in-flight request is not persisted');
-  await completeDiscussion(req, json({ entries: ['协议回复的条目'], summary: '协议' }));
-  await waitEntries('goal', 1);
-  await click(`${entrySel('goal', 'e1')} [data-act="ok"]`);
-  await waitDraft((d) => d.goal.entries[0].confirmed === true, 'seeded entry approved');
-  await waitFor(() => digestEnabled(), 'matching discussion result releases busy state');
-  const res = await rpc.call('complete', {
-    kind: 'discussion', requestId: 'not-the-pending-id', text: 'wrong id should not complete',
-  }).then(() => ({ ok: true })).catch((e) => ({ ok: false, error: e.message }));
-  // completing with an unknown id is rejected by the fixture; that proves the passthrough key is real
-  assert(res.ok === false, 'fixture should reject completion without a matching pending requestId', res);
-
-  const beforeAnalyze = (await pendingRequests('analyze')).length;
-  await clickDigest();
-  const digest = await waitNewPending('analyze', beforeAnalyze);
-  assert(digest.requestIdProvided === true, 'terminal:analyze payload should include an explicit requestId', digest);
-  assert(isUuid(digest.payload?.requestId), 'analysis requestId should be a UUID', digest.payload);
-  await completeAnalysis(digest, { goal: '协议目标', background: '', scope: '', constraints: '', acceptance: [], openQuestions: [] });
-  await waitFor(async () => {
-    const data = await readMockSessions();
-    return !data.sessions?.[0]?.runningRequestId;
-  }, 'runningRequestId cleared after analysis');
+  // 在真实请求仍挂起时测试夹具的精确匹配，避免空队列让此断言虚假通过。
+  const rejected = await rpc.call('complete', { kind: 'discussion', requestId: wrongId, text: 'wrong id' })
+    .then(() => false, e => e.message.includes('no pending'));
+  assert(rejected, 'fixture must reject an unknown ID even when another request is pending');
+  const persisted = await waitPersisted(data => data.sessions[0]?.discussion?.messages.length === 1, 'pending turn saved');
+  assert(persisted.sessions[0].status === 'idle' && !persisted.sessions[0].runningRequestId
+    && await busyHasCancel() && !(await bodyText()).includes('错误请求 ID'), 'wrong ID must not land or release the pending request', persisted);
+  const doc = await finishTurn(req, limitReply('3 张'));
+  await confirmDocument();
+  await click('.db-empty .btn-primary');
+  const analysis = await waitNewPending('analyze', 0);
+  assert(analysis.requestIdProvided && isUuid(analysis.payload.requestId) && analysis.requestId !== req.requestId
+    && analysis.sessionId === req.sessionId && analysis.stage === 'dbDesign', 'analysis needs a fresh UUID in the same session', analysis);
+  const notes = analysis.payload.context.notes;
+  assert(notes.includes(doc.document) && notes.includes(LIMIT.question) && notes.includes('3 张'),
+    'database analysis must carry the confirmed document and business decision', { notes });
+  await rpc.call('event', { event: {
+    type: 'analysis', stage: 'dbDesign', sessionId: analysis.sessionId, requestId: req.requestId,
+    ok: true, data: dbAdjustedContract(),
+  } });
+  assert(await busyHasCancel() && await evalJs(`!!document.querySelector('.db-skeleton')`), 'a previous ID cannot finish a new analysis');
+  await completeAnalysis(analysis, dbFixtureContract());
+  await waitTerminalReady();
+  await waitPersisted(({ sessions }) => !sessions[0].runningRequestId && sessions[0].stages.dbDesign.data?.tables.length === 3,
+    'analysis result persisted with no outstanding request ID');
   await shot('18-request-id-protocol');
 }
 
 async function testReloadDuringPendingDiscussion(record) {
-  const own = '刷新时保留这份需求草稿';
-  // 提炼画像要四步定稿：预置其余三步。
-  await resetScenario([makeSession(1, '发送中刷新', { guide: { goal: own, flow: '流程R', exceptions: '异常R', nonfunc: '约束R' } })]);
-  await waitEntries('goal', 1);
-  const old = await startContinue('goal');
-  await waitFor(() => busyHasCancel(), 'discussion pending before reload');
+  await resetScenario([makeSession(1, '发送中刷新')]);
+  const saved = await finishTurn(await sendDiscussion('起草优惠券方案'), reply(COUPON_DOC));
+  const text = '补充刷新后的使用规则';
+  const old = await sendDiscussion(text);
   await shot('19-pending-before-reload');
-
-  await rpc.call('reload', {}, 30000);
-  await waitRenderer();
-  await shimConfirm();
-  await waitTerminalReady();
-  assert(!(await busyHasCancel()), 'reload must not restore an ownerless running state');
-  await waitEntries('goal', 1);
-  assert((await entriesDom('goal'))[0].text === own, 'the drafted entry was restored after reload');
-  const beforeRetry = (await getState()).calls.filter((c) => c.channel === 'terminal:inject').length;
-  await click(CONTINUE_BUTTON);
-  await waitFor(async () => (await getState()).calls.filter((c) => c.channel === 'terminal:inject').length > beforeRetry, 'retry reaches terminal after reload');
-  const next = (await pendingRequests('inject')).find((p) => p.requestId !== old.requestId);
-  assert(next, 'reload left the old request occupying the terminal; retry was not accepted', await getState());
-  assert(isUuid(next.requestId) && next.requestId !== old.requestId, 'retry must use a new UUID', next);
+  await reloadRenderer();
+  assert(!await busyHasCancel() && await enabled('discuss-input'), 'reload must not restore an ownerless running state');
+  await waitDocument(saved.document);
+  await assertCanceled(old);
   const state = await getState();
-  const oldEntry = state.pending.find((p) => p.requestId === old.requestId);
-  assert(oldEntry?.done && oldEntry?.cancelled, 'the ownerless request must be canceled, not completed as success', oldEntry);
-  assert(state.calls.some((c) => c.channel === 'terminal:cancel' && c.payload?.sessionId === old.sessionId && c.payload?.requestId === old.requestId), 'recovery must cancel only the exact old request');
-  assert(!state.calls.some((c) => c.channel === 'terminal:stop'), 'renderer reload must not kill the native terminal');
-  assert(state.emitted.filter((e) => e.requestId === old.requestId).every((e) => !e.ok), 'old request unexpectedly completed with success');
+  assert(!state.calls.some(c => c.channel === 'terminal:stop'), 'renderer reload must not kill the native terminal');
+  assert(state.emitted.filter(e => e.requestId === old.requestId).every(e => !e.ok), 'old request unexpectedly completed with success');
+  await assertInterruptedDiscussion();
+  await click(byId('discuss-retry'));
+  const next = await waitDiscussionRequest(text);
+  assert(isUuid(next.requestId) && next.requestId !== old.requestId && next.sessionId === old.sessionId,
+    'retry must reuse the same terminal with a new request UUID', next);
   await rpc.call('event', { event: {
     type: 'discussion', sessionId: old.sessionId, requestId: old.requestId,
-    ok: true, text: json({ entries: ['刷新前请求的迟到条目不应显示'] }),
+    ok: true, text: json(reply('# 刷新前的迟到文档', '刷新前的迟到消息。')),
   } });
-  assert(await busyHasCancel(), 'late old reply must not release the retry');
-  assert(!(await bodyText()).includes('刷新前请求的迟到条目不应显示'), 'late old reply contaminated the draft');
-  await completeDiscussion(next, json({ entries: ['刷新后续写成功的一条'], summary: '刷新后' }));
-  await waitEntries('goal', 2);
-  const final = await waitDraft((d) => d.goal.entries.length === 2, 'retry result persisted');
-  assert(final.sessions[0].draft.goal.entries[1].parts[0].text === '刷新后续写成功的一条', 'only the new request lands', final.sessions[0].draft.goal);
-  record.notes.push(`old request ${old.requestId} canceled; new request ${next.requestId} accepted and completed; same PTY reused`);
+  assert(await busyHasCancel() && !(await bodyText()).includes('刷新前的迟到'), 'late old reply must not release or contaminate the retry');
+  const final = await finishTurn(next, limitReply('3 张'));
+  assert(final.version === saved.version + 1 && final.history[0].document === saved.document && !json(final).includes('刷新前的迟到')
+    && final.messages.length === saved.messages.length + 2 && !final.retry,
+    'only the new reply may advance the restored document', final);
+  record.notes.push(`old request ${old.requestId} canceled, new request ${next.requestId} completed on the same PTY`);
   await shot('20-reloaded-discussion-retry');
 }
 
-/* ------------------------------------------------------------------ */
-/* Main                                                                */
-/* ------------------------------------------------------------------ */
-/* ---------------- v1.2：第二个 Tab「数据库表设计」（dbDesign） ---------------- */
+/* ---------------- 数据库表设计（dbDesign） ---------------- */
 function dbField(name, type, comment, extra = {}) {
   return { name, type, nullable: true, default: '', pk: false, autoIncrement: false, unique: false, comment: comment || '', ...extra };
 }
@@ -2263,6 +2131,16 @@ function dbFixtureContract() {
     dialect: 'mysql',
     summary: '下单叠加优惠券 · 库表设计',
     openQuestions: ['优惠券是否允许跨订单累加'],
+    openQuestionOptions: [
+      {
+        question: '优惠券是否允许跨订单累加',
+        why: '影响优惠核销与分摊明细表设计',
+        options: [
+          { label: '不允许跨订单累加', desc: '单笔订单独立核销，模型简单', suggested: true },
+          { label: '允许跨订单累加', desc: '需引入核销分摊流水表', suggested: false },
+        ],
+      },
+    ],
     tables: [
       t('t_sku', '商品 SKU', 'existing', [
         dbField('id', 'BIGINT', '主键', { pk: true, autoIncrement: true, nullable: false }),
@@ -2288,7 +2166,11 @@ function dbFixtureContract() {
 }
 function dbAdjustedContract() {
   const c = dbFixtureContract();
-  c.tables.find((x) => x.id === 't_order').fields.push(dbField('refund_status', 'TINYINT', '退款状态 0-无 1-申请中 2-已退款', { default: '0' }));
+  const order = c.tables.find((x) => x.id === 't_order');
+  const coupon = order.fields.find((f) => f.name === 'coupon_count');
+  coupon.comment = '已用优惠券数量';
+  coupon.default = '1';
+  order.fields.push(dbField('refund_status', 'TINYINT', '退款状态 0-无 1-申请中 2-已退款', { default: '0' }));
   c.tables.push({ id: 't_refund', name: 't_refund', comment: '退款单', purpose: '退款单', status: 'new', indexes: [], fields: [
     dbField('id', 'BIGINT', '主键', { pk: true, autoIncrement: true, nullable: false }),
     dbField('order_id', 'BIGINT', '订单 ID（引用 t_order.id）', { nullable: false }),
@@ -2300,19 +2182,15 @@ function dbAdjustedContract() {
 async function testDbDesignTab() {
   await resetScenario([makeSession(1, '下单叠加优惠券')]);
 
-  // 0. 门禁：讨论未完成时第二步锁定（🔒 置灰）不可点（原生 disabled 会吞掉点击）
-  const locked = await evalJs(`(() => { const b = [...document.querySelectorAll('.wf-step')][1]; return { disabled: b.disabled, cls: b.className, title: b.title, num: b.querySelector('.wf-num').textContent.trim() }; })()`);
-  assert(locked.disabled && /locked/.test(locked.cls), 'dbDesign step is locked before the discussion completes', locked);
-  const clickInfo = await click('.wf-step', { text: '数据库表设计' });
-  await sleep(200);
-  assert(await evalJs(`!!document.querySelector('.dr')`), 'locked step must not leave the discussion tab');
-  assert(!clickInfo.hit || true, 'native disabled swallows the click; store-level guard is covered by unit tests');
-
-  // 1. 阶段流程条出现第二步；补齐讨论后解锁，空状态，头部主按钮引导生成
-  const guideAnswers = { goal: '下单可用券', flow: '下单选券', exceptions: '无券不可用', nonfunc: '响应 1s 内' };
-  await resetScenario([makeSession(1, '下单叠加优惠券', { guide: guideAnswers })]);  await waitFor(() => evalJs(`!document.querySelectorAll('.wf-step')[1].disabled`), 'dbDesign step unlocks once the discussion is complete');
+  // 先实际点击锁定的 Tab，再通过讨论和文档确认进入。旧需求另有独立迁移用例。
+  const locked = await evalJs(`(() => { const b = document.querySelectorAll('.wf-step')[1]; return { disabled: b.disabled, cls: b.className, title: b.title }; })()`);
+  assert(locked.disabled && /locked/.test(locked.cls) && locked.title.includes('确认需求文档'),
+    'database design must explain the document confirmation prerequisite', locked);
   await click('.wf-step', { text: '数据库表设计' });
-  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-empty')`), 'dbDesign empty state');
+  assert(await visible('discussion') && !await evalJs(`!!document.querySelector('.tab-db')`), 'locked tab must not leave the discussion');
+  const doc = await finishTurn(await sendDiscussion('每笔订单最多使用 3 张券'), limitReply('3 张'));
+  await confirmDocument();
+  await openEmptyDbDesign();
   const steps = await evalJs(`[...document.querySelectorAll('.wf-step .wf-label')].map((n) => n.textContent.trim())`);
   assert(steps.length === 2 && steps[1] === '数据库表设计', 'stepper should list the dbDesign tab', { steps });
   const primary = String(await evalJs(`(document.querySelector('.detail-header .btn-primary') || {}).textContent || ''`)).trim();
@@ -2322,28 +2200,49 @@ async function testDbDesignTab() {
   // 2. 生成：只读分析请求携带目标方言；骨架屏可见；结果落地后 ER / 关联 / DDL 同步渲染
   await click('.db-empty .btn-primary');
   const req = await waitNewPending('analyze', 0);
-  assert(req.stage === 'dbDesign', 'generation should send a dbDesign analysis request', { req });
+  assert(req.stage === 'dbDesign' && req.payload.context.notes.includes(doc.document), 'generation must use the confirmed document', { req });
   assert(req.payload?.context?.dbDialect === 'mysql' && req.payload?.context?.dbAdjust === undefined, 'first generation must not carry an adjust payload', { context: req.payload?.context });
   await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-skeleton')`), 'generation skeleton');
   await completeAnalysis(req, dbFixtureContract());
   await waitFor(() => evalJs(`document.querySelectorAll('.tab-db .db-canvas-body svg .er-node').length === 3`), 'ER graph renders 3 tables');
   const relRows = await evalJs(`document.querySelectorAll('.db-relations tbody tr[data-rel]').length`);
   assert(relRows === 3, 'relations table should list 3 relations', { relRows });
+  const oqCheck = await evalJs(`(() => {
+    const oq = document.querySelector('.db-open-questions');
+    const wb = document.querySelector('.db-workbench');
+    return {
+      insideRelations: !!document.querySelector('.db-relations .db-open-questions'),
+      beforeWorkbench: !!(oq && wb && (oq.compareDocumentPosition(wb) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      standaloneItems: Array.from(document.querySelectorAll('.db-open-questions .db-open-questions-list li')).map((li) => li.querySelector('.db-oq-text')?.textContent?.trim() || ''),
+      optionCount: document.querySelectorAll('.db-open-questions [data-testid="db-oq-option"]').length,
+      hasSuggested: !!document.querySelector('.db-open-questions .db-oq-badge'),
+    };
+  })()`);
+  assert(
+    !oqCheck.insideRelations
+      && oqCheck.beforeWorkbench
+      && oqCheck.standaloneItems.length === 1
+      && oqCheck.standaloneItems[0] === '优惠券是否允许跨订单累加'
+      && oqCheck.optionCount === 2
+      && oqCheck.hasSuggested,
+    'open questions should render at the top before workbench with multi-options and recommended badge',
+    oqCheck,
+  );
   const ddlText = String(await evalJs(`document.querySelector('.db-ddl-body')?.textContent || ''`));
   assert(ddlText.includes('CREATE TABLE `t_order`') && !ddlText.includes('FOREIGN KEY'), 'DDL should be MySQL without physical foreign keys', { ddlText: ddlText.slice(0, 200) });
   await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.data?.tables?.length === 3, 'dbDesign contract persisted');
   const stepNums = await evalJs(`[...document.querySelectorAll('.wf-step .wf-num')].map((n) => n.textContent.trim())`);
-  assert(stepNums[0] === '✓', 'discussion step is done (5 answers) once the design exists', { stepNums });
+  assert(stepNums[0] === '✓', 'confirmed discussion should be marked as done', { stepNums });
   await shot('17-db-design-result');
 
   // 3. 表清单选择 → 表详情；编辑模式可进可退
-  await click('.db-item', { text: 't_order' });
+  await click('.db-item[title^="t_order ·"]');
   await waitFor(() => evalJs(`(document.querySelector('.db-detail .db-detail-name')?.textContent || '').includes('t_order')`), 'table detail follows list selection');
   const fieldRows = await evalJs(`document.querySelectorAll('.db-detail .db-grid tbody tr').length`);
   assert(fieldRows === 3, 't_order detail should list 3 fields', { fieldRows });
-  await click('.edit-toggle');
+  await click('.edit-toggle button');
   await waitFor(() => evalJs(`document.querySelectorAll('.db-detail .db-grid input.cell').length >= 3`), 'edit mode renders inputs');
-  await click('.edit-toggle');
+  await click('.edit-toggle button');
   await waitFor(() => evalJs(`document.querySelectorAll('.db-detail .db-grid input.cell').length === 0`), 'edit mode exits without changes');
 
   // 3b. 全屏查看：画布切为固定浮层铺满窗口；Esc 退出后回到嵌入状态
@@ -2365,12 +2264,153 @@ async function testDbDesignTab() {
   await completeAnalysis(req2, dbAdjustedContract());
   await waitFor(() => evalJs(`!!document.querySelector('.change-card')`), 'change summary card appears');
   const changeText = String(await evalJs(`document.querySelector('.change-card')?.innerText || ''`));
-  assert(changeText.includes('新增 1 表') && changeText.includes('t_refund') && changeText.includes('refund_status'), 'change summary lists the new table and field', { changeText });
+  assert(changeText.includes('新增 1 表') && changeText.includes('t_refund') && changeText.includes('refund_status') && changeText.includes('coupon_count'),
+    'change summary lists the new table, added field and modified field', { changeText });
   await waitFor(() => evalJs(`document.querySelectorAll('.tab-db .db-canvas-body svg .er-node').length === 4`), 'ER graph renders the new table');
+  const anchorCheck = await evalJs(`(() => {
+    const parseTranslate = (s) => {
+      const m = String(s || '').match(/translate\\(\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*\\)/);
+      return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
+    };
+    const rowCenterY = (tableId, field) => {
+      const node = document.querySelector('.er-node[data-id="' + tableId + '"]');
+      const tr = parseTranslate(node?.getAttribute('transform'));
+      const idx = Array.from(node?.querySelectorAll('.er-field-row[data-field]') || []).findIndex(r => r.getAttribute('data-field') === field);
+      if (!tr || idx < 0) return null;
+      return tr.y + 26 + idx * 17 + 8.5;
+    };
+    const check = (relId, fromT, fromF, toT, toF) => {
+      const el = document.querySelector('.er-edge[data-rel="' + relId + '"]');
+      const sy = Number(el?.getAttribute('data-sy'));
+      const ty = Number(el?.getAttribute('data-ty'));
+      const fy = rowCenterY(fromT, fromF);
+      const py = rowCenterY(toT, toF);
+      return {
+        relId,
+        fromMatch: el?.getAttribute('data-from-field') === fromF && fy != null && Math.abs(sy - fy) <= 4,
+        toMatch: el?.getAttribute('data-to-field') === toF && py != null && Math.abs(ty - py) <= 4,
+        hasPort: !!el?.querySelector('.er-port'),
+        sy, fy, ty, py,
+      };
+    };
+    const markerUnits = document.querySelector('#erArrow')?.getAttribute('markerUnits');
+    return {
+      markerUnits,
+      items: [
+        check('rel_order_item_order', 't_order_item', 'order_id', 't_order', 'id'),
+        check('rel_order_item_sku', 't_order_item', 'sku_id', 't_sku', 'id'),
+        check('rel_refund_order', 't_refund', 'order_id', 't_order', 'id'),
+      ],
+    };
+  })()`);
+  assert(
+    anchorCheck.markerUnits === 'userSpaceOnUse'
+      && anchorCheck.items.every((x) => x.fromMatch && x.toMatch && x.hasPort),
+    'direct ER arrows must anchor precisely to their source and target field rows with port dots',
+    anchorCheck,
+  );
+  const erChanges = await evalJs(`(() => {
+    const read = (tableId) => Array.from(document.querySelectorAll('.er-node[data-id="' + tableId + '"] .er-field-row[data-change]'))
+      .map((el) => ({ name: el.getAttribute('data-field'), change: el.getAttribute('data-change') }));
+    return { order: read('t_order'), refund: read('t_refund') };
+  })()`);
+  assert(
+    erChanges.order.some((x) => x.name === 'coupon_count' && x.change === 'mod')
+      && erChanges.order.some((x) => x.name === 'refund_status' && x.change === 'add')
+      && erChanges.refund.length === 0,
+    'ER graph highlights changed fields on t_order without tinting every row on new table t_refund',
+    erChanges,
+  );
   await shot('17-db-design-adjusted');
+  await evalJs(`(() => { const btn = Array.from(document.querySelectorAll('.db-item')).find(el => el.querySelector('.db-item-name')?.textContent?.trim() === 't_order'); if (!btn) throw new Error('t_order item missing'); btn.click(); })()`);
+  await waitFor(() => evalJs(`(document.querySelector('.db-detail-name')?.textContent || '').match(/\\bt_order\\b/)`), 't_order detail selected');
+  const detailCheck = await evalJs(`(() => {
+    const bar = document.querySelector('.db-field-changes-bar')?.innerText || '';
+    const modRow = !!document.querySelector('.db-detail tr[data-field="coupon_count"].row-mod');
+    const addRow = !!document.querySelector('.db-detail tr[data-field="refund_status"].row-new');
+    const readOnlyMoveBtns = document.querySelectorAll('.db-detail [data-testid="field-move-up"], .db-detail [data-testid="field-move-down"]').length;
+    return { bar, modRow, addRow, readOnlyMoveBtns };
+  })()`);
+  assert(
+    detailCheck.bar.includes('refund_status')
+      && detailCheck.bar.includes('coupon_count')
+      && detailCheck.modRow
+      && detailCheck.addRow
+      && detailCheck.readOnlyMoveBtns === 0,
+    'table detail displays colored changed field chips/rows without read-only reorder buttons',
+    detailCheck,
+  );
+  await evalJs(`document.querySelector('.db-detail')?.scrollIntoView({ block: 'center' })`);
+  await sleep(150);
+  await shot('17-db-design-detail-changes');
+
+  // 直接在 ER 画布中拖拽 t_order.refund_status 到 order_no 上方，核对 ER / 明细表 / DDL 同步
+  await evalJs(`document.querySelector('.db-canvas-body')?.scrollIntoView({ block: 'center' })`);
+  await sleep(150);
+  const nodeBeforeDrag = await evalJs(`document.querySelector('.er-node[data-id="t_order"]')?.getAttribute('transform') || ''`);
+  const dragDelta = await evalJs(`(() => {
+    const src = document.querySelector('.er-node[data-id="t_order"] .er-field-row[data-field="refund_status"]').getBoundingClientRect();
+    const dst = document.querySelector('.er-node[data-id="t_order"] .er-field-row[data-field="order_no"]').getBoundingClientRect();
+    return { dy: Math.round((dst.top + dst.height / 2) - (src.top + src.height / 2)) };
+  })()`);
+  await rpc.call('drag', {
+    selector: '.er-node[data-id="t_order"] .er-field-row[data-field="refund_status"]',
+    dx: 0,
+    dy: dragDelta.dy,
+    steps: 8,
+  });
+  const expectedOrder = 'id,refund_status,order_no,coupon_count';
+  await waitFor(() => evalJs(`Array.from(document.querySelectorAll('.db-detail tbody tr[data-field]')).map(r => r.getAttribute('data-field')).join(',') === '${expectedOrder}'`), 'detail field order updated');
+  const nodeAfterFieldDrag = await evalJs(`document.querySelector('.er-node[data-id="t_order"]')?.getAttribute('transform') || ''`);
+  assert(nodeAfterFieldDrag === nodeBeforeDrag, 'dragging a field row must not move the table card', { nodeBeforeDrag, nodeAfterFieldDrag });
+
+  const syncedOrders = await evalJs(`(() => {
+    const tableOrder = Array.from(document.querySelectorAll('.db-detail tbody tr[data-field]')).map(r => r.getAttribute('data-field')).join(',');
+    const erOrder = Array.from(document.querySelectorAll('.er-node[data-id="t_order"] .er-field-row[data-field]')).map(r => r.getAttribute('data-field')).join(',');
+    const ddl = document.querySelector('.db-ddl-body')?.textContent || '';
+    const m = ddl.match(/CREATE TABLE \`t_order\` \\(([\\s\\S]*?)\\n\\)/);
+    const ddlOrder = m ? [...m[1].matchAll(/^\\s*\`([a-zA-Z0-9_]+)\`/gm)].map(x => x[1]).join(',') : '';
+    return { tableOrder, erOrder, ddlOrder };
+  })()`);
+  assert(
+    syncedOrders.tableOrder === expectedOrder
+      && syncedOrders.erOrder === expectedOrder
+      && syncedOrders.ddlOrder === expectedOrder,
+    'reordering fields updates table detail, ER card and DDL column order together',
+    syncedOrders,
+  );
+  await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.data?.tables?.find((t) => t.id === 't_order')?.fields?.map((f) => f.name).join(',') === expectedOrder, 'reordered field sequence persisted');
+
+  // 验证拖动表头仍可移动整张表卡片，且不影响字段顺序
+  await rpc.call('drag', { selector: '.er-node[data-id="t_order"] .er-head', dx: 24, dy: 12, steps: 6 });
+  const nodeAfterHeadDrag = await evalJs(`document.querySelector('.er-node[data-id="t_order"]')?.getAttribute('transform') || ''`);
+  assert(nodeAfterHeadDrag !== nodeBeforeDrag, 'dragging the table header still moves the table node', { nodeBeforeDrag, nodeAfterHeadDrag });
+  const orderAfterHeadDrag = await evalJs(`Array.from(document.querySelectorAll('.er-node[data-id="t_order"] .er-field-row[data-field]')).map(r => r.getAttribute('data-field')).join(',')`);
+  assert(orderAfterHeadDrag === expectedOrder, 'moving the table keeps field order intact', { orderAfterHeadDrag });
+  await evalJs(`document.querySelector('.db-canvas')?.scrollIntoView({ block: 'center' })`);
+  await sleep(150);
+  await shot('17-db-design-er-changes');
+  await evalJs(`document.documentElement.dataset.theme = 'dark'`);
+  await sleep(200);
+  await shot('17-db-design-er-dark');
+  await evalJs(`document.querySelector('.db-detail')?.scrollIntoView({ block: 'center' })`);
+  await sleep(200);
+  await shot('17-db-design-detail-dark');
+  await evalJs(`document.documentElement.dataset.theme = 'light'`);
 
   // 5. 方言切换即时反映到 DDL；确认后停留在本 Tab 并提示下一阶段未开放
-  await evalJs(`(() => { const s = document.querySelector('.db-dialect-wrap select'); s.value = 'postgresql'; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()`);
+  await click('[data-testid="db-sort-select"]');
+  await waitFor(() => evalJs(`document.querySelectorAll('.app-select-menu .app-select-option').length === 3`), 'custom sort dropdown opens');
+  await shot('17-db-design-dropdown-light');
+  await evalJs(`document.documentElement.dataset.theme = 'dark'`);
+  await sleep(160);
+  await shot('17-db-design-dropdown-dark');
+  await evalJs(`document.documentElement.dataset.theme = 'light'`);
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector('.app-select-menu')`), 'Escape closes custom dropdown');
+  await click('[data-testid="db-dialect-select"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.app-select-menu .app-select-option[data-value="postgresql"]')`), 'dialect dropdown opens');
+  await click('.app-select-menu .app-select-option[data-value="postgresql"]');
   await waitFor(() => evalJs(`(document.querySelector('.db-dialect-badge')?.textContent || '').includes('PostgreSQL')`), 'dialect badge follows the switch');
   await waitFor(() => evalJs(`(document.querySelector('.db-ddl-body')?.textContent || '').includes('CREATE TABLE "t_order"')`), 'DDL regenerates for PostgreSQL');
   await click('.gate-actions .btn-primary');
@@ -2381,45 +2421,125 @@ async function testDbDesignTab() {
 
   // 6. 返回讨论不丢失设计；再次进入直接看到结果
   await click('.gate-actions .btn-ghost', { text: '返回讨论' });
-  await waitFor(() => evalJs(`!!document.querySelector('.dr')`), 'back on the discussion tab');
+  await waitVisible('discussion');
+  await waitDocument(doc.document);
   await click('.wf-step', { text: '数据库表设计' });
   await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-result')`), 'returning to the tab shows the existing design');
   await shot('17-db-design-final');
+
+  // 7. 刷新渲染进程后，变更着色与字段排序都必须保留
+  await reloadRenderer();
+  await waitFor(() => evalJs(`!!document.querySelector('.tab-db .db-result')`), 'dbDesign tab restored after reload');
+  await evalJs(`(() => { const btn = Array.from(document.querySelectorAll('.db-item')).find(el => el.querySelector('.db-item-name')?.textContent?.trim() === 't_order'); if (!btn) throw new Error('t_order item missing after reload'); btn.click(); })()`);
+  await waitFor(() => evalJs(`(document.querySelector('.db-detail-name')?.textContent || '').match(/\\bt_order\\b/)`), 't_order detail selected after reload');
+  const afterReload = await evalJs(`(() => {
+    const tableOrder = Array.from(document.querySelectorAll('.db-detail tbody tr[data-field]')).map(r => r.getAttribute('data-field')).join(',');
+    const erOrder = Array.from(document.querySelectorAll('.er-node[data-id="t_order"] .er-field-row[data-field]')).map(r => r.getAttribute('data-field')).join(',');
+    const modRow = !!document.querySelector('.db-detail tr[data-field="coupon_count"].row-mod');
+    const addRow = !!document.querySelector('.db-detail tr[data-field="refund_status"].row-new');
+    const erMod = !!document.querySelector('.er-node[data-id="t_order"] .er-field-row[data-field="coupon_count"][data-change="mod"]');
+    const erAdd = !!document.querySelector('.er-node[data-id="t_order"] .er-field-row[data-field="refund_status"][data-change="add"]');
+    return { tableOrder, erOrder, modRow, addRow, erMod, erAdd };
+  })()`);
+  assert(
+    afterReload.tableOrder === expectedOrder
+      && afterReload.erOrder === expectedOrder
+      && afterReload.modRow
+      && afterReload.addRow
+      && afterReload.erMod
+      && afterReload.erAdd,
+    'reloading keeps both field ordering and colored field change highlights',
+    afterReload,
+  );
+
   // 滚动到底部：表详情 / 关联列表 / DDL 预览（供人工核对）
   await evalJs(`(() => { const el = document.querySelector('.tab-db'); el.scrollTo(0, el.scrollHeight); return el.scrollTop; })()`);
   await sleep(300);
   await shot('17-db-design-bottom');
+
+  // 8. 待决问题交互：采纳推荐项 → 填入调整框 → 一键应用到调整设计（并验证暗色主题渲染）
+  await evalJs(`document.querySelector('.db-open-questions')?.scrollIntoView({ block: 'center' })`);
+  await sleep(150);
+  await click('[data-testid="db-oq-adopt-suggested"]');
+  await waitFor(() => evalJs(`document.querySelector('.db-open-questions [data-testid="db-oq-option"][aria-pressed="true"]')?.innerText?.includes('不允许跨订单累加')`), 'recommended option selected');
+  await shot('17-db-design-open-questions');
+  await evalJs(`document.documentElement.dataset.theme = 'dark'`);
+  await sleep(200);
+  await shot('17-db-design-open-questions-dark');
+  await evalJs(`document.documentElement.dataset.theme = 'light'`);
+  await click('[data-testid="db-oq-fill"]');
+  const filledAdjust = String(await evalJs(`document.querySelector('.db-adjust-input')?.value || ''`));
+  assert(filledAdjust.includes('优惠券是否允许跨订单累加') && filledAdjust.includes('不允许跨订单累加'),
+    'fill button copies summarized decisions into adjust input', { filledAdjust });
+  await evalJs(`document.querySelector('.db-open-questions')?.scrollIntoView({ block: 'center' })`);
+  await click('[data-testid="db-oq-apply"]');
+  const req3 = await waitNewPending('analyze', 0);
+  assert(req3.stage === 'dbDesign' && req3.payload?.context?.dbAdjust?.includes('不允许跨订单累加'),
+    'apply button submits summarized open question decisions to adjustDbDesign', { context: req3.payload?.context });
+  const resolvedContract = dbAdjustedContract();
+  resolvedContract.openQuestions = [];
+  resolvedContract.openQuestionOptions = [];
+  await completeAnalysis(req3, resolvedContract);
+  await waitFor(() => evalJs(`!document.querySelector('.db-open-questions')`), 'resolved open questions card disappears');
+
+  // 9. 旧版纯字符串待决问题（无 openQuestionOptions）自动提取可点选 A/B 按钮，且保留「让 AI 补充选项」
+  await evalJs(`(() => { const i = document.querySelector('.db-adjust-input'); i.value = '恢复旧版待决问题'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.value; })()`);
+  await click('.db-adjust .btn-primary');
+  const req4 = await waitNewPending('analyze', 0);
+  const legacyContract = dbAdjustedContract();
+  legacyContract.openQuestions = ['迁移完成后是否将 sys_user.dept_id 收紧为 NOT NULL（MySQL 需先回填历史数据），还是长期保持可空？'];
+  delete legacyContract.openQuestionOptions;
+  await completeAnalysis(req4, legacyContract);
+  await waitFor(() => evalJs(`document.querySelectorAll('.db-open-questions [data-testid="db-oq-option"]').length === 2`), 'legacy string question renders derived A/B buttons');
+  const legacyCheck = await evalJs(`(() => ({
+    labels: Array.from(document.querySelectorAll('.db-open-questions [data-testid="db-oq-option"]')).map(el => el.querySelector('.db-oq-option-label span')?.textContent?.trim()),
+    hasBadge: !!document.querySelector('.db-open-questions .db-oq-badge'),
+    hasAiFillBtn: !!document.querySelector('[data-testid="db-oq-generate-options"]'),
+  }))()`);
+  assert(
+    legacyCheck.labels[0] === '将 sys_user.dept_id 收紧为 NOT NULL'
+      && legacyCheck.labels[1] === '长期保持可空'
+      && !legacyCheck.hasBadge
+      && legacyCheck.hasAiFillBtn,
+    'legacy question derives clean A/B buttons without fake recommended badge and keeps AI fill button',
+    legacyCheck,
+  );
+  await evalJs(`document.querySelector('.db-open-questions')?.scrollIntoView({ block: 'center' })`);
+  await sleep(150);
+  await shot('17-db-design-open-questions-legacy');
 }
 
 const tests = [
   ['01-boot-terminal-and-layout', testBootTerminalAndLayout],
   ['02-requirement-crud', testRequirementCrud],
-  ['03-draft-progress-label', testDraftProgressLabel],
-  ['04-out-of-order-step', testOutOfOrderStep],
-  ['05-empty-step-stays', testEmptyStepStays],
-  ['05-empty-step-hint', testEmptyStepHint],
-  ['05-empty-step-ai-draft', testEmptyStepAiDraft],
-  ['05-slot-popover', testSlotPopover],
-  ['05-rewrite-accept-reject', testRewriteAcceptReject],
-  ['05-continue-dedupes', testContinueDedupes],
-  ['05-own-entries', testOwnEntries],
-  ['05-pending-filter', testPendingFilter],
-  ['05-draft-error-retry', testDraftErrorRetry],
+  ['03-discussion-progress-label', testDiscussionProgress],
+  ['04-discussion-context', testDiscussionContext],
+  ['05-discussion-blocked', testDiscussionBlocked],
+  ['05-discussion-scenario', testDiscussionScenario],
+  ['05-discussion-seed', testDiscussionSeed],
+  ['05-business-flow', testDiscussionFlow],
+  ['05-decision-option', testDecisionOption],
+  ['05-decision-conflict-loop', testDecisionConflictLoop],
+  ['05-document-history-restore', testDocumentHistory],
+  ['05-decision-dedupe-custom', testDecisionDeduplication],
+  ['05-document-edit', testDocumentEdit],
+  ['05-decision-defer', testDecisionDefer],
+  ['05-discussion-error-retry', testDiscussionErrorRetry],
   ['05-gate-coverage', testGateCoverage],
-  ['05-draft-dark-narrow-long', testDraftDarkNarrowLong],
-  ['06-final-step-discussion-and-digest', testFinalStepAndDigest],
+  ['05-discussion-dark-narrow-long', testDiscussionDarkNarrowLong],
+  ['06-legacy-discussion-migration', testLegacyDiscussionMigration],
   ['07-duplicate-click-busy-cancel', testDuplicateClickBusyCancel],
   ['07-workflow-running-motion', testWorkflowRunningMotion],
   ['08-stale-cross-session-discussion', testStaleCrossSessionDiscussion],
   ['09-stale-cross-session-analysis', testStaleCrossSessionAnalysis],
-  ['10-digest-empty-arrays-clear', testDigestEmptyArraysClear],
+  ['10-discussion-reset', testResetDiscussion],
   ['11-theme-gradient', testThemeGradient],
   ['11-titlebar-theme-motion', testTitlebarThemeMotion],
   ['11-titlebar-window-controls', testWindowControls],
   ['11-terminal-drawer-motion', testTerminalDrawerMotion],
   ['11-drawer-drag-collapse-resize', testDrawerDragCollapseResize],
   ['12-sidebar-physical-collapse', testSidebarPhysicalCollapse],
-  ['13-persistence-reload-drafts', testPersistenceReloadDrafts],
+  ['13-persistence-reload-discussion', testPersistenceReloadDiscussion],
   ['14-keyboard-navigation', testKeyboardNavigation],
   ['15-requestid-protocol', testRequestIdProtocol],
   ['16-reload-during-pending-discussion', testReloadDuringPendingDiscussion],

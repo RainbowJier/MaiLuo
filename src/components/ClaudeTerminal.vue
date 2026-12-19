@@ -2,7 +2,7 @@
   <div class="ct-wrap" @click="focusTerminal">
     <div ref="hostEl" class="ct-host"></div>
     <div v-if="error" class="ct-banner" role="alert">{{ error }}</div>
-    <div v-else-if="starting" class="ct-overlay"><span>正在启动 Claude Code…</span></div>
+    <div v-else-if="starting" class="ct-overlay"><span>正在启动 pi…</span></div>
     <div v-else-if="ended && !alive" class="ct-overlay">
       <span>会话已结束</span>
       <button @click.stop="restart">重新打开</button>
@@ -52,7 +52,7 @@ async function start(s = session()) {
     });
     if (seq !== startSeq || !term) return;   // 期间又切了会话或已卸载：以最新一次为准
     if (!result?.ok) {
-      error.value = result?.error || '无法启动原生 Claude Code 终端';
+      error.value = result?.error || '无法启动原生 pi 终端';
       setTerminalState({ alive: false, error: error.value });
       return;
     }
@@ -64,7 +64,7 @@ async function start(s = session()) {
     if (result.restarted === false) setTerminalState({ alive: true, error: '' });
   } catch (e) {
     if (seq !== startSeq || !term) return;
-    error.value = e?.message || '无法重新连接原生 Claude Code 终端';
+    error.value = e?.message || '无法重新连接原生 pi 终端';
     setTerminalState({ alive: false, error: error.value });
   } finally {
     if (seq === startSeq) starting.value = false;
@@ -108,11 +108,11 @@ onMounted(() => {
     convertEol: false, cursorBlink: true, scrollback: 5000, fontSize: 12, lineHeight: 1.15,
     fontFamily: "'Cascadia Code', Consolas, 'Courier New', monospace",
     theme: {
-      background: '#26251f', foreground: '#e8e4d9', cursor: '#d97757', cursorAccent: '#26251f',
-      selectionBackground: '#d9775766', black: '#26251f', red: '#c96a5a', green: '#7d9b76',
-      yellow: '#d9bd83', blue: '#7f93b3', magenta: '#b08bb3', cyan: '#6fa3a8', white: '#e8e4d9',
-      scrollbarSliderBackground: '#4a463daa', scrollbarSliderHoverBackground: '#57534acc',
-      scrollbarSliderActiveBackground: '#615c50dd'
+      background: '#11100f', foreground: '#e8e4db', cursor: '#d98a6d', cursorAccent: '#11100f',
+      selectionBackground: '#d98a6d55', black: '#11100f', red: '#cf756d', green: '#8ea992',
+      yellow: '#d8ae61', blue: '#99a9be', magenta: '#b19bb0', cyan: '#7da5a4', white: '#e8e4db',
+      scrollbarSliderBackground: '#4b443dcc', scrollbarSliderHoverBackground: '#5b5149cc',
+      scrollbarSliderActiveBackground: '#6a5d53dd'
     }
   });
   fit = new FitAddon();
@@ -161,13 +161,13 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.ct-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; background: #26251f; }
+.ct-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; background: #11100f; }
 .ct-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 /* xterm.css 给视口硬编码了纯黑底色；主题内联色未生效时四周就会露黑边，这里按终端主题钉死 */
-.ct-wrap :deep(.xterm) { padding: 0; background: #26251f; }
-.ct-wrap :deep(.xterm-viewport) { background-color: #26251f !important; scrollbar-color: #4a463daa transparent; }
-.ct-banner { position: absolute; inset: auto 10px 10px 10px; padding: 8px 10px; color: #f29d84; background: #3a2a24; border: 1px solid #6b4a3f; border-radius: 7px; font-size: 12px; }
-.ct-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; background: rgba(38, 37, 31, 0.82); color: #aaa69b; font-size: 12px; }
-.ct-overlay button { padding: 6px 14px; border: 1px solid #777064; border-radius: 6px; background: #393630; color: #eee; cursor: pointer; }
-.ct-overlay button:hover { background: #d97757; border-color: #d97757; color: #fff; }
+.ct-wrap :deep(.xterm) { padding: 0; background: #11100f; }
+.ct-wrap :deep(.xterm-viewport) { background-color: #11100f !important; scrollbar-color: #4b443dcc transparent; }
+.ct-banner { position: absolute; inset: auto 10px 10px 10px; padding: 8px 10px; color: #f0a184; background: #352522; border: 1px solid #67463d; border-radius: 7px; font-size: 12px; }
+.ct-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; background: rgba(17, 16, 15, 0.86); color: #aaa095; font-size: 12px; }
+.ct-overlay button { padding: 6px 14px; border: 1px solid #75665c; border-radius: 6px; background: #332d28; color: #f1ece5; cursor: pointer; }
+.ct-overlay button:hover { background: #d98a6d; border-color: #d98a6d; color: #fff; }
 </style>

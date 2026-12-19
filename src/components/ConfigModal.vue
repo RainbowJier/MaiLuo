@@ -40,7 +40,7 @@
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <circle cx="8" cy="8" r="6.2"/><path d="M8 7.5v3.5M8 5.2v.6"/>
           </svg>
-          <span>终端面板运行的是本机 Claude Code 原生界面（斜杠命令、/model、快捷键全部原生可用），以最高权限直跑不逐项确认。每个需求工作流固定一份独立会话。使用本机 Claude Code 登录状态{{ S.claudeOk ? '' : '；⚠ 未检测到 claude CLI，请先安装' }}。</span>
+          <span>每个需求使用独立的 Pi 会话。用 /login 登录，/model 选择模型。原生终端中的工具可以直接读写文件和执行命令，请只打开可信项目。{{ S.claudeOk ? '' : '未检测到 Pi，请安装 @earendil-works/pi-coding-agent 并重启。' }}</span>
         </div>
       </div>
       <div class="modal-footer">

@@ -1,29 +1,31 @@
 /* ============ MaiLuo workbench theme ============ */
 :root {
   color-scheme: light;
-  --bg-main: #FAF9F5;
-  --bg-sidebar: #F2EFE7;
+  /* Claude-inspired light canvas. Keep the surface neutral white and use
+     restrained gray layers for separation instead of a warm beige wash. */
+  --bg-main: #F7F7F5;
+  --bg-sidebar: #F1F1EF;
   --bg-card: #FFFFFF;
-  --bg-hover: #ECE9DF;
-  --text-primary: #1F1E1D;
-  --text-secondary: #85837D;
-  --border: #E8E4D8;
-  --accent: #D97757;
-  --accent-dark: #C15F3C;
-  --accent-soft: rgba(217, 119, 87, 0.14);
-  --brand: #D97757;
-  --green: #5F7D58;
-  --green-soft: rgba(95, 125, 88, 0.16);
-  --blue: #5A6E8C;
-  --blue-soft: rgba(90, 110, 140, 0.14);
-  --amber: #B08034;
-  --amber-soft: rgba(176, 128, 52, 0.16);
-  --red: #B54A35;
-  --red-soft: rgba(181, 74, 53, 0.12);
-  --bg-card-2: #FBF9F4;
-  --border-soft: #EFEBDF;
-  --terminal-bg: #2B2926;
-  --terminal-text: #E9E5DA;
+  --bg-hover: #ECECE9;
+  --text-primary: #292621;
+  --text-secondary: #766F67;
+  --border: #E1E1DE;
+  --accent: #C96445;
+  --accent-dark: #9F4934;
+  --accent-soft: rgba(201, 100, 69, 0.12);
+  --brand: #C96445;
+  --green: #607A68;
+  --green-soft: rgba(96, 122, 104, 0.15);
+  --blue: #54677D;
+  --blue-soft: rgba(84, 103, 125, 0.13);
+  --amber: #A8772D;
+  --amber-soft: rgba(168, 119, 45, 0.14);
+  --red: #B34C45;
+  --red-soft: rgba(179, 76, 69, 0.11);
+  --bg-card-2: #F2F2EF;
+  --border-soft: #E8E8E4;
+  --terminal-bg: #24231F;
+  --terminal-text: #E8E4DB;
   --shadow-soft: 0 1px 2px rgba(60, 50, 30, 0.035), 0 5px 14px -8px rgba(60, 50, 30, 0.10);
   --shadow-panel: 0 3px 8px rgba(40, 30, 10, 0.055), 0 16px 32px -16px rgba(40, 30, 10, 0.14);
   --shadow-float: 0 2px 5px rgba(40, 30, 10, 0.045), 0 12px 24px -12px rgba(40, 30, 10, 0.13);
@@ -41,36 +43,36 @@
 /* ============ 暗色模式令牌 ============ */
 html[data-theme="dark"] {
   color-scheme: dark;
-  --bg-main: #1A1917;
-  --bg-sidebar: #171614;
-  --bg-card: #242220;
-  --bg-hover: #322F2A;
-  --text-primary: #F1EEE6;
-  --text-secondary: #9B968C;
-  --border: #37342E;
-  --accent: #E08A66;
-  --accent-dark: #F0A47E;
-  --accent-soft: rgba(224, 138, 102, 0.18);
-  --brand: #E08A66;
-  --green: #87A77E;
-  --green-soft: rgba(135, 167, 126, 0.18);
-  --blue: #8AA0C2;
-  --blue-soft: rgba(138, 160, 194, 0.18);
-  --amber: #D4A74D;
-  --amber-soft: rgba(212, 167, 77, 0.18);
-  --red: #E08571;
-  --red-soft: rgba(224, 133, 113, 0.18);
-  --bg-card-2: #2A2825;
-  --border-soft: #2D2B27;
-  --terminal-bg: #12110F;
-  --terminal-text: #E9E5DA;
+  --bg-main: #1E1C1A;
+  --bg-sidebar: #191816;
+  --bg-card: #282521;
+  --bg-hover: #36312B;
+  --text-primary: #F1ECE5;
+  --text-secondary: #AAA095;
+  --border: #453F38;
+  --accent: #D98A6D;
+  --accent-dark: #F0A184;
+  --accent-soft: rgba(217, 138, 109, 0.18);
+  --brand: #D98A6D;
+  --green: #8EA992;
+  --green-soft: rgba(142, 169, 146, 0.18);
+  --blue: #99A9BE;
+  --blue-soft: rgba(153, 169, 190, 0.18);
+  --amber: #D8AE61;
+  --amber-soft: rgba(216, 174, 97, 0.18);
+  --red: #E08A83;
+  --red-soft: rgba(224, 138, 131, 0.17);
+  --bg-card-2: #302B26;
+  --border-soft: #39342E;
+  --terminal-bg: #11100F;
+  --terminal-text: #E8E4DB;
   --shadow-soft: 0 1px 2px rgba(0,0,0,.26), 0 5px 14px -8px rgba(0,0,0,.38);
   --shadow-panel: 0 3px 8px rgba(0,0,0,.28), 0 16px 32px -16px rgba(0,0,0,.48);
   --shadow-float: 0 2px 5px rgba(0,0,0,.24), 0 12px 24px -12px rgba(0,0,0,.42);
 }
 html[data-theme="dark"] body { background: var(--bg-main); color: var(--text-primary); }
 /* 暗色背景从左下炭黑过渡到右上暖棕，侧边栏和主区共同透出同一层渐变。 */
-html[data-theme="dark"] .app-shell { background: linear-gradient(to top right, #111214 0%, #201D1C 48%, #3A2D27 100%); }
+html[data-theme="dark"] .app-shell { background: linear-gradient(135deg, #171513 0%, #211D1A 55%, #30251F 100%); }
 html[data-theme="dark"] .sidebar { background: transparent; border-right-color: var(--border-soft); }
 html[data-theme="dark"] .detail-panel { background: transparent; }
 
@@ -197,6 +199,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 .window-control-close:active { background: #A92016; color: #fff; }
 .logo { display: flex; align-items: center; gap: 10px; padding: 0 16px; height: 100%; }
 .logo svg { width: 22px; height: 22px; }
+.logo .brand-mark { stroke: var(--brand); filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--brand) 12%, transparent)); }
 .logo-name { font-size: 15px; font-weight: 700; font-family: Inter, ui-sans-serif, 'Segoe UI', sans-serif; letter-spacing: -0.2px; }
 .project-card { margin: 0 14px 16px; padding: 13px 14px; background: var(--bg-card); border: 1px solid transparent; border-radius: var(--radius-card); cursor: pointer; display: flex; align-items: center; gap: 10px; box-shadow: var(--shadow-soft); transition: box-shadow var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); }
 .project-card:hover { box-shadow: var(--shadow-panel); }
@@ -821,3 +824,143 @@ html[data-theme="dark"] .dr-area { background: var(--bg-hover); }
 .stale-text { flex: 1; min-width: 180px; font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
 .stale-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .stale-actions .btn-sm { font-size: 12px; padding: 6px 12px; }
+
+/* ============ 统一自定义下拉框（AppSelect） ============ */
+.app-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+.app-select-trigger.is-sm {
+  padding: 5px 8px 5px 9px;
+  gap: 5px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--bg-main);
+}
+.app-select-trigger.is-block { width: 100%; }
+.app-select-trigger.is-placeholder .app-select-label { color: var(--text-secondary); }
+.app-select-trigger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: var(--bg-card-2);
+}
+.app-select-trigger:focus-visible,
+.app-select-trigger.is-open {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.app-select-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.app-select-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.app-select-trigger .app-select-chevron {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--text-secondary);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform var(--dur-fast) var(--ease-out), stroke var(--dur-fast) var(--ease-out);
+}
+.app-select-trigger.is-open .app-select-chevron {
+  transform: rotate(180deg);
+  stroke: var(--accent-dark);
+}
+.app-select-menu {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-panel);
+  color: var(--text-primary);
+}
+.app-select-menu.is-sm { padding: 4px; border-radius: 10px; }
+.app-select-menu::-webkit-scrollbar { width: 6px; }
+.app-select-menu::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+.app-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms var(--ease-out), color 110ms var(--ease-out);
+}
+.app-select-menu.is-sm .app-select-option { padding: 5px 8px; font-size: 12px; border-radius: 6px; }
+.app-select-option:hover:not(:disabled),
+.app-select-option.is-active:not(:disabled) {
+  background: var(--bg-hover);
+}
+.app-select-option.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+.app-select-option.is-selected:hover:not(:disabled),
+.app-select-option.is-selected.is-active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-card));
+}
+.app-select-option:disabled { opacity: .45; cursor: not-allowed; }
+.app-select-option-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.app-select-option-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-select-option-desc { font-size: 11px; font-weight: 400; color: var(--text-secondary); line-height: 1.4; }
+.app-select-check {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--accent-dark);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.app-select-pop-enter-active,
+.app-select-pop-leave-active {
+  transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+}
+.app-select-pop-enter-from,
+.app-select-pop-leave-to {
+  opacity: 0;
+}
+.app-select-pop-enter-from.from-bottom,
+.app-select-pop-leave-to.from-bottom { transform: translateY(-4px) scale(0.98); }
+.app-select-pop-enter-from.from-top,
+.app-select-pop-leave-to.from-top { transform: translateY(4px) scale(0.98); }

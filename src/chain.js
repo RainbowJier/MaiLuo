@@ -32,9 +32,8 @@ export const paramSummary = fn => {
   return parts.join(' · ');
 };
 /**
- * tooltip 走 ECharts 的 HTML 渲染（innerHTML）。节点名、来源行号、URL 都是模型从被分析
- * 项目里读出来再输出的文本，必须转义：否则源码里埋一段带 <img onerror=…> 的注释，就可能
- * 经模型输出进到渲染进程执行，而这里的 window.api 能往一个免确认的 Claude 终端里打字。
+ * 节点名、来源行号、URL 均来自模型对被分析项目的输出，保留 HTML 转义作为纵深防御：
+ * 兼容旧版 chartOption 格式化器的同时，防止被分析源码中的恶意标签经模型输出注入渲染层。
  * 只有我们自己拼的 <br/> 保留为标签。
  */
 export const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g,

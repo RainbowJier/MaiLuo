@@ -3,8 +3,8 @@
  *
  * This file is NEVER loaded by the production app. It launches the real built
  * renderer (`out/renderer/index.html`) with the real built preload
- * (`out/preload/index.mjs`) and answers every preload IPC channel with an
- * in-memory mock. No `claude` CLI, no real user config, no production main.
+ * (`out/preload/index.cjs`) and answers every preload IPC channel with an
+ * in-memory mock. No `pi` CLI, no real user config, no production main.
  *
  * Control channel: the runner appends JSON commands to
  *   <run-dir>/ipc/rpc-in.ndjson
@@ -109,7 +109,7 @@ function scheduleAutoData(sessionId) {
   autoDataTimer = setTimeout(() => {
     if (!terminal || terminal.sessionId !== sessionId) return;
     record('mock:auto-data', { sessionId });
-    emitTerminal({ type: 'data', chunk: '\x1b[32mMaiLuo UI mock Claude ready\x1b[0m\r\n> ' });
+    emitTerminal({ type: 'data', chunk: '\x1b[32mMaiLuo UI mock pi ready\x1b[0m\r\n> ' });
   }, 120);
 }
 
@@ -167,7 +167,7 @@ ipcMain.on('layouts:save-sync', (event, data) => {
   event.returnValue = true;
 });
 
-ipcMain.handle('claude:check', async () => ({ ok: true, version: 'mock-claude 0.0.0' }));
+ipcMain.handle('claude:check', async () => ({ ok: true, version: 'mock-pi 0.0.0' }));
 
 function currentTerminalRequest() {
   return pending.find((request) => !request.done && request.sessionId === terminal?.sessionId);
@@ -260,6 +260,75 @@ ipcMain.handle('terminal:cancel', async (_e, payload = {}) => {
   return { ok: true };
 });
 
+ipcMain.handle('dbd:export', async (_e, payload = {}) => {
+  record('dbd:export', payload);
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const name = path.basename(String(p.name || 'export.sql').trim()) || 'export.sql';
+  return { ok: true, filePath: path.join(RUN_DIR, name) };
+});
+
+// v2 IPC 通道安全 mock：确保在沙箱回归夹具中渲染层调用新通道不会触发未注册 IPC 错误。
+ipcMain.handle('terminal:openExternal', async (_e, payload = {}) => {
+  record('terminal:openExternal', payload);
+  return { ok: true, terminal: 'mock', sessionId: payload?.sessionId || null };
+});
+ipcMain.handle('app:exportDiagnostics', async (_e, payload = {}) => {
+  record('app:exportDiagnostics', payload);
+  return { ok: true, path: path.join(RUN_DIR, 'diagnostics.log'), files: [] };
+});
+ipcMain.handle('daemon:status', async () => {
+  record('daemon:status', {});
+  return { ok: false, ready: false, error: 'Daemon 未就绪' };
+});
+ipcMain.handle('workspace:index', async (_e, root) => {
+  record('workspace:index', { root });
+  return {
+    root: PROJECT_ROOT,
+    stacks: ['vue'],
+    frontend: 'src',
+    backend: 'server',
+    modules: [],
+    gitHead: null,
+    existingSchema: { tables: [], sources: [], sourcesCount: 0 },
+    apiRoutes: [],
+    indexedAt: new Date().toISOString(),
+  };
+});
+ipcMain.handle('repo:export', async (_e, payload = {}) => {
+  record('repo:export', payload);
+  const slug = payload?.slug || 'req';
+  return {
+    dir: path.join(PROJECT_ROOT, '.mailuo', 'reqs', slug),
+    slug,
+    files: ['spec.json', 'spec.md'],
+    hashes: {},
+  };
+});
+ipcMain.handle('revision:list', async (_e, payload = {}) => {
+  record('revision:list', payload);
+  return [];
+});
+ipcMain.handle('revision:rollback', async (_e, payload = {}) => {
+  record('revision:rollback', payload);
+  return { ok: false, error: 'Daemon 未就绪' };
+});
+ipcMain.handle('run:start', async (_e, payload = {}) => {
+  record('run:start', payload);
+  return { ok: false, error: 'Daemon 未就绪' };
+});
+ipcMain.handle('run:cancel', async (_e, payload = {}) => {
+  record('run:cancel', payload);
+  return { ok: true, runId: payload?.runId || null, status: 'canceled' };
+});
+ipcMain.handle('run:list', async (_e, payload = {}) => {
+  record('run:list', payload);
+  return [];
+});
+ipcMain.handle('run:events', async (_e, payload = {}) => {
+  record('run:events', payload);
+  return [];
+});
+
 // 实际操作隔离测试窗口；关闭只记录请求，避免结束整个回归进程。
 ipcMain.handle('window:minimize', () => { record('window:minimize', {}); win.minimize(); return true; });
 ipcMain.handle('window:maximize', () => {
@@ -269,6 +338,11 @@ ipcMain.handle('window:maximize', () => {
 });
 ipcMain.handle('window:close', () => { record('window:close', {}); return true; });
 ipcMain.handle('window:isMaximized', () => win.isMaximized());
+ipcMain.handle('window:toggleDevTools', () => {
+  record('window:toggleDevTools', {});
+  win?.webContents?.toggleDevTools();
+  return true;
+});
 
 /* ------------------------------------------------------------------ */
 /* Native interaction helpers                                          */
@@ -727,7 +801,7 @@ setInterval(() => {
 /* ------------------------------------------------------------------ */
 
 async function createWindow() {
-  const preload = path.join(REPO_ROOT, 'out', 'preload', 'index.mjs');
+  const preload = path.join(REPO_ROOT, 'out', 'preload', 'index.cjs');
   const indexHtml = path.join(REPO_ROOT, 'out', 'renderer', 'index.html');
   if (!fs.existsSync(preload)) throw new Error(`missing built preload: ${preload}`);
   if (!fs.existsSync(indexHtml)) throw new Error(`missing built renderer: ${indexHtml}`);
@@ -745,7 +819,7 @@ async function createWindow() {
       preload,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false,
       spellcheck: false,
     },

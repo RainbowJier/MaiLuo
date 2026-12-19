@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildPrompt, extractJson, normalizeContract,
+  buildPrompt, extractJson, extractJsonWith, normalizeContract,
   buildStagePrompt, extractStageJson, normalizeStageContract
 } from '../electron/main/analyzer.mjs';
 
@@ -122,7 +122,7 @@ test('multi-stage prompt builders and extractors cover bizFlow, tasks, and imple
   assert.equal(tasksNorm.tasks[1].id, 'T2');
 
   const implPrompt = buildStagePrompt('implement', { tasks: tasksNorm, apiFlow: CONTRACT });
-  assert.match(implPrompt, /原生子代理/);
+  assert.match(implPrompt, /按依赖顺序实现/);
   assert.match(implPrompt, /"results"/);
   const implNorm = normalizeStageContract('implement', extractStageJson('implement', JSON.stringify({
     summary: 'done',
@@ -216,4 +216,119 @@ test('dbDesign contract is extracted and normalized: no foreign keys, defaults, 
   ]);
   assert.equal(normalizeStageContract('dbDesign', { tables: [] }), null);
   assert.equal(extractStageJson('dbDesign', '```json\n{"nodes":[]}\n```'), null, 'other contracts are not mistaken for a table design');
+});
+
+test('extractJsonWith bare JSON returns the last valid contract rather than the first', () => {
+  const first = { file: 'Draft.vue', functions: [{ id: 'old', name: '旧版', method: 'get', url: '/api/old', front: [], logic: [] }] };
+  const second = { file: 'Final.vue', functions: [{ id: 'final', name: '终版', method: 'post', url: '/api/final', front: [], logic: [] }] };
+  const prose = `初稿如下：\n${JSON.stringify(first)}\n修订后的最终版本：\n${JSON.stringify(second)}\n完成。`;
+  assert.deepEqual(extractJson(prose), second);
+
+  const nested = extractJsonWith(
+    '先说 {"goal":"draft"} 再说 {"goal":"final","meta":{"scope":"inner"}}',
+    (p) => !!p && typeof p === 'object' && typeof p.goal === 'string'
+  );
+  assert.deepEqual(nested, { goal: 'final', meta: { scope: 'inner' } });
+});
+
+test('buildApiFlowPrompt JSON-escapes quotes in requirementName inside the example JSON schema', () => {
+  const prompt = buildStagePrompt('apiFlow', { requirementName: '订单"叠加"优惠券\\测试' });
+  assert.ok(prompt.includes('"file": "订单\\"叠加\\"优惠券\\\\测试"'), 'quotes and backslashes must be valid JSON');
+});
+
+test('normalizeDbDesign coerces non-string field type and comment values safely', () => {
+  const normalized = normalizeStageContract('dbDesign', {
+    dialect: 'mysql',
+    tables: [
+      {
+        id: 't_coerce',
+        name: 't_coerce',
+        fields: [
+          { name: 'amount', type: 12345, comment: 0 },
+          { name: 'note', type: null, comment: { nested: true } },
+          { name: 'empty_comment', type: 'TEXT', comment: null },
+        ],
+      },
+    ],
+  });
+  assert.ok(normalized);
+  const [amount, note, emptyComment] = normalized.tables[0].fields;
+  assert.equal(typeof amount.type, 'string');
+  assert.equal(amount.type, '12345');
+  assert.equal(amount.comment, '0');
+  assert.equal(note.type, 'VARCHAR(64)');
+  assert.equal(typeof note.comment, 'string');
+  assert.equal(emptyComment.comment, '');
+  assert.equal('change' in amount, false);
+});
+
+test('normalizeDbDesign keeps valid field change hints and drops unknown ones', () => {
+  const normalized = normalizeStageContract('dbDesign', {
+    dialect: 'mysql',
+    tables: [
+      {
+        id: 't_order',
+        name: 't_order',
+        status: 'modified',
+        fields: [
+          { name: 'id', type: 'BIGINT', pk: true },
+          { name: 'refund_status', type: 'TINYINT', change: 'added' },
+          { name: 'coupon_count', type: 'INT', change: 'mod' },
+          { name: 'remark', type: 'VARCHAR(64)', change: 'unknown' },
+        ],
+      },
+    ],
+  });
+  const [id, refundStatus, couponCount, remark] = normalized.tables[0].fields;
+  assert.equal('change' in id, false);
+  assert.equal(refundStatus.change, 'added');
+  assert.equal(couponCount.change, 'modified');
+  assert.equal('change' in remark, false);
+});
+
+test('normalizeDbDesign normalizes openQuestionOptions from parallel or inline shapes and enforces one suggested option', () => {
+  const emptyOpt = normalizeStageContract('dbDesign', {
+    dialect: 'mysql',
+    tables: [{ id: 't_user', name: 't_user', fields: [{ name: 'id', type: 'BIGINT', pk: true }] }],
+    openQuestions: ['是否保留软删除'],
+  });
+  assert.equal('openQuestionOptions' in emptyOpt, false);
+  assert.deepEqual(emptyOpt.openQuestions, ['是否保留软删除']);
+
+  const normalized = normalizeStageContract('dbDesign', {
+    dialect: 'mysql',
+    tables: [{ id: 't_order', name: 't_order', fields: [{ name: 'id', type: 'BIGINT', pk: true }] }],
+    openQuestions: [
+      '优惠券是否允许跨订单累加',
+      {
+        question: '退款后是否回收积分',
+        why: '影响积分流水与订单表联动',
+        options: [
+          { label: '按实付比例扣回', desc: '账务准确', recommended: true },
+          { label: '不扣回', desc: '实现简单', suggested: true },
+        ],
+      },
+    ],
+    openQuestionOptions: [
+      {
+        question: '优惠券是否允许跨订单累加',
+        why: '影响优惠核销模型',
+        options: [
+          { label: '不允许累加', desc: '单笔封顶，逻辑简单', suggested: true },
+          { label: '允许叠加', desc: '需记录分摊明细' },
+          { label: '不允许累加', desc: '重复项应过滤' },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(normalized.openQuestions, ['优惠券是否允许跨订单累加', '退款后是否回收积分']);
+  assert.equal(normalized.openQuestionOptions.length, 2);
+  assert.deepEqual(normalized.openQuestionOptions[0].options, [
+    { label: '不允许累加', desc: '单笔封顶，逻辑简单', suggested: true },
+    { label: '允许叠加', desc: '需记录分摊明细', suggested: false },
+  ]);
+  assert.deepEqual(normalized.openQuestionOptions[1].options, [
+    { label: '按实付比例扣回', desc: '账务准确', suggested: true },
+    { label: '不扣回', desc: '实现简单', suggested: false },
+  ]);
 });

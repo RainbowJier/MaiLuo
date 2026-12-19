@@ -14,7 +14,7 @@ function cspPlugin() {
     name: 'mailuo-csp',
     apply: 'build',
     transformIndexHtml(html) {
-      return html.replace('</head>', `  ${meta}\n</head>`);
+      return html.replace(/<head[^>]*>/i, (match) => `${match}\n  ${meta}`);
     },
   };
 }
@@ -32,14 +32,20 @@ export default defineConfig({
     build: {
       outDir: 'out/preload',
       lib: { entry: resolve(__dirname, 'electron/preload/index.mjs') },
-      rollupOptions: { output: { entryFileNames: 'index.mjs', format: 'es' } }
+      rollupOptions: { output: { entryFileNames: 'index.cjs', format: 'cjs' } }
     }
   },
   renderer: {
     root: 'src',
+    server: {
+      // Windows + Node 18+ 默认把 localhost 优先绑定到 IPv6 (::1)，而部分系统/代理环境下
+      // Electron 会只连 IPv4 127.0.0.1 导致 ERR_CONNECTION_REFUSED；显式绑定 IPv4 回环。
+      host: '127.0.0.1',
+      strictPort: true
+    },
     build: {
       // 绝对路径：相对 outDir 会以 root(src) 为基准解析到项目外
-      outDir: resolve(process.cwd(), 'out/renderer'),
+      outDir: resolve(__dirname, 'out/renderer'),
       emptyOutDir: true,
       rollupOptions: { input: { index: resolve(__dirname, 'src/index.html') } }
     },

@@ -1,0 +1,398 @@
+<!--
+  MaiLuo v1.30 · 自由讨论与需求文档 + 数据库表设计 v2 增强（静态交互演示稿）
+  ==========================================================================
+  纯前端 HTML + CSS + 原生 JS，无需构建工具，可直接双击在浏览器打开。
+  对照规格：release/v1.30/doc/REQUIREMENTS.md
+
+  核心演示能力：
+    1. 顶部演示控制条：亮/暗主题切换、讨论态切换、实时运行进度条（RunProgressBar）状态模拟、
+       上游需求文档变更过期提醒（Stale Banner）开关、表设计状态切换
+    2. Tab 1 需求讨论（FR-1 ~ FR-7）：
+       - 左栏：自由讨论流、单张聚焦关键决策卡（推荐/备选/自填/暂缓/排除）、决策记录切换、场景推演快捷按钮
+       - 右栏：版本化安全 Markdown 文档（变更高亮）、划词浮出「讨论选文」引用、直接编辑与保存、
+         历史版本下拉只读预览与非破坏性还原、导出 .md、确认需求并继续门禁
+    3. Tab 2 数据库表设计（FR-10 ~ FR-16）：
+       - 上游需求变更过期提醒条（忽略并标记最新 / 按变更重新生成）
+       - 工具栏：方言切换（MySQL 8.0 / PostgreSQL 16）、命令栈撤销/重做、历史快照非破坏性回滚、自然语言调整设计
+       - 8 项静态规范检查（Lint）折叠条，点击定位并选中表
+       - 表清单 + 零外部依赖 SVG ER 画布 + 表详情行内编辑 + 关联列表
+       - DDL 面板：全量 DDL / 增量迁移 ALTER 双模式切换、Flyway 命名导出 .sql、导出 Markdown、写入仓库 .mailuo
+    4. 底部 Pi 原生终端抽屉（FR-19 ~ FR-20）：上下文用量条、外部终端、脱敏诊断日志导出
+-->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MaiLuo v1.30 · 需求讨论与库表设计交互演示稿</title>
+<link rel="stylesheet" href="ui-demo.css">
+</head>
+<body>
+<div id="app">
+  <!-- 演示控制条（非真实产品 UI，用于集中预览 v1.30 各项交互状态） -->
+  <header class="demo-bar">
+    <div class="demo-bar-title">
+      <span class="demo-dot"></span>
+      MaiLuo v1.30 · 交互演示控制条
+    </div>
+    <div class="demo-bar-controls">
+      <div class="theme-toggle" id="themeToggle" role="button" tabindex="0" title="切换浅色 / 深色主题">
+        <span>☀</span><span class="tt-track"><span class="tt-knob"></span></span><span>☾</span>
+      </div>
+      <label class="demo-ctl">
+        <span>讨论状态</span>
+        <select id="discussStateSelect">
+          <option value="empty">空态（引导起草）</option>
+          <option value="active" selected>讨论中（含关键决策卡）</option>
+          <option value="confirmed">已确认（已解锁表设计）</option>
+        </select>
+      </label>
+      <label class="demo-ctl">
+        <span>运行进度条</span>
+        <select id="runStateSelect">
+          <option value="idle" selected>空闲（隐藏）</option>
+          <option value="running">分析中（工具调用）</option>
+          <option value="validating">校验契约</option>
+          <option value="repairing">自动修正 (第 1 轮)</option>
+        </select>
+      </label>
+      <label class="demo-check" title="模拟上游需求文档改动后表设计过期提醒（Artifact DAG）">
+        <input type="checkbox" id="staleToggle">
+        <span>上游变更过期提醒</span>
+      </label>
+      <label class="demo-ctl">
+        <span>表设计状态</span>
+        <select id="dbStateSelect">
+          <option value="empty">未生成</option>
+          <option value="generated" selected>已生成（待确认）</option>
+          <option value="confirmed">已确认</option>
+        </select>
+      </label>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <!-- 侧边栏 -->
+    <aside class="sidebar" id="sidebar">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.2" stroke-linecap="round">
+          <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
+        </svg>
+        <span class="logo-name">MaiLuo</span>
+        <span class="logo-badge">v1.30</span>
+      </div>
+
+      <div class="project-card">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path d="M2.5 5.5c0-.6.4-1 1-1h4l1.5 2h7.5c.6 0 1 .4 1 1v7c0 .6-.4 1-1 1h-13c-.6 0-1-.4-1-1v-9z"/>
+        </svg>
+        <div>
+          <p class="project-name">vue-spring-demo</p>
+          <p class="project-path">D:\Projects\vue-spring-demo</p>
+        </div>
+      </div>
+
+      <div class="sb-sec-head">
+        <span>需求列表</span>
+        <span>2</span>
+      </div>
+      <div class="req-list">
+        <button type="button" class="req-item active">
+          <span class="req-title">订单优惠券核销与退款</span>
+          <span class="req-meta"><span class="status-dot running"></span><span id="sbReqMeta">讨论 v3 · 1 项待决定</span></span>
+        </button>
+        <button type="button" class="req-item" id="otherReqBtn">
+          <span class="req-title">会员积分过期清零任务</span>
+          <span class="req-meta"><span class="status-dot done"></span>库表设计已确认</span>
+        </button>
+      </div>
+
+      <div class="sb-foot">
+        <span class="status-dot done"></span>
+        <span>Pi 1.10.0 · v2 SQLite Daemon</span>
+      </div>
+    </aside>
+
+    <!-- 右侧主区 + 底部终端抽屉 -->
+    <div class="main-stack">
+      <main class="detail-panel">
+        <div class="detail-header">
+          <button type="button" class="menu-btn" id="sidebarToggle" title="展开 / 收起侧边栏">☰</button>
+          <h1 class="detail-title">订单优惠券核销与退款</h1>
+          <div class="detail-header-right">
+            <span class="logo-badge" id="stageHeaderBadge">ENABLED_STAGES: discuss → dbDesign</span>
+          </div>
+        </div>
+
+        <!-- 2 步阶段流程条 -->
+        <nav class="workflow-stepper" aria-label="阶段导航">
+          <button type="button" class="wf-step active" id="stepDiscuss" data-tab="discuss">
+            <span class="wf-num" id="stepDiscussNum">1</span>
+            <span>需求讨论</span>
+            <span class="wf-count" id="stepDiscussCount">v3 · 1 待决</span>
+          </button>
+          <span class="wf-arrow">→</span>
+          <button type="button" class="wf-step locked" id="stepDb" data-tab="dbDesign" title="确认需求文档后即可进入数据库表设计">
+            <span class="wf-num" id="stepDbNum">2</span>
+            <span>数据库表设计</span>
+          </button>
+        </nav>
+
+        <div class="detail-body">
+          <!-- 实时运行进度条（RunProgressBar） -->
+          <div class="run-progress-bar hidden" id="runProgressBar" role="status">
+            <span class="rpb-dot" id="rpbDot"></span>
+            <span class="rpb-badge" id="rpbBadge">分析中</span>
+            <span class="rpb-stage" id="rpbStage">数据库表设计</span>
+            <span class="rpb-tool mono" id="rpbTool">read · OrderCouponEntity.java</span>
+            <span class="rpb-bg-pill">其他需求后台运行中 (1)</span>
+            <span class="rpb-spacer"></span>
+            <span class="rpb-tokens mono" id="rpbTokens">18.4K tok · 输出 1.9K</span>
+            <button type="button" class="btn-ghost btn-sm" id="rpbCancelBtn">取消</button>
+          </div>
+
+          <!-- ============ Tab 1：需求讨论双栏工作台 ============ -->
+          <section class="tab-pane" id="tabDiscuss">
+            <div class="discussion">
+              <!-- 左栏：自由讨论 + 关键决策卡 + 决策记录 -->
+              <section class="dc-chat" aria-label="自由讨论">
+                <header class="dc-bar">
+                  <h2>自由讨论</h2>
+                  <div class="dc-actions">
+                    <button type="button" class="dc-tool" id="toggleRecordsBtn">决策记录 3</button>
+                  </div>
+                </header>
+
+                <div class="dc-thread" id="dcThread"></div>
+                <div class="dc-records hidden" id="dcRecords"></div>
+
+                <div class="dc-compose-wrap">
+                  <div class="dc-compose">
+                    <textarea id="discussInput" rows="2" placeholder="补充需求，或选中右侧文档条款后点击「讨论选文」…"></textarea>
+                    <div class="dc-compose-foot">
+                      <button type="button" class="dc-tool dc-scenario" id="scenarioBtn">场景推演</button>
+                      <span class="dc-shortcut">Enter 发送 · Shift+Enter 换行</span>
+                      <button type="button" class="dc-send" id="discussSendBtn" title="发送">↑</button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <!-- 右栏：版本化 Markdown 需求文档 -->
+              <section class="dc-doc" aria-label="需求文档">
+                <header class="dc-bar">
+                  <h2 id="docHeading">需求文档</h2>
+                  <span class="dc-version" id="docVersion">v3</span>
+                  <div class="dc-actions" id="docActions">
+                    <button type="button" class="dc-tool" id="docEditBtn">编辑</button>
+                    <button type="button" class="dc-tool" id="docCopyBtn">复制</button>
+                    <button type="button" class="dc-tool" id="docExportBtn">导出</button>
+                    <button type="button" class="dc-tool" id="docHistoryBtn">历史</button>
+                  </div>
+                  <div class="dc-actions hidden" id="docEditActions">
+                    <button type="button" class="dc-tool" id="docCancelEditBtn">取消</button>
+                    <button type="button" class="btn-primary btn-sm" id="docSaveEditBtn">保存</button>
+                  </div>
+                  <div class="dc-actions hidden" id="docHistoryActions">
+                    <button type="button" class="dc-tool" id="docCloseHistoryBtn">返回当前</button>
+                  </div>
+                </header>
+
+                <div class="dc-revisions hidden" id="docRevisionsBar">
+                  <select id="docVersionSelect" aria-label="选择历史版本"></select>
+                  <span>只读预览 · 还原将创建新版本</span>
+                </div>
+
+                <div class="dc-paper" id="docPaper">
+                  <div class="dc-reader" id="docReader">
+                    <div class="dc-markdown" id="docMarkdown"></div>
+                  </div>
+                  <button type="button" class="dc-quote hidden" id="docQuoteBtn">❝ 讨论选文</button>
+                </div>
+                <textarea class="dc-editor hidden" id="docEditor" spellcheck="false"></textarea>
+                <div class="dc-empty-doc hidden" id="docEmpty">
+                  <h3>从一份草稿开始</h3>
+                  <p>左侧讨论中的方案和关键决定会实时整理到这里，也可以直接手写 Markdown。</p>
+                  <button type="button" class="btn-secondary" id="docEmptyEditBtn">自己写</button>
+                </div>
+
+                <footer class="dc-doc-foot">
+                  <span id="docFootStatus">还有 1 项待决定，可先暂缓</span>
+                  <div id="docFootActionWrap">
+                    <button type="button" class="btn-primary" id="docConfirmBtn">确认需求并继续 →</button>
+                  </div>
+                </footer>
+              </section>
+            </div>
+          </section>
+
+          <!-- ============ Tab 2：数据库表设计（v1.30 增强） ============ -->
+          <section class="tab-pane hidden" id="tabDb">
+            <div class="stale-banner hidden" id="staleBanner" role="status">
+              <span class="stale-dot"></span>
+              <span class="stale-text">需求文档已更新（哈希变化），当前表设计可能过时</span>
+              <div class="stale-actions">
+                <button type="button" class="btn-ghost btn-sm" id="markFreshBtn">忽略并标记最新</button>
+                <button type="button" class="btn-primary btn-sm" id="regenStaleBtn">按变更重新生成</button>
+              </div>
+            </div>
+
+            <div class="tab-db" id="dbContainer">
+              <!-- 空状态 -->
+              <div class="card db-empty hidden" id="dbEmpty">
+                <h2>还没有库表设计</h2>
+                <p class="dc-muted">基于已确认的需求文档与项目现有代码（只读白名单），生成表、字段、索引与逻辑关联。</p>
+                <div style="display:flex;gap:8px;margin-top:6px;">
+                  <button type="button" class="btn-primary" id="dbGenerateBtn">⚙ 生成表设计</button>
+                  <button type="button" class="btn-ghost" id="dbEmptyBackBtn">← 返回需求讨论</button>
+                </div>
+              </div>
+
+              <!-- 结果视图 -->
+              <div id="dbResult" style="display:flex;flex-direction:column;gap:12px;">
+                <div class="card gate-bar">
+                  <div class="gate-info">
+                    <span class="gate-badge pending" id="dbGateBadge">待确认库表设计</span>
+                    <span class="gate-badge manual hidden" id="dbManualBadge">✎ 已手动修改</span>
+                    <span class="gate-summary" id="dbGateSummary">共 3 张表 · 19 个字段 · 2 条逻辑关联</span>
+                  </div>
+                  <div class="gate-actions">
+                    <button type="button" class="btn-ghost btn-sm" id="dbBackBtn">💬 返回讨论</button>
+                    <button type="button" class="btn-ghost btn-sm" id="dbRegenBtn">↻ 重新生成</button>
+                    <button type="button" class="btn-primary btn-sm" id="dbConfirmBtn">✓ 确认表设计</button>
+                  </div>
+                </div>
+
+                <div class="card change-card hidden" id="dbChangeCard">
+                  <header class="change-head">
+                    <span class="change-flag">✨ 本次变更</span>
+                    <span id="dbChangeText"></span>
+                    <button type="button" class="change-close" id="dbChangeClose" title="关闭变更摘要">✕</button>
+                  </header>
+                </div>
+
+                <!-- 工具栏：方言 / 统计 / 撤销重做 / 历史快照 / 调整设计 -->
+                <div class="card db-toolbar">
+                  <div class="db-toolbar-row">
+                    <div class="db-toolbar-title">
+                      <h2>库表设计</h2>
+                      <span class="db-dialect-badge" id="dbDialectBadge">MySQL 8.0</span>
+                      <span class="stat-chip"><b id="statTables">3</b>表</span>
+                      <span class="stat-chip"><b id="statFields">19</b>字段</span>
+                      <span class="stat-chip"><b id="statRels">2</b>逻辑关联</span>
+                    </div>
+                    <div class="db-toolbar-actions">
+                      <button type="button" class="btn-ghost btn-sm" id="dbUndoBtn" disabled>↶ 撤销</button>
+                      <button type="button" class="btn-ghost btn-sm" id="dbRedoBtn" disabled>↷ 重做</button>
+                      <div class="db-history-menu">
+                        <button type="button" class="btn-ghost btn-sm" id="dbHistoryBtn">历史版本 (2)</button>
+                        <div class="db-history-popover hidden" id="dbHistoryPopover"></div>
+                      </div>
+                      <select id="dbDialectSelect" aria-label="数据库方言">
+                        <option value="mysql" selected>MySQL 8.0</option>
+                        <option value="postgresql">PostgreSQL 16</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="db-adjust-row">
+                    <input class="db-adjust-input" id="dbAdjustInput" placeholder="输入自然语言调整指令，例如：给退款单表补充 coupon_return_status 字段">
+                    <button type="button" class="btn-primary btn-sm" id="dbAdjustBtn">调整设计</button>
+                  </div>
+                </div>
+
+                <!-- 8 项静态规范检查（Lint）折叠条 -->
+                <div class="card db-lint-bar" id="dbLintBar">
+                  <button type="button" class="db-lint-head" id="dbLintToggle" aria-expanded="true">
+                    <span class="db-lint-title">规范检查（Lint · 8 项规则）</span>
+                    <span id="dbLintPills" style="display:inline-flex;gap:6px;"></span>
+                    <span class="db-lint-summary" id="dbLintSummary"></span>
+                  </button>
+                  <ul class="db-lint-list" id="dbLintList"></ul>
+                </div>
+
+                <!-- 表清单 + SVG ER 画布 -->
+                <div class="db-workbench">
+                  <div class="card db-list">
+                    <div class="db-card-head" style="margin-bottom:4px;"><h3>表清单</h3></div>
+                    <div class="db-list-items" id="dbTableList"></div>
+                  </div>
+                  <div class="card db-canvas">
+                    <div class="db-canvas-head">
+                      <h3>ER 逻辑关联画布（原生 SVG · 零物理外键）</h3>
+                      <span class="dc-muted">点击表节点联动选中详情</span>
+                    </div>
+                    <div class="db-canvas-body" id="dbErCanvas"></div>
+                  </div>
+                </div>
+
+                <!-- 表详情（支持行内编辑 → 触发撤销栈与 DDL/Lint 实时更新） -->
+                <div class="card db-detail">
+                  <div class="db-card-head">
+                    <h3 id="dbDetailTitle">表详情</h3>
+                    <div style="display:flex;gap:6px;">
+                      <button type="button" class="btn-secondary btn-sm" id="dbEditToggleBtn">✎ 编辑字段</button>
+                      <button type="button" class="btn-ghost btn-sm hidden" id="dbAddFieldBtn">+ 新增字段</button>
+                    </div>
+                  </div>
+                  <table class="db-grid">
+                    <thead>
+                      <tr><th>字段名</th><th>标识</th><th>类型</th><th>可空</th><th>注释</th></tr>
+                    </thead>
+                    <tbody id="dbFieldRows"></tbody>
+                  </table>
+                </div>
+
+                <!-- DDL 预览（全量 / 增量迁移 ALTER + Flyway + 写入 .mailuo） -->
+                <div class="card db-ddl">
+                  <div class="db-card-head">
+                    <h3 id="dbDdlTitle">DDL 预览</h3>
+                    <div class="db-ddl-actions">
+                      <span class="ddl-mode-switch" role="group" aria-label="DDL 模式">
+                        <button type="button" class="ddl-mode-btn active" id="ddlModeFull">全量 DDL</button>
+                        <button type="button" class="ddl-mode-btn" id="ddlModeMigration">增量迁移 ALTER</button>
+                      </span>
+                      <button type="button" class="btn-ghost btn-sm" id="ddlCopyBtn">复制</button>
+                      <button type="button" class="btn-ghost btn-sm" id="ddlExportSqlBtn">导出 .sql</button>
+                      <button type="button" class="btn-ghost btn-sm" id="ddlExportMdBtn">导出 Markdown</button>
+                      <button type="button" class="btn-ghost btn-sm" id="ddlRepoSyncBtn">写入仓库 .mailuo</button>
+                    </div>
+                  </div>
+                  <pre class="db-ddl-body mono" id="dbDdlBody"></pre>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- 底部 Pi 原生终端抽屉 -->
+      <section class="terminal-drawer" id="terminalDrawer">
+        <header class="td-head" id="terminalHead">
+          <span id="tdChevron">▸</span>
+          <span class="status-dot done"></span>
+          <span class="td-title">订单优惠券核销与退款</span>
+          <span class="td-status">已连接</span>
+          <span class="ctx-bar" title="当前上下文占用">
+            <span class="ctx-track"><span class="ctx-fill"></span></span>
+            <span class="mono">34% · 68K / 200K</span>
+          </span>
+          <span class="td-spacer"></span>
+          <button type="button" class="td-mini-btn" id="extTermBtn">外部终端</button>
+          <button type="button" class="td-mini-btn" id="diagLogBtn">诊断日志</button>
+          <span class="td-tip">Pi 原生会话</span>
+        </header>
+        <div class="td-body mono" id="terminalBody">
+$ pi --session-id req_coupon_refund_01
+[daemon] connected to sqlite WAL store (v1.30) · tools whitelist: read,find,grep
+[pi] read vue-spring-demo/backend/src/main/resources/schema.sql
+[pi] agent_settled · schema valid · lint: 0 errors, 1 warning, 1 info
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="toast-stack" id="toastStack"></div>
+<script src="ui-demo.js"></script>
+</body>
+</html>

@@ -1,123 +1,118 @@
 <template>
-  <div ref="area"></div>
+  <div ref="area" class="graph-container">
+    <UnifiedGraphCanvas
+      ref="canvas"
+      :key="canvasKey"
+      :nodes="graph.nodes"
+      :links="graph.links"
+      :lanes="graph.lanes"
+      :height="graphHeight"
+      :saved-layout="savedLayout"
+      node-key="name"
+      @dirty="onDirty"
+    />
+  </div>
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue';
-import * as echarts from 'echarts/core';
-import { GraphChart } from 'echarts/charts';
-import { TooltipComponent } from 'echarts/components';
-import { CanvasRenderer } from 'echarts/renderers';
-import { S, currentBizFlow, currentFunctions, loadLayout, saveLayout, clearLayout } from '../store.js';
-import { buildAllGraph, buildBizFlowGraph, buildFnGraph, chartOption } from '../chain.js';
-
-echarts.use([GraphChart, TooltipComponent, CanvasRenderer]);
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import {
+  S,
+  currentBizFlow,
+  currentFunctions,
+  currentTasks,
+  loadLayout,
+  saveLayout as persistLayout,
+  clearLayout,
+} from '../store.js';
+import { buildAllGraph, buildBizFlowGraph, buildFnGraph } from '../chain.js';
+import { buildTaskDagGraph } from '../graph-layout.js';
+import UnifiedGraphCanvas from './graph/UnifiedGraphCanvas.vue';
 
 const props = defineProps({
   mode: { type: String, default: 'apiFlow' }
 });
 
 const area = ref(null);
-let chart = null;
-let dragInfo = null;
+const canvas = ref(null);
+const availW = ref(900);
+const savedLayout = ref(null);
+const resetNonce = ref(0);
 let ro = null;
 
-function render() {
-  if (!area.value) return;
-  if (chart) { try { chart.dispose(); } catch {} chart = null; }
-  const wrap = document.createElement('div');
-  wrap.className = 'graph-container';
-  const availW = area.value.clientWidth || 900;
-  let g;
-  if (props.mode === 'bizFlow') {
-    g = buildBizFlowGraph(currentBizFlow(), availW);
-    wrap.style.height = '360px';
-  } else {
-    wrap.style.height = (S.currentFn === 'all' ? Math.max(320, 70 + currentFunctions().length * 120) : 320) + 'px';
-    g = S.currentFn === 'all'
-      ? buildAllGraph(currentFunctions(), availW)
-      : buildFnGraph(currentFunctions().find(f => f.id === S.currentFn) || currentFunctions()[0]);
-  }
-  area.value.innerHTML = '';
-  area.value.appendChild(wrap);
-  chart = echarts.init(wrap);
-
+function syncLayoutState() {
   const saved = loadLayout();
-  if (saved) g.nodes.forEach(n => { const p = saved[n.name]; if (p) { n.x = p.x; n.y = p.y; } });
+  savedLayout.value = saved ? { ...saved } : null;
   S.layoutDirty = false;
   S.layoutHasSaved = !!saved;
-  chart.setOption(chartOption(g.nodes, g.links), true);
-  chart.resize();
-  attachDrag();
 }
 
-/* ---- 节点拖拽（layout:'none' 原生不支持，自实现） ---- */
-function hitNode(cx, cy) {
-  if (!chart) return null;
-  const r = chart.getDom().getBoundingClientRect();
-  const x = cx - r.left, y = cy - r.top;
-  let best = null, bd = Infinity;
-  chart.getOption().series[0].data.forEach((n, i) => {
-    if (n.x == null) return;
-    const p = chart.convertToPixel({ seriesIndex: 0 }, [n.x, n.y]);
-    if (!p) return;
-    const rad = (n.symbolSize || 40) / 2 + 4;
-    const d = (p[0] - x) ** 2 + (p[1] - y) ** 2;
-    if (d < rad * rad && d < bd) { bd = d; best = i; }
-  });
-  return best;
-}
-function onDown(ev) {
-  if (!chart || dragInfo) return;
-  const di = hitNode(ev.clientX, ev.clientY);
-  if (di == null) return;
-  ev.stopPropagation();
-  const n = chart.getOption().series[0].data[di];
-  const r = chart.getDom().getBoundingClientRect();
-  dragInfo = { di, sx: ev.clientX - r.left, sy: ev.clientY - r.top, ox: n.x, oy: n.y };
-  chart.getDom().style.cursor = 'grabbing';
-}
-function onMove(ev) {
-  if (!dragInfo || !chart) return;
-  const r = chart.getDom().getBoundingClientRect();
-  const p0 = chart.convertFromPixel({ seriesIndex: 0 }, [dragInfo.sx, dragInfo.sy]);
-  const p1 = chart.convertFromPixel({ seriesIndex: 0 }, [ev.clientX - r.left, ev.clientY - r.top]);
-  if (!p0 || !p1) return;
-  const data = chart.getOption().series[0].data.map((n, i) =>
-    i === dragInfo.di ? { ...n, x: dragInfo.ox + p1[0] - p0[0], y: dragInfo.oy + p1[1] - p0[1] } : n);
-  chart.setOption({ series: [{ data }] });
-}
-function onUp() {
-  if (dragInfo && chart) { chart.getDom().style.cursor = ''; S.layoutDirty = true; }
-  dragInfo = null;
-}
-function attachDrag() {
-  const dom = chart.getDom();
-  ['mousedown', 'pointerdown'].forEach(t => dom.addEventListener(t, onDown, true));
-}
+watch(
+  () => [props.mode, S.currentFn, S.dataRev, S.activeId],
+  () => syncLayoutState(),
+  { immediate: true }
+);
 
-defineExpose({
-  saveLayout: () => {
-    if (!chart) return;
-    const map = {};
-    chart.getOption().series[0].data.forEach(n => { if (n.x != null) map[n.name] = { x: n.x, y: n.y }; });
-    saveLayout(map);
-    render();
-  },
-  resetLayout: () => { clearLayout(); render(); }
+const graph = computed(() => {
+  const w = availW.value || 900;
+  if (props.mode === 'bizFlow') {
+    const g = buildBizFlowGraph(currentBizFlow(), w);
+    return { nodes: g.nodes || [], links: g.links || [], lanes: [], height: 360 };
+  }
+  if (props.mode === 'tasks') {
+    const g = buildTaskDagGraph(currentTasks(), w);
+    return { nodes: g.nodes || [], links: g.links || [], lanes: g.lanes || [], height: Math.max(360, g.height || 360) };
+  }
+  const fns = currentFunctions();
+  if (!fns.length) return { nodes: [], links: [], lanes: [], height: 320 };
+  if (S.currentFn === 'all') {
+    const g = buildAllGraph(fns, w);
+    return { nodes: g.nodes || [], links: g.links || [], lanes: [], height: Math.max(320, 70 + fns.length * 120) };
+  }
+  const fn = fns.find(f => f.id === S.currentFn) || fns[0];
+  const g = fn ? buildFnGraph(fn) : { nodes: [], links: [] };
+  return { nodes: g.nodes || [], links: g.links || [], lanes: [], height: 320 };
 });
+
+const graphHeight = computed(() => graph.value.height);
+const canvasKey = computed(() => `${props.mode}|${S.currentFn}|${S.dataRev}|${resetNonce.value}`);
+
+function onDirty() {
+  S.layoutDirty = true;
+}
+
+function saveLayout() {
+  const map = canvas.value?.getPositions?.();
+  if (!map || !Object.keys(map).length) return;
+  persistLayout(map);
+  savedLayout.value = { ...map };
+  S.layoutDirty = false;
+  S.layoutHasSaved = true;
+}
+
+function resetLayout() {
+  clearLayout();
+  savedLayout.value = null;
+  S.layoutDirty = false;
+  S.layoutHasSaved = false;
+  resetNonce.value += 1;
+}
+
+defineExpose({ saveLayout, resetLayout });
 
 onMounted(() => {
-  render();
-  ['mousemove', 'pointermove'].forEach(t => window.addEventListener(t, onMove));
-  ['mouseup', 'pointerup'].forEach(t => window.addEventListener(t, onUp));
-  ro = new ResizeObserver(() => chart?.resize());
-  ro.observe(area.value);
+  if (area.value?.clientWidth) availW.value = area.value.clientWidth;
+  if (typeof window !== 'undefined' && window.ResizeObserver && area.value) {
+    ro = new ResizeObserver(() => {
+      if (S.layoutDirty || S.layoutHasSaved) return;
+      const w = area.value?.clientWidth;
+      if (w && Math.abs(w - availW.value) > 24) availW.value = w;
+    });
+    ro.observe(area.value);
+  }
 });
+
 onBeforeUnmount(() => {
-  ['mousemove', 'pointermove'].forEach(t => window.removeEventListener(t, onMove));
-  ['mouseup', 'pointerup'].forEach(t => window.removeEventListener(t, onUp));
   ro?.disconnect();
-  if (chart) { try { chart.dispose(); } catch {} chart = null; }
 });
 </script>

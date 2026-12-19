@@ -19,7 +19,7 @@ const tasksPrompt = buildStagePrompt('tasks', { bizFlow: bizData, apiFlow: { fun
 assert.ok(tasksPrompt.includes('"tasks"'));
 
 const implPrompt = buildStagePrompt('implement', { tasks: { tasks: [{ id: 'T1', title: '实现接口', files: ['OrderController.java'] }] } });
-assert.ok(implPrompt.includes('Agent') || implPrompt.includes('子代理'));
+assert.ok(implPrompt.includes('按依赖顺序实现') && implPrompt.includes('OrderController.java'));
 
 const dbPrompt = buildStagePrompt('dbDesign', { requirementName: '下单叠加优惠券', backendRel: 'backend', dbDialect: 'postgresql', dbAdjust: '增加退款表', dbDesign: { tables: [{ id: 't_order', fields: [] }] } });
 assert.ok(dbPrompt.includes('下单叠加优惠券') && dbPrompt.includes('PostgreSQL') && dbPrompt.includes('不建物理外键') && dbPrompt.includes('增加退款表'));

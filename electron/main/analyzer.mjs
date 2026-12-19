@@ -23,6 +23,8 @@ function uniqueId(base, usedIds) {
   return id;
 }
 
+const DB_DIALECT_LABEL = { mysql: 'MySQL 8.0', postgresql: 'PostgreSQL 16' };
+
 function projectHint(ctx) {
   const lines = [];
   if (ctx.requirementName) lines.push(`【需求名称】${ctx.requirementName}`);
@@ -32,12 +34,48 @@ function projectHint(ctx) {
   return lines.join('\n');
 }
 
+function dbDesignHint(ctx) {
+  const db = ctx?.dbDesign;
+  if (!db || typeof db !== 'object' || Array.isArray(db)) return '';
+  const tables = Array.isArray(db.tables) ? db.tables : [];
+  if (!tables.length) return '';
+  const dialectKey = String(db.dialect || '').toLowerCase() === 'postgresql' ? 'postgresql' : 'mysql';
+  const dialectLabel = `${dialectKey}（${DB_DIALECT_LABEL[dialectKey]}）`;
+  const lines = [`\n【已确认的数据库表设计契约（方言：${dialectLabel}，表之间不建物理外键；请以此为准）】`];
+  if (db.summary) lines.push(`设计摘要：${db.summary}`);
+  for (const t of tables) {
+    if (!t || typeof t !== 'object') continue;
+    const status = t.status ? ` [${t.status}]` : '';
+    const comment = t.comment ? `（${t.comment}）` : '';
+    const cols = (Array.isArray(t.fields) ? t.fields : [])
+      .map(f => `${f?.name || ''}${f?.type ? `:${f.type}` : ''}${f?.pk ? '[PK]' : ''}`)
+      .filter(Boolean)
+      .join(', ');
+    const idxs = (Array.isArray(t.indexes) ? t.indexes : [])
+      .map(ix => `${ix?.unique ? 'UNIQUE ' : ''}${ix?.name || 'idx'}(${(Array.isArray(ix?.columns) ? ix.columns : []).join(',')})`)
+      .filter(Boolean);
+    lines.push(`- ${t.name || t.id}${status}${comment}: ${cols || '(无字段)'}${idxs.length ? ` | 索引: ${idxs.join('; ')}` : ''}`);
+  }
+  const relations = Array.isArray(db.relations) ? db.relations : [];
+  if (relations.length) {
+    lines.push('逻辑关联：');
+    for (const r of relations) {
+      if (!r || typeof r !== 'object') continue;
+      const fromCols = Array.isArray(r.from?.columns) && r.from.columns.length ? `(${r.from.columns.join(',')})` : '';
+      const toCols = Array.isArray(r.to?.columns) && r.to.columns.length ? `(${r.to.columns.join(',')})` : '';
+      lines.push(`- ${r.from?.table || '?'}${fromCols} --[${r.cardinality || 'N:1'}/${r.kind || 'direct'}]--> ${r.to?.table || '?'}${toCols}${r.desc ? `：${r.desc}` : ''}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 /* ---------------- 各阶段提示词 ---------------- */
 
 function buildBizFlowPrompt(ctx = {}) {
+  const dbSection = dbDesignHint(ctx);
   return `你是资深的系统架构与业务分析专家。请结合我们在当前对话中已经讨论的需求内容，以及项目现有代码结构（保持只读，不要修改任何文件），梳理出清晰的端到端「业务流程」。
 
-${projectHint(ctx) || '【项目上下文】请结合当前工作区代码与上下文对话分析'}
+${projectHint(ctx) || '【项目上下文】请结合当前工作区代码与上下文对话分析'}${dbSection}
 
 【整理要求】
 1. 识别参与该业务的核心角色/端（actors，如：用户、前端页面、订单服务、库存服务、第三方回调）。
@@ -73,13 +111,14 @@ ${projectHint(ctx) || '【项目上下文】请结合当前工作区代码与上
 
 function buildApiFlowPrompt(ctx = {}) {
   const entryLine = ctx.entryRel ? `【参考入口文件】${ctx.entryRel}\n` : '';
+  const dbSection = dbDesignHint(ctx);
   const bizSection = ctx.bizFlow
     ? `\n【已确认的业务流程 JSON（以此为准进行接口拆分与设计）】\n\`\`\`json\n${JSON.stringify(ctx.bizFlow, null, 2)}\n\`\`\`\n`
     : '';
   return `你是全栈架构与代码链路分析专家。请结合已确认的业务流程和项目现有源码（保持只读，不要修改任何文件），设计或梳理出该需求涉及的每一个接口的完整前后端「节点流程图」。
 
 ${projectHint(ctx)}
-${entryLine}${bizSection}
+${entryLine}${dbSection}${bizSection}
 【分析与设计步骤】
 1. 列出满足上述业务流程所需的每个交互功能/API 接口（含需新增、修改或复用的接口）。
 2. 对每个功能，追踪或设计前端侧：Vue 事件绑定 → API 封装函数 → 实际的 HTTP method + url（若文件尚待新建，在行号处标注「待新建」）。
@@ -91,7 +130,7 @@ ${entryLine}${bizSection}
 【输出要求】
 最后一条消息中只输出一个 \`\`\`json 代码块，结构如下（全部字段必填，无可填空数组/null）：
 {
-  "file": "${ctx.requirementName || ctx.entryRel || '需求接口设计'}",
+  "file": ${JSON.stringify(String(ctx.requirementName || ctx.entryRel || '需求接口设计'))},
   "functions": [
     {
       "id": "唯一短id",
@@ -122,15 +161,16 @@ ${entryLine}${bizSection}
 }
 
 function buildTasksPrompt(ctx = {}) {
+  const dbSection = dbDesignHint(ctx);
   const bizSection = ctx.bizFlow
     ? `\n【已确认的业务流程】\n\`\`\`json\n${JSON.stringify(ctx.bizFlow, null, 2)}\n\`\`\`\n`
     : '';
   const apiSection = ctx.apiFlow
     ? `\n【已确认的接口节点流程图】\n\`\`\`json\n${JSON.stringify(ctx.apiFlow, null, 2)}\n\`\`\`\n`
     : '';
-  return `你是技术负责人。请基于已确认的业务流程和接口节点流程图，将本需求的开发工作拆分为可由**子代理并行实现**的工程任务清单（保持只读，不要修改任何文件）。
+  return `你是技术负责人。请基于已确认的业务流程和接口节点流程图，将本需求的开发工作拆分为依赖关系明确的工程任务清单（保持只读，不要修改任何文件）。
 
-${projectHint(ctx)}${bizSection}${apiSection}
+${projectHint(ctx)}${dbSection}${bizSection}${apiSection}
 【拆分原则】
 1. 尽量让没有依赖关系的任务可以并行执行，并且**不同并行任务负责修改的文件路径（files）互不重叠**，避免并发写入冲突。
 2. 如有强前置依赖（例如先建表/先定义 DTO 或公共接口，再写上层调用），用 deps 明确列出前置任务 id。
@@ -156,6 +196,7 @@ ${projectHint(ctx)}${bizSection}${apiSection}
 }
 
 function buildImplementPrompt(ctx = {}) {
+  const dbSection = dbDesignHint(ctx);
   const apiSection = ctx.apiFlow
     ? `\n【已确认的接口设计契约】\n\`\`\`json\n${JSON.stringify(ctx.apiFlow, null, 2)}\n\`\`\`\n`
     : '';
@@ -164,9 +205,9 @@ function buildImplementPrompt(ctx = {}) {
     : '';
   return `现在进入【功能实现】阶段。请严格依据下方已确认的接口设计和任务清单落地代码实现。
 
-${projectHint(ctx)}${apiSection}${tasksSection}
+${projectHint(ctx)}${dbSection}${apiSection}${tasksSection}
 【执行规范】
-1. **子代理并行实现**：使用原生子代理工具（Agent）按任务清单调度实现——无依赖或依赖已完成的任务尽量并行派发；每个子代理严格只修改自己任务 \`files\` 范围内的文件，禁止越界改写其他并行任务的文件。
+1. **按依赖顺序实现**：先完成前置任务，每项任务只修改其 files 范围内的文件。
 2. **安全约束**：禁止执行破坏性命令（如 \`rm -rf\`、\`git reset --hard\` 等）；如项目已有构建或单测命令，请在实现完成后运行验证。
 3. **如实汇报**：如某任务部分完成或遇到阻塞，在汇总中如实标记 \`partial\` / \`failed\` 并说明原因。
 
@@ -209,8 +250,6 @@ ${draft}
 
 /* ---------------- 数据库表设计（dbDesign，v1.2） ---------------- */
 
-const DB_DIALECT_LABEL = { mysql: 'MySQL 8.0', postgresql: 'PostgreSQL 16' };
-
 /**
  * 表设计提示词：ctx.dbDialect 目标方言；ctx.dbDesign + ctx.dbAdjust 存在时为「调整模式」，
  * 要求模型在现有契约基础上做最小改动并输出完整契约（而非差异）。
@@ -227,11 +266,11 @@ ${projectHint(ctx) || '【项目上下文】请结合当前工作区代码与上
 ${adjust}
 【项目规范（必须遵守）】
 1. **表之间不建物理外键**：不输出 FOREIGN KEY / CONSTRAINT 约束；引用关系用普通字段 + 索引表达，并在字段 comment 中写明「引用 表名.字段名」。
-2. 先梳理现有库表（实体类 / Mapper / 建表 SQL / 迁移脚本）：直接复用的标 existing，在现有表上新增或修改字段的标 modified，全新的表标 new。
+2. 先梳理现有库表（实体类 / Mapper / 建表 SQL / 迁移脚本）：直接复用的标 existing，在现有表上新增或修改字段的标 modified（并在新增或修改的字段上填写可选 "change": "added" 或 "modified"，未改字段省略），全新的表标 new。
 3. 命名：表名、字段名使用小写 snake_case；每张表必须有主键；审计字段统一 created_at / updated_at。
 4. 每个字段给出类型、是否可空、默认值（无则 null）、注释；高频查询条件与引用字段用 indexes 给出索引。
 5. 关联（relations）：from 为持有引用字段的子表，to 为被引用的父表；cardinality 取 1:1 / N:1 / N:M；kind 取 direct（有引用字段）/ indirect（经中间表间接关联，columns 为空数组）；onDelete 为应用层删除策略：restrict 限制删除 / cascade 级联删除 / set_null 置空引用 / none 不处理。
-6. 拿不准的点放入 openQuestions，不要编造。
+6. 拿不准的点放入 openQuestions（纯字符串数组），并同步在 openQuestionOptions 中为每条问题提供 why 影响说明及 2~4 个可点选选项（每项含 label、desc，每题最多 1 个 suggested: true 作为推荐项），不要编造。
 
 【输出要求】
 最后一条消息中只输出一个 \`\`\`json 代码块，结构如下（全部字段必填，无可填空数组/null；不要出现 foreignKey、constraint 等物理外键字段）：
@@ -246,7 +285,7 @@ ${adjust}
       "purpose": "用途说明",
       "status": "new|existing|modified",
       "fields": [
-        { "name": "字段名", "type": "BIGINT / VARCHAR(64) / DECIMAL(10,2) / DATETIME", "nullable": false, "default": null, "pk": false, "autoIncrement": false, "unique": false, "comment": "字段注释" }
+        { "name": "字段名", "type": "BIGINT / VARCHAR(64) / DECIMAL(10,2) / DATETIME", "nullable": false, "default": null, "pk": false, "autoIncrement": false, "unique": false, "comment": "字段注释", "change": "可选：added|modified（仅 modified 表填写）" }
       ],
       "indexes": [
         { "name": "索引名", "columns": ["字段名"], "unique": false }
@@ -256,7 +295,17 @@ ${adjust}
   "relations": [
     { "id": "唯一短id（如 rel_order_coupon_order）", "from": { "table": "子表id", "columns": ["引用字段"] }, "to": { "table": "父表id", "columns": ["被引用字段"] }, "cardinality": "N:1", "kind": "direct", "onDelete": "restrict", "desc": "关系说明" }
   ],
-  "openQuestions": ["待确认问题"]
+  "openQuestions": ["待确认问题"],
+  "openQuestionOptions": [
+    {
+      "question": "与 openQuestions 对应的待确认问题",
+      "why": "一句话说明为什么需要确认及影响面",
+      "options": [
+        { "label": "推荐方案", "desc": "简洁说明利弊或影响", "suggested": true },
+        { "label": "备选方案", "desc": "简洁说明利弊或影响", "suggested": false }
+      ]
+    }
+  ]
 }`;
 }
 
@@ -298,15 +347,19 @@ export function extractJsonWith(text, isValid, hintKey = '') {
     if (isValid(parsed)) return parsed;
   }
   const budget = { left: 8_000_000 };
+  let lastValid = null;
   for (let start = text.indexOf('{'); start >= 0; start = text.indexOf('{', start + 1)) {
     const end = matchingBrace(text, start, budget);
     if (end < 0) { if (budget.left <= 0) break; continue; }
     const candidate = text.slice(start, end + 1);
     if (hintKey && !candidate.includes(hintKey)) continue;
     const parsed = tryParse(candidate);
-    if (isValid(parsed)) return parsed;
+    if (isValid(parsed)) {
+      lastValid = parsed;
+      start = end;
+    }
   }
-  return null;
+  return lastValid;
 }
 
 /* ---------------- 各阶段契约校验与归一化 ---------------- */
@@ -461,21 +514,105 @@ function normalizeDigest(raw) {
 /* ---------------- 数据库表设计契约（v1.2） ---------------- */
 
 const isDbDesign = p => !!p && Array.isArray(p.tables) && p.tables.length > 0;
-const DB_FIELD_DEFAULTS = f => ({
-  name: f.name,
-  type: f.type || 'VARCHAR(64)',
-  nullable: f.pk ? false : !!f.nullable,
-  default: f.default == null ? '' : String(f.default),
-  pk: !!f.pk,
-  autoIncrement: !!f.autoIncrement,
-  unique: !!f.unique,
-  comment: f.comment || ''
-});
+const FIELD_CHANGE_MAP = {
+  added: 'added',
+  add: 'added',
+  new: 'added',
+  modified: 'modified',
+  mod: 'modified',
+  changed: 'modified',
+};
+const DB_FIELD_DEFAULTS = f => {
+  const change = FIELD_CHANGE_MAP[String(f.change ?? '').trim().toLowerCase()];
+  return {
+    name: String(f.name ?? '').trim(),
+    type: String(f.type || 'VARCHAR(64)'),
+    nullable: f.pk ? false : !!f.nullable,
+    default: f.default == null ? '' : String(f.default),
+    pk: !!f.pk,
+    autoIncrement: !!f.autoIncrement,
+    unique: !!f.unique,
+    comment: String(f.comment ?? ''),
+    ...(change ? { change } : {}),
+  };
+};
 
 /**
  * 归一化表设计契约：丢弃物理外键字段（项目规范），修正字段默认值、过滤悬空索引列与关联，
  * 表 / 字段 / 索引 / 关联 id 去重；表引用可按 id 或表名解析。
  */
+function normalizeDbQuestionOptions(list) {
+  const seen = new Set();
+  let hasSuggested = false;
+  return (Array.isArray(list) ? list : []).map(item => {
+    if (typeof item === 'string') {
+      const label = item.trim();
+      if (!label || seen.has(label)) return null;
+      seen.add(label);
+      return { label, desc: '', suggested: false };
+    }
+    const o = obj(item);
+    const label = String(o.label ?? o.text ?? o.title ?? '').trim();
+    if (!label || seen.has(label)) return null;
+    seen.add(label);
+    const wantsSuggested = !!(o.suggested || o.recommended);
+    const suggested = wantsSuggested && !hasSuggested;
+    if (suggested) hasSuggested = true;
+    return {
+      label,
+      desc: String(o.desc ?? o.description ?? o.reason ?? '').trim(),
+      suggested,
+    };
+  }).filter(Boolean).slice(0, 6);
+}
+
+function normalizeDbOpenQuestions(raw) {
+  const openQuestions = [];
+  const seenQ = new Set();
+  const metaByQ = new Map();
+  const addQuestion = q => {
+    const text = String(q ?? '').trim();
+    if (!text || seenQ.has(text)) return text && seenQ.has(text) ? text : '';
+    seenQ.add(text);
+    openQuestions.push(text);
+    return text;
+  };
+  const addMeta = (q, item) => {
+    const text = String(q ?? '').trim();
+    if (!text) return;
+    const why = String(item.why ?? item.reason ?? '').trim();
+    const options = normalizeDbQuestionOptions(item.options ?? item.choices);
+    if (!why && !options.length) return;
+    const prev = metaByQ.get(text);
+    if (!prev || (!prev.options.length && options.length)) {
+      metaByQ.set(text, {
+        question: text,
+        why: why || prev?.why || '',
+        options: options.length ? options : (prev?.options || []),
+      });
+    }
+  };
+  for (const entry of Array.isArray(raw.openQuestions) ? raw.openQuestions : []) {
+    if (typeof entry === 'string') {
+      addQuestion(entry);
+    } else if (entry && typeof entry === 'object') {
+      const q = addQuestion(entry.question ?? entry.text ?? '');
+      if (q) addMeta(q, entry);
+    }
+  }
+  for (const entry of Array.isArray(raw.openQuestionOptions) ? raw.openQuestionOptions : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const q = String(entry.question ?? entry.text ?? '').trim();
+    if (!q) continue;
+    addQuestion(q);
+    addMeta(q, entry);
+  }
+  const openQuestionOptions = openQuestions
+    .map(q => metaByQ.get(q))
+    .filter(Boolean);
+  return { openQuestions, openQuestionOptions };
+}
+
 function normalizeDbDesign(raw) {
   raw = obj(raw);
   if (!isDbDesign(raw)) return null;
@@ -543,12 +680,14 @@ function normalizeDbDesign(raw) {
       desc: String(r.desc || '')
     };
   }).filter(Boolean);
+  const { openQuestions, openQuestionOptions } = normalizeDbOpenQuestions(raw);
   return {
     dialect,
     summary: String(raw.summary || ''),
     tables,
     relations,
-    openQuestions: strArr(raw.openQuestions)
+    openQuestions,
+    ...(openQuestionOptions.length ? { openQuestionOptions } : {}),
   };
 }
 

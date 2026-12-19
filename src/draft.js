@@ -331,10 +331,10 @@ function tryParse(text) {
   try { return JSON.parse(text.replace(/,\s*([}\]])/g, '$1')); } catch { return null; }
 }
 
-/** 从一段文字里找出第一个 JSON 信封：带 entries 的对象（或直接是条目数组）；忽略字符串里的括号。 */
-function findEnvelope(source) {
+/** 找出带指定字段的 JSON 信封，忽略字符串里的括号。旧版 entries 也允许直接返回数组。 */
+export function findEnvelope(source, field = 'entries') {
   const text = String(source || '');
-  if (text.trim().startsWith('[')) {
+  if (field === 'entries' && text.trim().startsWith('[')) {
     const list = tryParse(text.trim());
     if (Array.isArray(list)) return { entries: list, summary: '' };
   }
@@ -357,7 +357,7 @@ function findEnvelope(source) {
       else if (ch === '}' && --depth === 0) {
         const obj = tryParse(text.slice(start, i + 1));
         if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          if (Object.hasOwn(obj, 'entries')) return obj;
+          if (Object.hasOwn(obj, field)) return obj;
           // 已完整解析的非信封对象：跳过其内部嵌套花括号，避免重复扫描
           start = i;
         }

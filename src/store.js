@@ -1,5 +1,10 @@
 import { reactive, computed } from 'vue';
 import {
+  emptyDiscussion, discussionNotes, buildDiscussionPrompt, parseDiscussionReply,
+  applyDiscussionReply, commitDiscussion, editDocument, mergeAffects, resolveDecisionConflict,
+} from './discussion.js';
+import { createFlowFromMarkdown, readBusinessFlow } from './discussion-flow.js';
+import {
   WORKFLOW_STAGES,
   ENABLED_STAGES,
   STAGE_LABELS,
@@ -16,7 +21,20 @@ import {
   entriesFromText, sameText, parseDraftReply, buildDraftPrompt, pendingCount, isDraftFinalized,
   MAX_ENTRY_CHARS, MAX_DRAFT_ENTRIES, DRAFT_LOG_LIMIT,
 } from './draft.js';
-import { diffDbDesign, diffCount, makeField, makeTable, nextId, tableOf, DB_EDIT_KEYS, DB_DIALECTS, DIALECT_LABEL } from './db-design.js';
+import {
+  diffDbDesign, diffCount, makeField, makeTable, nextId, tableOf,
+  lintDbDesign, buildDdl, buildMigrationDdl,
+  DB_EDIT_KEYS, DB_DIALECTS, DIALECT_LABEL,
+} from './db-design.js';
+import {
+  createRunState,
+  transitionRun,
+  isRunActive,
+  TERMINAL_RUN_STATES,
+  normalizeUsage,
+} from './stores/run-fsm.js';
+import { createUndoStack } from './stores/undo-stack.js';
+import { hashArtifact, createLineage, computeStageStaleness } from '../shared/artifact-dag.mjs';
 
 const api = window.api;
 
@@ -52,12 +70,17 @@ export const S = reactive({
   dbOnlyRelated: false,  // ER 图「只看关联」
   dbEditing: false,      // 表详情编辑模式（FR-19）
   dbDialect: 'mysql',    // 目标方言（FR-9），生成结果到达时按 AI 识别结果同步
-  dbChanges: {},         // [sessionId] -> { summary, count } 变更摘要（FR-22），关闭或下次生成时替换
+  dbChanges: {},         // [sessionId] -> { summary, count, baseline } 变更摘要（FR-22），随会话持久化
   dbManual: {},          // [sessionId] -> true 表设计被手动修改过（FR-20）
+  dbSchemaByRoot: {},    // [projectRoot] -> workspaceIndex.existingSchema（内存缓存，用于识别相对于现有库表的字段增改）
   toast: '',
   toastAction: null,      // 当前提示条上的操作（如删除后的「撤销」），随提示一起清除
   toastDuration: 2600,    // 最近一次提示条的停留毫秒数（供 ToastStack 遵守撤销/长提示时长）
   toastSeq: 0,            // 单调序号：连续相同文案也能触发入栈
+  // v2 架构状态（多需求/多阶段流式运行态、表设计撤销栈计数、工作区索引缓存）
+  runs: {},               // "${sessionId}:${stage}" (兼容旧 [sessionId]) -> runFsmState
+  dbUndoRev: 0,           // 撤销/重做栈变更计数（驱动 canUndoDb / canRedoDb 响应式更新）
+  workspaceIndex: null,   // 缓存的 workspaceIndex 结果
 });
 
 export const activeSession = () => S.sessions.find(s => s.id === S.activeId) || null;
@@ -70,6 +93,137 @@ export const currentImplement = () => activeSession()?.stages?.implement?.data |
 export const currentDbDesign = () => activeSession()?.stages?.dbDesign?.data || null;
 export const dbDialectOf = () => DB_DIALECTS.some(d => d.value === S.dbDialect) ? S.dbDialect : (currentDbDesign()?.dialect || 'mysql');
 export const setTerminalState = (state) => { Object.assign(S.terminal, state); };
+
+const DB_HISTORY_LIMIT = 10;
+const DOWNSTREAM_STAGES = new Set(['bizFlow', 'apiFlow', 'tasks', 'implement']);
+const dbUndoStack = createUndoStack({ limit: 40 });
+
+function clearDbUndoStack() {
+  dbUndoStack.clear();
+  S.dbUndoRev += 1;
+}
+
+function runSlotKey(sessionId, stage) {
+  const st = String(stage || '').trim();
+  return st ? `${sessionId}:${st}` : String(sessionId);
+}
+
+function runsForSession(sessionId) {
+  if (sessionId == null) return [];
+  const sidStr = String(sessionId);
+  const out = [];
+  for (const [key, run] of Object.entries(S.runs)) {
+    if (!run || typeof run !== 'object') continue;
+    if (
+      key === sidStr ||
+      key.startsWith(`${sidStr}:`) ||
+      (run.sessionId != null && String(run.sessionId) === sidStr)
+    ) {
+      out.push({ key, run });
+    }
+  }
+  return out;
+}
+
+export const activeRun = () => {
+  const s = activeSession();
+  if (!s) return null;
+  const stage = s.stage || 'discuss';
+  const entries = runsForSession(s.id);
+  if (!entries.length) return null;
+  const activeForStage = entries.find(({ run }) => isRunActive(run) && run.stage === stage);
+  if (activeForStage) return activeForStage.run;
+  const activeAny = entries
+    .filter(({ run }) => isRunActive(run))
+    .sort((a, b) => (Number(b.run.startedAt) || 0) - (Number(a.run.startedAt) || 0));
+  if (activeAny.length) return activeAny[0].run;
+  const recentForStage = entries
+    .filter(({ run }) => run.stage === stage)
+    .sort((a, b) => (Number(b.run.finishedAt || b.run.startedAt) || 0) - (Number(a.run.finishedAt || a.run.startedAt) || 0));
+  if (recentForStage.length) return recentForStage[0].run;
+  return S.runs[s.id] || null;
+};
+export const backgroundRunningCount = computed(() =>
+  Object.values(S.runs).filter(r => isRunActive(r)).length
+);
+export const currentDbLint = computed(() => {
+  const d = currentDbDesign();
+  return d ? lintDbDesign(d, { dialect: dbDialectOf() }) : [];
+});
+export const currentDbHistory = computed(() =>
+  activeSession()?.stages?.dbDesign?.history || []
+);
+export const canUndoDb = computed(() => {
+  void S.dbUndoRev;
+  return dbUndoStack.canUndo();
+});
+export const canRedoDb = computed(() => {
+  void S.dbUndoRev;
+  return dbUndoStack.canRedo();
+});
+
+function discussVersionOf(s) {
+  if (s?.discussion?.version) return s.discussion.version;
+  const d = s?.draft;
+  if (!d || typeof d !== 'object') return 0;
+  return GUIDE_KEYS.reduce((sum, k) => sum + (Number(d[k]?.version) || 0), 0);
+}
+
+/** 只比较进入下游的需求内容。历史需求首次载入时沿用旧指纹，避免把迁移本身视为业务变化。 */
+function discussContentHash(s) {
+  if (!s || typeof s !== 'object') return hashArtifact(null);
+  if (s.discussion?.version) {
+    return s.discussion.headHash || hashArtifact(discussionNotes(s.discussion));
+  }
+  return hashArtifact(plain({
+    guide: s.guide || createEmptyGuide(),
+    notes: String(s.notes || '').trim(),
+    profile: s.profile || createEmptyProfile(),
+    openQuestions: Array.isArray(s.openQuestions) ? s.openQuestions : [],
+  }));
+}
+
+function currentUpstreamHeads(s) {
+  if (!s) return {};
+  const heads = {
+    discuss: { version: discussVersionOf(s), hash: discussContentHash(s) },
+  };
+  for (const st of ['dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']) {
+    const slot = s.stages?.[st];
+    if (slot?.data) {
+      heads[st] = {
+        version: (Array.isArray(slot.history) ? slot.history.length : 0) + 1,
+        hash: hashArtifact(plain(slot.data)),
+      };
+    }
+  }
+  return heads;
+}
+
+/** 计算阶段相对于上游最新产物的过时状态；无 lineage 的旧版会话一律视为 fresh，不误报。 */
+export function stageStaleness(stage, s = activeSession()) {
+  if (!s || !stage || !s.stages?.[stage]) return { status: 'missing', reasons: [] };
+  const slot = s.stages[stage];
+  if (!slot.data) return { status: 'missing', reasons: [] };
+  if (!slot.lineage || !slot.lineage.upstream) return { status: 'fresh', reasons: [] };
+  try {
+    return computeStageStaleness(stage, slot, currentUpstreamHeads(s));
+  } catch {
+    return { status: 'fresh', reasons: [] };
+  }
+}
+
+/** 忽略上游变更，将阶段血缘对齐到当前上游哈希并落盘。 */
+export function markStageFresh(stage, s = activeSession()) {
+  if (!s || !stage || !s.stages?.[stage]?.data) return false;
+  try {
+    s.stages[stage].lineage = createLineage(stage, currentUpstreamHeads(s));
+    persistSessions();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const stats = computed(() => {
   const fns = currentFunctions();
@@ -89,11 +243,76 @@ export const stats = computed(() => {
   };
 });
 
+function parseEventTimestamp(event) {
+  const direct = event?.at ?? event?.ts;
+  if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+  if (typeof direct === 'string' && direct.trim()) {
+    const parsed = Date.parse(direct);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (event?.createdAt != null) {
+    if (typeof event.createdAt === 'number' && Number.isFinite(event.createdAt)) return event.createdAt;
+    const parsed = Date.parse(String(event.createdAt));
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
 /* ---------------- 初始化 ---------------- */
 let unwireEvents = null;
+let unwireRunEvents = null;
 let beforeUnloadWired = false;
 
+function hydrateDaemonRun(item) {
+  if (!item || typeof item !== 'object') return;
+  const status = String(item.status || '').trim();
+  if (!isRunActive({ status })) return;
+  const sessionKey = resolveRunSessionKey(item);
+  if (sessionKey == null) return;
+  const runId = item.runId ?? item.id ?? null;
+  const stage = item.stage ?? null;
+  const slotKey = runSlotKey(sessionKey, stage);
+  const existing = S.runs[slotKey];
+  if (existing && runId && existing.requestId === runId && existing.status !== 'idle') return;
+  let usage = item.usage && typeof item.usage === 'object' ? normalizeUsage(item.usage) : null;
+  if (!usage) {
+    const rawUsage = {};
+    if (Number(item.inputTokens) > 0) rawUsage.inputTokens = Number(item.inputTokens);
+    if (Number(item.outputTokens) > 0) rawUsage.outputTokens = Number(item.outputTokens);
+    if (Number(item.cacheReadTokens) > 0) rawUsage.cacheReadTokens = Number(item.cacheReadTokens);
+    if (Number(item.cacheCreationTokens) > 0) rawUsage.cacheCreationTokens = Number(item.cacheCreationTokens);
+    if (Number(item.costUsd) > 0) rawUsage.costUsd = Number(item.costUsd);
+    if (typeof item.model === 'string' && item.model.trim()) rawUsage.model = item.model.trim();
+    if (Object.keys(rawUsage).length) usage = normalizeUsage(rawUsage);
+  }
+  const startedAt = parseEventTimestamp({ at: item.startedAt, createdAt: item.createdAt });
+  S.runs[slotKey] = createRunState({
+    status,
+    requestId: runId,
+    sessionId: sessionKey,
+    stage,
+    guideKey: item.guideKey ?? null,
+    repairAttempt: Number(item.repairAttempts) || 0,
+    usage,
+    startedAt,
+    error: typeof item.error === 'string' ? item.error : '',
+  });
+}
+
+function hydrateActiveDaemonRuns() {
+  if (typeof api?.runList !== 'function') return;
+  try {
+    Promise.resolve(api.runList({ activeOnly: true }))
+      .then(res => {
+        const items = Array.isArray(res) ? res : (Array.isArray(res?.runs) ? res.runs : []);
+        for (const item of items) hydrateDaemonRun(item);
+      })
+      .catch(() => {});
+  } catch { /* ignore daemon unavailable */ }
+}
+
 export async function initApp() {
+  S.dbManual = {};
   const settled = await Promise.allSettled([
     api.getConfig(), api.loadSessions(), api.loadLayouts(), api.claudeCheck()
   ]);
@@ -118,10 +337,15 @@ export async function initApp() {
     root: S.config.root,
     activeId: S.activeId
   });
+  for (const s of canonical.sessions) {
+    if (s.stages?.dbDesign?.manual) S.dbManual[s.id] = true;
+    if (s.stages?.dbDesign?.changes) S.dbChanges[s.id] = plain(s.stages.dbDesign.changes);
+  }
   S.sessions = canonical.sessions;
   S.activeId = canonical.activeId;
   S.sessionSeq = Math.max(0, ...S.sessions.map(s => Number(s.id) || 0));
   syncDbSessionUi(activeSession());
+  hydrateActiveDaemonRuns();
 
   // 关闭窗口或刷新前同步排入主进程保存队列，避免最后 300ms 防抖期内的修改丢失
   if (!beforeUnloadWired && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -226,8 +450,277 @@ function abortSessionRequest(s) {
   persistSessions();
 }
 
+function invalidateDownstreamConfirmed(s, stage) {
+  const idx = WORKFLOW_STAGES.indexOf(stage);
+  if (idx < 0 || !s?.stages) return;
+  for (let i = idx + 1; i < WORKFLOW_STAGES.length; i++) {
+    if (s.stages[WORKFLOW_STAGES[i]]) s.stages[WORKFLOW_STAGES[i]].confirmed = false;
+  }
+}
+
+function applyDigestResult(s, data) {
+  if (!s || !data || typeof data !== 'object') return false;
+  const p = s.profile || createEmptyProfile();
+  for (const k of ['goal', 'background', 'scope', 'constraints']) {
+    if (typeof data[k] === 'string') p[k] = data[k].trim();
+  }
+  const strings = values => values.map(x => String(x ?? '').trim()).filter(Boolean);
+  if (Array.isArray(data.acceptance)) p.acceptance = strings(data.acceptance);
+  if (Array.isArray(data.openQuestions)) s.openQuestions = strings(data.openQuestions);
+  s.profile = p;
+  return true;
+}
+
+/** 统一阶段结果落地逻辑，供 legacy terminal:event 与 v2 run:completed 共享 */
+function applyStageResult(s, stage, data, { source = 'ai' } = {}) {
+  if (!s || !stage || !data || typeof data !== 'object') return false;
+  if (stage === 'digest') {
+    if (!applyDigestResult(s, data)) return false;
+    persistSessions();
+    return true;
+  }
+  if (!s.stages?.[stage]) return false;
+  const prevSlot = s.stages[stage];
+  const prevData = prevSlot.data;
+  const nowIso = new Date().toISOString();
+  const nextSlot = { data, confirmed: false, updatedAt: nowIso };
+  if (stage === 'dbDesign') {
+    const prevHistory = Array.isArray(prevSlot.history) ? prevSlot.history.slice() : [];
+    const prevManual = !!(prevSlot.manual || S.dbManual[s.id]);
+    if (prevData) {
+      const nextVer = prevHistory.length
+        ? Math.max(...prevHistory.map(h => Number(h.version) || 0)) + 1
+        : 1;
+      prevHistory.unshift({
+        version: nextVer,
+        at: prevSlot.updatedAt || nowIso,
+        source: prevManual ? 'manual' : (prevSlot.source || 'ai'),
+        data: plain(prevData),
+        lineage: prevSlot.lineage ? plain(prevSlot.lineage) : null,
+      });
+    }
+    nextSlot.history = prevHistory.slice(0, DB_HISTORY_LIMIT);
+    nextSlot.lineage = createLineage('dbDesign', currentUpstreamHeads(s));
+    nextSlot.manual = false;
+    nextSlot.source = source;
+  } else {
+    try {
+      nextSlot.lineage = createLineage(stage, currentUpstreamHeads(s));
+    } catch { /* 非 DAG 阶段跳过 */ }
+  }
+  s.stages[stage] = nextSlot;
+  invalidateDownstreamConfirmed(s, stage);
+  S.dataRev += 1;
+  if (stage === 'dbDesign') onDbDesignArrived(s, prevData, data);
+  persistSessions();
+  return true;
+}
+
+function formatRunErrorItems(errors) {
+  if (!Array.isArray(errors)) return undefined;
+  return errors.map(e => {
+    if (typeof e === 'string') return e;
+    if (e && typeof e === 'object') {
+      const msg = String(e.message ?? e.error ?? '').trim();
+      const loc = e.path && e.path !== '$' ? `${e.path}: ` : '';
+      return msg ? `${loc}${msg}` : JSON.stringify(e);
+    }
+    return String(e ?? '');
+  }).filter(Boolean);
+}
+
+function resolveRunSession(event) {
+  if (!event || typeof event !== 'object') return null;
+  const candidates = [event.sessionId, event.requirementId, event.providerSessionId]
+    .filter(v => v != null && v !== '')
+    .map(String);
+  for (const cand of candidates) {
+    const match = S.sessions.find(x =>
+      (x.daemonRequirementId && String(x.daemonRequirementId) === cand) ||
+      String(x.id) === cand ||
+      (x.claudeId && String(x.claudeId) === cand)
+    );
+    if (match) return match;
+  }
+  return null;
+}
+
+function resolveRunSessionKey(event) {
+  const matched = resolveRunSession(event);
+  if (matched) return matched.id;
+  const reqId = event?.runId ?? event?.requestId;
+  if (reqId != null && reqId !== '') {
+    for (const r of Object.values(S.runs)) {
+      if (r && (r.requestId === reqId || r.runId === reqId) && r.sessionId != null) {
+        return r.sessionId;
+      }
+    }
+  }
+  const fallback = [event?.sessionId, event?.requirementId, event?.providerSessionId]
+    .find(v => v != null && v !== '');
+  return fallback ?? null;
+}
+
+function findRunSlotKey(sessionKey, stage, requestId) {
+  if (requestId != null && requestId !== '') {
+    for (const [k, r] of Object.entries(S.runs)) {
+      if (r && (r.requestId === requestId || r.runId === requestId)) return k;
+    }
+  }
+  if (stage) return runSlotKey(sessionKey, stage);
+  const existingForSession = runsForSession(sessionKey).find(({ run }) => isRunActive(run));
+  if (existingForSession) return existingForSession.key;
+  return runSlotKey(sessionKey, null);
+}
+
+function adaptRunEvent(event, sessionKey) {
+  if (!event || typeof event !== 'object' || typeof event.type !== 'string') return null;
+  const reqId = event.runId ?? event.requestId ?? null;
+  const at = parseEventTimestamp(event);
+  const usage = event.usage && typeof event.usage === 'object' ? normalizeUsage(event.usage) : undefined;
+  const base = {
+    requestId: reqId,
+    sessionId: sessionKey,
+    stage: event.stage ?? null,
+    guideKey: event.guideKey ?? null,
+    at,
+  };
+  switch (event.type) {
+    case 'run:queued':
+      return { ...base, type: 'SUBMIT' };
+    case 'run:started':
+      return { ...base, type: 'START' };
+    case 'agent:tool_start':
+      return {
+        ...base,
+        type: 'TOOL_START',
+        id: event.toolUseId ?? event.id ?? event.toolId,
+        name: event.toolName ?? event.name ?? event.tool ?? 'tool',
+        input: event.input ?? null,
+      };
+    case 'agent:tool_end':
+      return {
+        ...base,
+        type: 'TOOL_END',
+        id: event.toolUseId ?? event.id ?? event.toolId,
+        name: event.toolName ?? event.name ?? event.tool,
+      };
+    case 'agent:thinking':
+      return {
+        ...base,
+        type: 'THINKING',
+        ...(event.partial ? { delta: event.text ?? event.delta ?? '' } : { text: event.text ?? event.delta ?? '' }),
+      };
+    case 'agent:text_delta':
+      return { ...base, type: 'TEXT_DELTA', delta: event.delta ?? event.text ?? '' };
+    case 'agent:usage':
+      return { ...base, type: 'USAGE', usage };
+    case 'contract:validating':
+      return { ...base, type: 'VALIDATING' };
+    case 'contract:repairing':
+      return {
+        ...base,
+        type: 'REPAIRING',
+        attempt: event.attempt,
+        errors: formatRunErrorItems(event.errors),
+        error: event.error,
+      };
+    case 'run:completed':
+      return {
+        ...base,
+        type: 'COMPLETE',
+        result: event.data !== undefined ? event.data : event.result,
+        usage,
+      };
+    case 'run:failed':
+      return {
+        ...base,
+        type: 'FAIL',
+        error: event.error ?? event.message,
+        errors: formatRunErrorItems(event.errors),
+      };
+    case 'run:canceling':
+      return { ...base, type: 'CANCEL_REQUEST' };
+    case 'run:canceled':
+      return { ...base, type: 'CANCELED' };
+    default:
+      // 直接发送 run-fsm 大写事件（如 SUBMIT / START / TOOL_START 等）时原样透传。
+      return {
+        ...base,
+        ...event,
+        ...(usage ? { usage } : {}),
+        requestId: reqId ?? event.requestId ?? null,
+        sessionId: sessionKey,
+        at,
+      };
+  }
+}
+
+const TERMINAL_RUN_STATE_SET = new Set(TERMINAL_RUN_STATES);
+
+function handleRunEvent(event) {
+  const sessionKey = resolveRunSessionKey(event);
+  if (sessionKey == null) return;
+  const fsmEv = adaptRunEvent(event, sessionKey);
+  if (!fsmEv) return;
+  const slotKey = findRunSlotKey(sessionKey, fsmEv.stage, fsmEv.requestId);
+  let cur = S.runs[slotKey] || createRunState({ sessionId: sessionKey, stage: fsmEv.stage });
+  if (!fsmEv.stage && cur.stage) fsmEv.stage = cur.stage;
+  const isNewLaunch = fsmEv.type === 'SUBMIT' || fsmEv.type === 'START';
+  const hasMismatch = !!(cur.requestId && fsmEv.requestId && cur.requestId !== fsmEv.requestId);
+  if (hasMismatch && !isNewLaunch) return;
+  if (TERMINAL_RUN_STATE_SET.has(cur.status) && fsmEv.type === 'START') {
+    cur = transitionRun(cur, { type: 'RESET', init: { sessionId: sessionKey, stage: fsmEv.stage } });
+  } else if (cur.status === 'idle' && !['SUBMIT', 'START', 'RESET'].includes(fsmEv.type)) {
+    cur = transitionRun(cur, {
+      type: 'START',
+      requestId: fsmEv.requestId,
+      sessionId: sessionKey,
+      stage: fsmEv.stage,
+      guideKey: fsmEv.guideKey,
+      at: fsmEv.at,
+    });
+  }
+  const wasTerminal = TERMINAL_RUN_STATE_SET.has(cur.status);
+  const next = transitionRun(cur, fsmEv);
+  const stored = fsmEv.requestId && !next.requestId ? { ...next, requestId: fsmEv.requestId } : next;
+  S.runs[slotKey] = stored;
+
+  if (wasTerminal) return;
+  const session = resolveRunSession(event) || S.sessions.find(x => String(x.id) === String(sessionKey)) || null;
+  if (!session) return;
+  const active = session.id === S.activeId;
+
+  if (fsmEv.type === 'COMPLETE' && stored.status === 'completed') {
+    const stage = stored.stage || event.stage;
+    const resultData = event.data !== undefined ? event.data : event.result;
+    if (stage && resultData && typeof resultData === 'object') {
+      if (stage === 'digest') {
+        applyStageResult(session, 'digest', resultData);
+        session.claudeError = '';
+        if (active) showToast('✓ AI 已把讨论要点提炼进需求画像');
+      } else if (session.stages?.[stage]) {
+        applyStageResult(session, stage, resultData, { source: 'ai' });
+        session.claudeError = '';
+        if (!session.runningRequestId) session.status = 'done';
+        if (active) {
+          if (stage === 'apiFlow') S.currentFn = 'all';
+          showToast(`✓ ${STAGE_LABELS[stage] || stage}已生成`);
+        }
+      }
+    }
+  } else if (fsmEv.type === 'FAIL' && stored.status === 'failed') {
+    const errMsg = stored.error || String(event.error ?? event.message ?? '执行失败');
+    session.claudeError = errMsg;
+    if (!session.runningRequestId) session.status = 'error';
+    if (active) showToast(errMsg, 6000);
+  }
+}
+
 function wireEvents() {
   unwireEvents?.();
+  unwireRunEvents?.();
+  unwireRunEvents = typeof api?.onRunEvent === 'function' ? api.onRunEvent(handleRunEvent) : null;
   unwireEvents = api.onTerminalEvent(event => {
     if (!event) return;
     // 用量只跟随终端正在跑的会话，与请求跟踪无关（usage 事件不带 requestId，手动对话也会发）；
@@ -247,7 +740,22 @@ function wireEvents() {
     if (!event.ok) { failRequest(op, event.error || '本次请求执行失败，请重试'); return; }
 
     if (event.type === 'discussion') {
-      // 讨论请求只有草稿一种：起草、续写、改写。落地规则见 applyDraftReply。
+      if (op.fill?.kind === 'conversation') {
+        const d = s.discussion;
+        if (d.version !== op.fill.version || d.edit != null) {
+          failRequest(op, '需求已修改，未覆盖当前文档。请按新内容重试。');
+          return;
+        }
+        const reply = parseDiscussionReply(event.text);
+        if (!reply) { failRequest(op, '未收到完整的需求文档，已保留本次输入。'); return; }
+        if (!applyDiscussionReply(d, reply, op.fill.input)) {
+          failRequest(op, '回复与已有决定冲突，已保留原文档。请重试或重新讨论该决定。');
+          return;
+        }
+        endRequest(op);
+        return;
+      }
+      // 兼容旧版草稿请求。
       const outcome = applyDraftReply(s, op, String(event.text || '').trim());
       if (!outcome) { endRequest(op, { reported: true }); if (active) showToast(s.draftFailure.message, 6000); return; }
       endRequest(op);
@@ -259,29 +767,15 @@ function wireEvents() {
     if (!event.data) { failRequest(op, '未收到有效的阶段结果，请重试'); return; }
     // digest 只写需求画像，不改变阶段或下游确认状态。空数组是明确清空，不是忽略。
     if (stage === 'digest') {
-      const p = s.profile || createEmptyProfile();
-      for (const k of ['goal', 'background', 'scope', 'constraints']) {
-        if (typeof event.data[k] === 'string') p[k] = event.data[k].trim();
-      }
-      const strings = values => values.map(x => String(x ?? '').trim()).filter(Boolean);
-      if (Array.isArray(event.data.acceptance)) p.acceptance = strings(event.data.acceptance);
-      if (Array.isArray(event.data.openQuestions)) s.openQuestions = strings(event.data.openQuestions);
-      s.profile = p;
+      applyStageResult(s, 'digest', event.data);
       endRequest(op);
       if (active) showToast('✓ AI 已把讨论要点提炼进需求画像');
       return;
     }
 
     if (s.stages?.[stage]) {
-      const prevData = s.stages[stage].data;
-      s.stages[stage] = { data: event.data, confirmed: false, updatedAt: new Date().toISOString() };
-      const idx = WORKFLOW_STAGES.indexOf(stage);
-      for (let i = idx + 1; i < WORKFLOW_STAGES.length; i++) {
-        if (s.stages[WORKFLOW_STAGES[i]]) s.stages[WORKFLOW_STAGES[i]].confirmed = false;
-      }
-      S.dataRev += 1;
+      applyStageResult(s, stage, event.data, { source: 'ai' });
       endRequest(op);
-      if (stage === 'dbDesign') onDbDesignArrived(s, prevData, event.data);
       if (active) {
         if (stage === 'apiFlow') S.currentFn = 'all';
         showToast(`✓ ${STAGE_LABELS[stage] || stage}已生成`);
@@ -319,11 +813,13 @@ function saveSessionsSnapshot(sync = false) {
     frontend: s.frontend || S.config.frontend || '',
     backend: s.backend || S.config.backend || '',
     claudeId: s.claudeId || null,
+    daemonRequirementId: s.daemonRequirementId || undefined,
     stage: s.stage || 'discuss',
     stages: s.stages,
     profile: s.profile || createEmptyProfile(),
     guide: s.guide || createEmptyGuide(),
     draft: s.draft || createEmptyDraft(GUIDE_KEYS),
+    discussion: s.discussion,
     guideStep: Number.isInteger(s.guideStep) ? s.guideStep : 0,
     openQuestions: Array.isArray(s.openQuestions) ? s.openQuestions : [],
     claudeError: s.claudeError || '',
@@ -377,7 +873,13 @@ function syncDbSessionUi(s) {
   S.dbEditing = false;
   S.dbFilter = '';
   S.dbOnlyRelated = false;
-  const data = s?.stages?.dbDesign?.data || null;
+  const slot = s?.stages?.dbDesign || null;
+  const data = slot?.data || null;
+  if (s && slot?.manual) S.dbManual[s.id] = true;
+  else if (s) delete S.dbManual[s.id];
+  if (s && slot?.changes && !Object.prototype.hasOwnProperty.call(S.dbChanges, s.id)) {
+    S.dbChanges[s.id] = plain(slot.changes);
+  }
   if (!data) { S.dbSelected = null; S.dbDialect = 'mysql'; return; }
   S.dbDialect = data.dialect === 'postgresql' ? 'postgresql' : 'mysql';
   const ids = (data.tables || []).map(t => t.id);
@@ -385,9 +887,11 @@ function syncDbSessionUi(s) {
 }
 
 export function ensureSessionUuid(s) {
+  const before = s.claudeId;
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.claudeId || '')) {
     s.claudeId = crypto.randomUUID();
   }
+  if (before !== s.claudeId) persistSessions();
   return s.claudeId;
 }
 
@@ -411,6 +915,7 @@ export function createRequirement(name = '', notes = '') {
     profile: createEmptyProfile(),
     guide: createEmptyGuide(),
     draft: createEmptyDraft(GUIDE_KEYS),
+    discussion: emptyDiscussion(),
     guideStep: 0,
     openQuestions: [],
     status: 'idle',
@@ -425,6 +930,7 @@ export function createRequirement(name = '', notes = '') {
   S.currentFn = 'all';
   S.contextUsage = null;
   S.analyzing = false;
+  clearDbUndoStack();
   syncDbSessionUi(s);
   S.terminalFocusNonce += 1;
   persistSessions();
@@ -445,9 +951,14 @@ export function deleteRequirement(id) {
   const target = S.sessions[idx];
   const wasActive = S.activeId === id;
   abortSessionRequest(target);
+  for (const { key, run } of runsForSession(id)) {
+    if (isRunActive(run)) void cancelRun(run.requestId).then(() => {}, () => {});
+    else delete S.runs[key];
+  }
   S.sessions.splice(idx, 1);
   delete S.dbChanges[id];
   delete S.dbManual[id];
+  if (wasActive) clearDbUndoStack();
   purgeSessionLayouts(target.claudeId);
   if (removedDraftEntry?.sessionId === id) removedDraftEntry = null;
   if (wasActive) {
@@ -477,28 +988,90 @@ export function switchSession(id) {
   S.analyzing = s.status === 'running';
   S.layoutDirty = false;
   S.layoutHasSaved = !!S.layouts[layoutKey()];
+  clearDbUndoStack();
   syncDbSessionUi(s);
   persistSessions(true);
 }
 
 /* ---------------- 阶段流转与确认 ---------------- */
-/** v1.2：表设计结果到达 → 方言同步、选中表校正、变更摘要（重新生成 / 调整时对比上一版） */
+const schemaIndexPending = new Map();
+const schemaRetryTimers = new Map();
+
+function setDbChanges(s, value) {
+  if (!s) return;
+  if (value) {
+    S.dbChanges[s.id] = value;
+    if (s.stages?.dbDesign?.data) s.stages.dbDesign.changes = plain(value);
+  } else if (value === null) {
+    S.dbChanges[s.id] = null;
+    if (s.stages?.dbDesign) delete s.stages.dbDesign.changes;
+  } else {
+    delete S.dbChanges[s.id];
+    if (s.stages?.dbDesign) delete s.stages.dbDesign.changes;
+  }
+}
+
+/** 加载工作区现有库表基线（仅内存缓存，用于识别相对于现有库表新增/变更的字段） */
+export async function ensureDbSchemaBaseline(s = activeSession()) {
+  const root = String(s?.projectRoot || S.config.root || '').trim();
+  if (!root || typeof api?.workspaceIndex !== 'function') return null;
+  if (Object.prototype.hasOwnProperty.call(S.dbSchemaByRoot, root)) {
+    return S.dbSchemaByRoot[root];
+  }
+  if (schemaIndexPending.has(root)) return schemaIndexPending.get(root);
+  const task = (async () => {
+    try {
+      const res = await api.workspaceIndex(root);
+      if (res && res.ok !== false && res.existingSchema && Array.isArray(res.existingSchema.tables)) {
+        S.dbSchemaByRoot[root] = res.existingSchema;
+        S.workspaceIndex = res;
+        return res.existingSchema;
+      }
+      if (res?.ok === false && /未就绪/.test(String(res.error || '')) && !schemaRetryTimers.has(root)) {
+        const timer = setTimeout(() => {
+          schemaRetryTimers.delete(root);
+          void ensureDbSchemaBaseline({ projectRoot: root });
+        }, 1200);
+        schemaRetryTimers.set(root, timer);
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      schemaIndexPending.delete(root);
+    }
+  })();
+  schemaIndexPending.set(root, task);
+  return task;
+}
+
+/** v1.2：表设计结果到达 → 方言同步、选中表校正、变更摘要（重新生成 / 调整时对比上一版）；瞬态 UI 只跟随当前激活需求 */
 function onDbDesignArrived(s, prevData, data) {
   const diff = prevData ? diffDbDesign(prevData, data) : null;
-  S.dbChanges[s.id] = diff && diffCount(diff) ? { summary: diff, count: diffCount(diff) } : null;
+  setDbChanges(s, diff && diffCount(diff)
+    ? { summary: diff, count: diffCount(diff), baseline: plain(prevData) }
+    : null);
+  const root = String(s?.projectRoot || S.config.root || '').trim();
+  if (root) {
+    delete S.dbSchemaByRoot[root];
+    void ensureDbSchemaBaseline(s);
+  }
   S.dbManual[s.id] = false;
-  S.dbEditing = false;
-  S.dbDialect = data?.dialect === 'postgresql' ? 'postgresql' : 'mysql';
-  const ids = (data?.tables || []).map(t => t.id);
-  if (!ids.includes(S.dbSelected)) S.dbSelected = ids[0] || null;
+  if (s?.stages?.dbDesign) s.stages.dbDesign.manual = false;
+  if (S.activeId === s.id) {
+    S.dbEditing = false;
+    S.dbDialect = data?.dialect === 'postgresql' ? 'postgresql' : 'mysql';
+    const ids = (data?.tables || []).map(t => t.id);
+    if (!ids.includes(S.dbSelected)) S.dbSelected = ids[0] || null;
+  }
+  clearDbUndoStack();
 }
 
 export function setStage(stage) {
   const s = activeSession();
   if (!s || !ENABLED_STAGES.includes(stage)) return;
-  /* v1.2 门禁：需求讨论（全部引导步骤）完成前，不能进入数据库表设计 Tab（FR-4a） */
   if (stage === 'dbDesign' && !isDiscussionComplete(s)) {
-    showToast(`请先完成需求讨论（${GUIDE_STEPS.length} 个步骤都有答案）`);
+    showToast('请先完成需求讨论并确认需求文档');
     return;
   }
   s.stage = stage;
@@ -543,6 +1116,7 @@ export async function confirmAndAdvance(stage) {
 
 /** 把引导访谈答案 + 画像 + 自由备注合成为附加给各阶段提示词的「需求上下文」 */
 export function composeRequirementNotes(s) {
+  if (s.discussion?.version) return discussionNotes(s.discussion);
   const parts = [];
   const labels = { goal: '需求目标', flow: '主流程场景', exceptions: '异常与边界', nonfunc: '非功能约束' };
   const g = s.guide || {};
@@ -595,7 +1169,7 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
   if (targetStage !== 'digest' && !ENABLED_STAGES.includes(targetStage)) {
     showToast('该阶段暂未开放'); return false;
   }
-  /* v1.2 门禁：讨论未完成时禁止生成表设计（含调整），双保险：即使 Tab 被绕过也拦住（FR-4a） */
+  // 生成与调整表设计共用文档确认条件。
   if (targetStage === 'dbDesign' && !isDiscussionComplete(s)) {
     showToast('请先完成需求讨论，再生成数据库表设计');
     return false;
@@ -614,7 +1188,7 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
     const ready = await waitForTerminal(op);
     if (!ownsRequest(op)) return !!op.ok;
     if (!canSendRequest(op)) { abortSessionRequest(s); return false; }
-    if (!ready) { failRequest(op, S.terminal.error || '原生 Claude Code 终端未能启动'); return false; }
+    if (!ready) { failRequest(op, S.terminal.error || '原生 pi 终端未能启动'); return false; }
     op.sent = true;
     const result = await api.terminalAnalyze(plain({
       stage: targetStage, sessionId: op.sessionId, requestId: op.requestId,
@@ -626,8 +1200,9 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
         bizFlow: s.stages.bizFlow?.data || null,
         apiFlow: s.stages.apiFlow?.data || null,
         tasks: s.stages.tasks?.data || null,
-        // v1.2：目标方言；调整模式附带当前契约与指令（FR-21）
+        // v1.2：目标方言；下游阶段（bizFlow / apiFlow / tasks / implement）始终附带当前库表设计；调整模式附带契约与指令（FR-21）
         dbDialect: S.dbDialect,
+        ...(DOWNSTREAM_STAGES.has(targetStage) ? { dbDesign: s.stages.dbDesign?.data || null } : {}),
         ...(extra.dbAdjust ? { dbDesign: s.stages.dbDesign?.data || null, dbAdjust: String(extra.dbAdjust) } : {}),
       }
     }));
@@ -641,25 +1216,109 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
 /** 取消讨论或阶段任务；先作废请求，所有等待和迟到回调都会停止。 */
 export function cancelAnalysis() { abortSessionRequest(activeSession()); }
 
+/* ---------------- v2：守护进程后台阶段运行（多需求 / 多阶段并行，互不串台） ---------------- */
+
+/**
+ * 经 daemon `run:start` 启动一个后台阶段运行。
+ * 运行态按 `${sessionId}:${stage}` 独立跟踪，同一需求的不同阶段可并行，互不覆盖。
+ */
+export async function startDaemonStageRun(targetStage = currentStage(), extra = {}) {
+  const s = activeSession();
+  if (!s || !targetStage) return null;
+  if (typeof api?.runStart !== 'function') {
+    showToast('当前环境不支持后台运行', 2600);
+    return null;
+  }
+  const current = s.discussion?.version ? discussionNotes(s.discussion) : '';
+  if (targetStage === 'dbDesign' && !isDiscussionComplete(s)) {
+    showToast('请先确认需求文档');
+    return null;
+  }
+  const draft = current
+    ? { requirement: { entries: [{ origin: 'me', confirmed: true, parts: [{ text: current }] }] } }
+    : s.draft;
+  const stagesPayload = {};
+  for (const st of ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks']) {
+    const slot = s.stages?.[st];
+    if (st === 'discuss') stagesPayload.discuss = { data: plain(draft || null) };
+    else if (slot?.data) stagesPayload[st] = { data: plain(slot.data) };
+  }
+  const requirementId = s.daemonRequirementId || String(s.id);
+  const payload = {
+    requirementId,
+    stage: targetStage,
+    cwd: s.projectRoot || S.config.root,
+    requirementName: s.name,
+    notes: current ? '' : composeRequirementNotes(s),
+    draft: plain(draft),
+    ...(current ? { steps: [{ key: 'requirement', title: '需求文档' }] } : {}),
+    profile: current ? null : plain(s.profile),
+    stages: stagesPayload,
+    dbDialect: S.dbDialect,
+    ...(extra?.dbAdjust ? { dbAdjust: String(extra.dbAdjust) } : {}),
+  };
+  const slotKey = runSlotKey(s.id, targetStage);
+  const cur = S.runs[slotKey];
+  if (cur && isRunActive(cur)) {
+    showToast('该阶段已有任务在运行中，可等待或取消', 2400);
+    return null;
+  }
+  S.runs[slotKey] = createRunState({
+    status: 'queued',
+    sessionId: s.id,
+    stage: targetStage,
+    startedAt: Date.now(),
+  });
+  try {
+    const r = await api.runStart(plain(payload));
+    if (!r?.ok) {
+      delete S.runs[slotKey];
+      showToast(r?.error || `无法启动${STAGE_LABELS[targetStage] || '阶段'}后台任务`, 3200);
+      return null;
+    }
+    const runId = r.runId ?? r.id ?? r.activeRunId ?? null;
+    if (runId) {
+      S.runs[slotKey] = transitionRun(S.runs[slotKey], {
+        type: 'SUBMIT',
+        requestId: runId,
+        sessionId: s.id,
+        stage: targetStage,
+      });
+      s.daemonRequirementId ||= requirementId;
+    }
+    return r;
+  } catch (e) {
+    delete S.runs[slotKey];
+    showToast(e?.message || '后台任务启动失败', 3200);
+    return null;
+  }
+}
+
 export function resetWorkflow() {
   const s = activeSession();
   if (!s) return;
   abortSessionRequest(s);
+  for (const { key, run } of runsForSession(s.id)) {
+    if (isRunActive(run)) void cancelRun(run.requestId).then(() => {}, () => {});
+    else delete S.runs[key];
+  }
   s.stage = 'discuss';
   s.stages = createEmptyStages();
   // 讨论内容也属于当前需求：一并清空，否则只开放 discuss 时按钮看起来毫无反应。
   s.guide = createEmptyGuide();
   s.draft = createEmptyDraft(GUIDE_KEYS);
+  s.discussion = emptyDiscussion();
   // 清空后不能再撤销清空前的删除：那条条目已经不属于这份草稿了。
   removedDraftEntry = null;
   s.guideStep = 0;
   s.profile = createEmptyProfile();
   s.openQuestions = [];
   s.notes = '';
-  // 换一个新的 Claude 会话：旧 transcript 仍在磁盘上，继续 --resume 会把清掉的讨论带回来。
+  // 换一个新的 pi 会话：旧会话文件仍在磁盘上，继续打开会把清掉的讨论带回来。
   purgeSessionLayouts(s.claudeId);
-  delete S.dbChanges[s.id];
+  setDbChanges(s, undefined);
   delete S.dbManual[s.id];
+  clearDbUndoStack();
   s.claudeId = crypto.randomUUID();
   s.status = 'idle';
   s.runningStage = null;
@@ -676,7 +1335,158 @@ export function resetWorkflow() {
   showToast('已清空当前需求内容，可重新开始讨论');
 }
 
-/* ---------------- 引导式需求访谈：MaiLuo 组织话术发给 agent ---------------- */
+/* ---------------- 需求讨论：对话、决策和文档共享一次请求的归属校验 ---------------- */
+
+export function updateDiscussionInput(text) {
+  const d = activeSession()?.discussion;
+  if (!d) return;
+  d.input = String(text ?? '');
+  persistSessions();
+}
+
+export function updateDiscussionEdit(text) {
+  const s = activeSession();
+  if (!s || s.status === 'running') return;
+  s.discussion.edit = text == null ? null : String(text);
+  persistSessions();
+}
+
+export function saveDiscussionDocument(markdown) {
+  const s = activeSession();
+  const document = String(markdown ?? '').trim();
+  if (!s || s.status === 'running' || !document) return false;
+  const d = s.discussion;
+  const prevConflicts = d.decisions.filter(item => item.conflict).length;
+  editDocument(d, document);
+  const nextConflicts = d.decisions.filter(item => item.conflict).length;
+  // 明确保存当前文档意味着放弃未完成的那一轮；已确认规则被改写时会保留决策并生成冲突记录。
+  d.retry = '';
+  s.claudeError = '';
+  d.edit = null;
+  persistSessions();
+  if (nextConflicts > prevConflicts) {
+    showToast(`检测到 ${nextConflicts} 项正文冲突，请在左侧选择处理方式`, 4200);
+  }
+  return true;
+}
+
+export function restoreDiscussionVersion(version) {
+  const s = activeSession();
+  const d = s?.discussion;
+  const previous = d?.history.find(item => item.version === version);
+  if (!previous || s.status === 'running' || d.edit != null) return false;
+  commitDiscussion(d, previous.document, plain(previous.decisions), `恢复 v${version}`);
+  d.retry = '';
+  s.claudeError = '';
+  persistSessions();
+  return true;
+}
+
+function submitDiscussion(input, retry) {
+  const s = activeSession();
+  const d = s?.discussion;
+  if (!d || !input || d.edit != null || requestBlockReason(s)) return false;
+  const prompt = buildDiscussionPrompt(s, input);
+  if (!retry) {
+    d.messages.push({ role: 'user', text: input });
+    if (d.input.trim() === input) d.input = '';
+  }
+  // 重连、切换或取消后可重新发送，不把临时请求 ID 写入会话。
+  d.retry = input;
+  return quickAsk(prompt, { fill: { kind: 'conversation', version: d.version, input } });
+}
+
+export async function sendDiscussion(text) {
+  return submitDiscussion(String(text ?? '').trim(), false);
+}
+
+export async function retryDiscussion() {
+  return submitDiscussion(activeSession()?.discussion?.retry, true);
+}
+
+export async function resolveDecision(key, answer, status = 'confirmed', meta = {}) {
+  const s = activeSession();
+  const d = s?.discussion;
+  const item = d?.decisions.find(row => row.key === key);
+  if (!item || s.status === 'running' || d.edit != null || !['open', 'deferred', 'excluded', 'confirmed'].includes(status)) return false;
+  const value = String(answer ?? '').trim();
+  if (status === 'confirmed' && (!value || requestBlockReason(s))) return false;
+  if (status === 'open' && d.decisions.some(row => row.status === 'open')) {
+    showToast('请先回答或暂缓当前问题');
+    return false;
+  }
+  const now = new Date().toISOString();
+  const pickedOpt = status === 'confirmed' ? item.options?.find(opt => opt.label === value) : null;
+  const source = meta.source || (
+    status === 'confirmed' ? (pickedOpt ? '选择选项' : '自填方案')
+      : status === 'deferred' ? '暂缓'
+        : status === 'excluded' ? '排除'
+          : '重新讨论'
+  );
+  const affects = status === 'confirmed'
+    ? mergeAffects(item.affects, pickedOpt?.affects, meta.affects)
+    : mergeAffects(item.affects, meta.affects);
+  const next = {
+    ...item,
+    status,
+    answer: status === 'confirmed' ? value : '',
+    // 保留 anchor，使已确认决定继续与文档及核心流程节点保持联动追踪。
+    anchor: item.anchor || '',
+    affects,
+    source,
+    decidedAt: status === 'open' ? '' : now,
+    syncStatus: '',
+    conflict: null,
+  };
+  const items = d.decisions.map(row => row.key === key ? next : row);
+  commitDiscussion(d, d.document, items, '业务决定');
+  // 未完成的另一轮输入保留到重试或用户明确保存文档为止。
+  s.claudeError = '';
+  persistSessions();
+  if (status === 'confirmed') return sendDiscussion(`${item.question} → ${value}`);
+  return true;
+}
+
+export function resolveDiscussionConflict(key, mode, options = {}) {
+  const s = activeSession();
+  const d = s?.discussion;
+  if (!s || !d || s.status === 'running' || d.edit != null) return false;
+  const changed = resolveDecisionConflict(d, key, mode, options);
+  if (!changed) return false;
+  s.claudeError = '';
+  persistSessions();
+  const updated = d.decisions.find(row => row.key === key);
+  const tip = mode === 'restore-document'
+    ? '已恢复原规则内容，冲突已解除'
+    : mode === 'keep-edit'
+      ? '已保留修改，核心流程和表设计已标记待更新'
+      : (updated?.status === 'excluded' ? '正文已移除该规则，决定已标为排除' : '已按当前正文更新决定');
+  showToast(tip, 3200);
+  return true;
+}
+
+export function syncDiscussionFlow() {
+  const s = activeSession();
+  const d = s?.discussion;
+  if (!s || !d || s.status === 'running' || d.edit != null) return false;
+  if (!readBusinessFlow(d.document).length) {
+    showToast('当前文档中没有可同步的核心流程步骤', 2600);
+    return false;
+  }
+  d.flow = createFlowFromMarkdown(d.document, d.flow, d.decisions);
+  persistSessions();
+  showToast('已同步文档核心流程（保留已有节点位置）', 2400);
+  return true;
+}
+
+export function confirmDiscussion() {
+  const s = activeSession();
+  const d = s?.discussion;
+  if (!d || s.status === 'running' || d.edit != null || d.retry || !d.document.trim() || d.decisions.some(item => item.status === 'open' || item.conflict)) return false;
+  d.confirmed = true;
+  setStage('dbDesign');
+  return true;
+}
 
 /** 向当前终端提交讨论，并跟踪该请求自己的完成/失败/取消事件。 */
 export async function quickAsk(text, { guideKey = null, fill = null } = {}) {
@@ -690,12 +1500,12 @@ export async function quickAsk(text, { guideKey = null, fill = null } = {}) {
   s.runningDraft = draft ? { key: guideKey, mode: draft.mode, entryId: draft.entryId } : null;
   try {
     if (!S.terminal.alive && !await waitForTerminal(op)) {
-      if (ownsRequest(op)) failRequest(op, S.terminal.error || '原生 Claude Code 终端未能启动');
+      if (ownsRequest(op)) failRequest(op, S.terminal.error || '原生 pi 终端未能启动');
       return false;
     }
     if (!canSendRequest(op)) { if (ownsRequest(op)) abortSessionRequest(s); return false; }
     if (S.terminal.error) { failRequest(op, S.terminal.error); return false; }
-    S.terminalFocusNonce += 1;
+    if (fill?.kind !== 'conversation') S.terminalFocusNonce += 1;
     op.sent = true;
     const result = await api.terminalInject({ sessionId: op.sessionId, requestId: op.requestId, text });
     // 模型结果可能先于 IPC 应答到达；已完成的请求不应再次前进或修改新任务。
@@ -1008,13 +1818,65 @@ export function rejectDraftRewrite(key, entryId) {
 
 /* ---------------- 数据库表设计（v1.2，FR-15 ~ FR-26） ---------------- */
 
-/** FR-19 / FR-20：在现有契约上做手动修改；确认态自动退回待确认，并标记「已手动修改」 */
-function mutateDbDesign(s, fn, message) {
+/** FR-19 / FR-20：在现有契约上做手动修改；确认态自动退回待确认，并标记「已手动修改」（支持命令式撤销/重做） */
+function mutateDbDesign(s, fn, message, opts = {}) {
   const slot = s?.stages?.dbDesign;
   if (!slot?.data) return false;
+  const before = plain(slot.data);
+  const prevConfirmed = !!slot.confirmed;
+  const prevManual = !!(slot.manual || S.dbManual[s.id]);
+  const prevUpdatedAt = slot.updatedAt || null;
+  const trackChanges = opts.trackChanges !== false;
+  const hasPrevChanges = Object.prototype.hasOwnProperty.call(S.dbChanges, s.id);
+  const prevChanges = hasPrevChanges ? (S.dbChanges[s.id] ? plain(S.dbChanges[s.id]) : null) : undefined;
+  const baseline = trackChanges ? (prevChanges?.baseline ? plain(prevChanges.baseline) : before) : null;
   fn(slot.data);
+  const after = plain(slot.data);
+  const changed = JSON.stringify(before) !== JSON.stringify(after);
+  if (!changed) return false;
+  const nextChanges = trackChanges
+    ? (() => {
+      const d = diffDbDesign(baseline, after);
+      const count = diffCount(d);
+      return count ? { summary: d, count, baseline } : null;
+    })()
+    : prevChanges;
   S.dbManual[s.id] = true;
-  if (slot.confirmed) {
+  slot.manual = true;
+  if (trackChanges) setDbChanges(s, nextChanges);
+  const sessionId = s.id;
+  const claudeId = s.claudeId;
+  const applySnap = (snap, manualFlag, restoreConfirmed, restoreUpdatedAt, changesSnap) => {
+    const cur = S.sessions.find(x => x.id === sessionId && x.claudeId === claudeId);
+    const curSlot = cur?.stages?.dbDesign;
+    if (!cur || !curSlot) return false;
+    curSlot.data = plain(snap);
+    curSlot.confirmed = restoreConfirmed;
+    curSlot.manual = manualFlag;
+    curSlot.updatedAt = restoreUpdatedAt;
+    S.dbManual[cur.id] = manualFlag;
+    if (trackChanges) {
+      setDbChanges(cur, changesSnap === undefined ? undefined : (changesSnap ? plain(changesSnap) : null));
+    }
+    const ids = (curSlot.data?.tables || []).map(t => t.id);
+    if (S.activeId === cur.id && !ids.includes(S.dbSelected)) {
+      S.dbSelected = ids[0] || null;
+    }
+    S.dataRev += 1;
+    persistSessions();
+    return true;
+  };
+  const prevHistory = Array.isArray(slot.history) ? slot.history.slice() : [];
+  dbUndoStack.push({
+    label: message || '修改表设计',
+    do: () => applySnap(after, true, false, slot.updatedAt || new Date().toISOString(), nextChanges),
+    undo: () => applySnap(before, prevManual, prevConfirmed, prevUpdatedAt, prevChanges),
+  });
+  slot.history = prevHistory;
+  slot.updatedAt = new Date().toISOString();
+  invalidateDownstreamConfirmed(s, 'dbDesign');
+  S.dbUndoRev += 1;
+  if (prevConfirmed) {
     slot.confirmed = false;
     showToast('表设计已被手动修改，需重新确认', 2800);
   } else if (message) {
@@ -1022,6 +1884,70 @@ function mutateDbDesign(s, fn, message) {
   }
   S.dataRev += 1;
   persistSessions();
+  return true;
+}
+
+/** 撤销最近一次表设计手动修改 */
+export function undoDbEdit() {
+  const entry = dbUndoStack.undo();
+  S.dbUndoRev += 1;
+  if (!entry) return false;
+  showToast(`已撤销：${entry.label}`, 2200);
+  return true;
+}
+
+/** 重做最近一次被撤销的表设计手动修改 */
+export function redoDbEdit() {
+  const entry = dbUndoStack.redo();
+  S.dbUndoRev += 1;
+  if (!entry) return false;
+  showToast(`已重做：${entry.label}`, 2200);
+  return true;
+}
+
+/** 非破坏性回滚表设计到指定历史版本：当前版本先压入 history[0]，再恢复目标快照；下游阶段确认态一并失效 */
+export function rollbackDbDesign(historyIndex) {
+  const s = activeSession();
+  const slot = s?.stages?.dbDesign;
+  const history = Array.isArray(slot?.history) ? slot.history : [];
+  const idx = Number(historyIndex);
+  if (!s || !slot?.data || !Number.isInteger(idx) || idx < 0 || idx >= history.length) return false;
+  const target = history[idx];
+  if (!target?.data) return false;
+
+  const prevData = plain(slot.data);
+  const restoredData = plain(target.data);
+  const prevManual = !!(slot.manual || S.dbManual[s.id]);
+  const nextVer = history.length ? Math.max(...history.map(h => Number(h.version) || 0)) + 1 : 1;
+  const currentSnap = {
+    version: nextVer,
+    at: slot.updatedAt || new Date().toISOString(),
+    source: prevManual ? 'manual' : (slot.source || 'ai'),
+    data: prevData,
+    lineage: slot.lineage ? plain(slot.lineage) : null,
+  };
+  slot.history = [currentSnap, ...history].slice(0, DB_HISTORY_LIMIT);
+  slot.data = restoredData;
+  slot.confirmed = false;
+  slot.updatedAt = new Date().toISOString();
+  slot.manual = target.source === 'manual';
+  slot.source = 'rollback';
+  slot.lineage = target.lineage ? plain(target.lineage) : null;
+
+  const diff = diffDbDesign(prevData, restoredData);
+  setDbChanges(s, diff && diffCount(diff)
+    ? { summary: diff, count: diffCount(diff), baseline: prevData }
+    : null);
+  S.dbManual[s.id] = slot.manual;
+  S.dbEditing = false;
+  S.dbDialect = restoredData.dialect === 'postgresql' ? 'postgresql' : 'mysql';
+  const ids = (restoredData.tables || []).map(t => t.id);
+  if (!ids.includes(S.dbSelected)) S.dbSelected = ids[0] || null;
+  clearDbUndoStack();
+  invalidateDownstreamConfirmed(s, 'dbDesign');
+  S.dataRev += 1;
+  persistSessions();
+  showToast(`✓ 已回滚至历史版本 v${target.version}`, 2600);
   return true;
 }
 
@@ -1085,6 +2011,44 @@ export function removeDbField(tableId, fieldName) {
   }, '字段已删除');
 }
 
+/** 调整字段顺序：delta = -1 上移 / +1 下移（边界时无变化，同步 DDL 与 ER 展示，支持撤销/重做） */
+export function moveDbField(tableId, fieldName, delta) {
+  const s = activeSession();
+  const step = delta < 0 ? -1 : delta > 0 ? 1 : 0;
+  if (!step) return false;
+  let moved = false;
+  const ok = mutateDbDesign(s, c => {
+    const t = tableOf(c, tableId);
+    if (!t || !Array.isArray(t.fields)) return;
+    const from = t.fields.findIndex(x => x.name === fieldName);
+    const to = from + step;
+    if (from < 0 || to < 0 || to >= t.fields.length) return;
+    const [item] = t.fields.splice(from, 1);
+    t.fields.splice(to, 0, item);
+    moved = true;
+  }, step < 0 ? '字段已上移' : '字段已下移', { trackChanges: false });
+  return ok && moved;
+}
+
+/** 将字段直接移动到指定下标（供 ER 画布拖拽排序使用，单次原子提交与撤销，不产生虚假字段变更） */
+export function moveDbFieldTo(tableId, fieldName, targetIndex) {
+  const s = activeSession();
+  if (!Number.isFinite(targetIndex)) return false;
+  let moved = false;
+  const ok = mutateDbDesign(s, c => {
+    const t = tableOf(c, tableId);
+    if (!t || !Array.isArray(t.fields) || t.fields.length < 2) return;
+    const from = t.fields.findIndex(x => x.name === fieldName);
+    if (from < 0) return;
+    const to = Math.max(0, Math.min(t.fields.length - 1, Math.round(targetIndex)));
+    if (to === from) return;
+    const [item] = t.fields.splice(from, 1);
+    t.fields.splice(to, 0, item);
+    moved = true;
+  }, '字段顺序已调整', { trackChanges: false });
+  return ok && moved;
+}
+
 /** 新增表（含默认主键），并选中它 */
 export function addDbTable(partial = {}) {
   const s = activeSession();
@@ -1117,7 +2081,11 @@ export function setDbDialect(dialect) {
 
 /** FR-22：关闭变更摘要卡片 */
 export function dismissDbChanges(sessionId = S.activeId) {
-  if (sessionId != null) delete S.dbChanges[sessionId];
+  if (sessionId == null) return;
+  const s = S.sessions.find(x => x.id === sessionId) || null;
+  if (s) setDbChanges(s, undefined);
+  else delete S.dbChanges[sessionId];
+  persistSessions();
 }
 
 /** FR-21：按自然语言指令调整表设计：AI 在现有契约基础上返回完整契约 */
@@ -1218,3 +2186,201 @@ export const graphSubtitle = computed(() => {
   const f = currentFunctions().find(x => x.id === S.currentFn);
   return f ? `${f.name} · ${f.method.toUpperCase()} ${f.url}` : '';
 });
+
+/* ---------------- v2 工具操作（后台任务取消 / 外部终端 / 诊断导出 / 仓库导出） ---------------- */
+
+const WINDOWS_RESERVED_SLUGS = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
+]);
+
+/**
+ * 仓库目录 slug 净化：跨平台路径穿越、Windows 保留设备名、前后非法字符与超长输入全部收敛，
+ * 无可用字符时回退 fallback（如 req-<id>），避免在磁盘上创建出难以打开或误删除的目录。
+ */
+export function sanitizeRepoSlug(slug, fallback = 'req') {
+  const raw = String(slug ?? '').trim();
+  if (!raw) return fallback;
+  let cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[^a-zA-Z0-9]+/, '')
+    .replace(/[.\s-]+$/, '')
+    .slice(0, 128)
+    .replace(/[.\s-]+$/, '');
+  if (!cleaned || WINDOWS_RESERVED_SLUGS.has(cleaned.toUpperCase())) cleaned = fallback;
+  return cleaned;
+}
+
+/** 取消正在运行的后台流式任务；取消失败或宿主已终局时收敛状态，绝不把 CANCELING 卡死 */
+export async function cancelRun(runId) {
+  let targetKey = null;
+  let targetRun = null;
+  if (runId != null && runId !== '') {
+    for (const [k, r] of Object.entries(S.runs)) {
+      if (r && (r.requestId === runId || r.runId === runId)) {
+        targetKey = k;
+        targetRun = r;
+        break;
+      }
+    }
+  } else {
+    const s = activeSession();
+    if (s) {
+      for (const { key, run } of runsForSession(s.id)) {
+        if (isRunActive(run)) {
+          targetKey = key;
+          targetRun = run;
+          break;
+        }
+      }
+    }
+  }
+  const effectiveId = (runId != null && runId !== '') ? runId : (targetRun?.requestId ?? targetRun?.runId);
+  if (!effectiveId) return false;
+  if (targetRun && !isRunActive(targetRun)) return false;
+  if (typeof api?.runCancel !== 'function') return false;
+  const prevRun = targetRun;
+  if (targetKey != null && targetRun) {
+    S.runs[targetKey] = transitionRun(targetRun, { type: 'CANCEL_REQUEST' });
+  }
+  try {
+    const r = await api.runCancel(plain({ runId: effectiveId }));
+    if ((r && r.ok === false) || r === undefined) {
+      reconcileCancel(targetKey, effectiveId, prevRun, r);
+      if (r && r.ok === false && r.error) showToast(`取消任务失败：${r.error}`, 3000);
+      return !!r?.ok;
+    }
+    return !!r?.ok;
+  } catch (e) {
+    reconcileCancel(targetKey, effectiveId, prevRun, null);
+    showToast(e?.message || '取消任务失败', 3000);
+    return false;
+  }
+}
+
+/** 取消未确认时收敛运行状态：宿主已终局的直接收敛到对应终态，瞬时故障则回滚到 CANCELING 之前 */
+function reconcileCancel(targetKey, effectiveId, prevRun, reply) {
+  const cur = targetKey != null ? S.runs[targetKey] : null;
+  const code = reply?.code || null;
+  if (
+    cur &&
+    cur.requestId === effectiveId &&
+    cur.status === 'canceling' &&
+    (code === 'ALREADY_FINISHED' || code === 'NOT_FOUND')
+  ) {
+    const type = reply?.status === 'completed' ? 'COMPLETE' : reply?.status === 'failed' ? 'FAIL' : 'CANCELED';
+    S.runs[targetKey] = transitionRun(cur, {
+      type,
+      at: Date.now(),
+      ...(type === 'COMPLETE' ? { result: reply?.result } : {}),
+    });
+    return;
+  }
+  if (cur && cur.requestId === effectiveId && cur.status === 'canceling' && prevRun) {
+    S.runs[targetKey] = prevRun;
+  }
+}
+
+/** 在系统外部终端打开当前 pi 会话 */
+export async function openExternalTerminal() {
+  const s = activeSession();
+  const root = s?.projectRoot || S.config.root || '';
+  if (!root) {
+    showToast('请先配置项目根路径', 2400);
+    return false;
+  }
+  if (typeof api?.openExternalTerminal !== 'function') {
+    showToast('当前环境不支持打开外部终端', 2600);
+    return false;
+  }
+  try {
+    const payload = { root, ...(s ? { sessionId: ensureSessionUuid(s) } : {}) };
+    const r = await api.openExternalTerminal(plain(payload));
+    if (r?.ok) {
+      showToast('已在外部终端打开 pi 会话', 2400);
+      return true;
+    }
+    showToast(r?.error || '打开外部终端失败', 3200);
+    return false;
+  } catch (e) {
+    showToast(e?.message || '打开外部终端失败', 3200);
+    return false;
+  }
+}
+
+/** 导出脱敏后的运行诊断日志 */
+export async function exportDiagnostics() {
+  if (typeof api?.exportDiagnostics !== 'function') {
+    showToast('当前环境不支持导出诊断日志', 2600);
+    return false;
+  }
+  try {
+    const r = await api.exportDiagnostics();
+    if (r?.canceled) return false;
+    if (r?.ok) {
+      showToast('✓ 已导出脱敏诊断日志', 2600);
+      return true;
+    }
+    showToast(r?.error ? `导出诊断日志失败：${r.error}` : '导出诊断日志失败', 3200);
+    return false;
+  } catch (e) {
+    showToast(e?.message || '导出诊断日志失败', 3200);
+    return false;
+  }
+}
+
+/** 显式导出当前需求规范与库表产物到仓库 .mailuo/reqs/<slug>/（严格 opt-in） */
+export async function exportRepoSpec(slug = '') {
+  const s = activeSession();
+  if (!s) {
+    showToast('没有选中的需求', 2400);
+    return false;
+  }
+  const repoRoot = s.projectRoot || S.config.root || '';
+  if (!repoRoot) {
+    showToast('请先配置项目根路径', 2400);
+    return false;
+  }
+  if (typeof api?.repoExport !== 'function') {
+    showToast('当前环境不支持导出仓库规范', 2600);
+    return false;
+  }
+  const fallbackSlug = `req-${s.id}`;
+  const cleanSlug = sanitizeRepoSlug(slug, fallbackSlug);
+  const design = s.stages?.dbDesign?.data || null;
+  const dialect = dbDialectOf();
+  const prevSnap = s.stages?.dbDesign?.history?.[0]?.data || null;
+  const payload = {
+    repoRoot,
+    slug: cleanSlug,
+    requirement: {
+      id: s.id,
+      name: s.name,
+      notes: s.discussion?.version ? '' : s.notes || '',
+      stage: s.stage,
+      status: s.status,
+      profile: s.discussion?.version ? null : s.profile || null,
+      openQuestions: s.discussion?.version
+        ? s.discussion.decisions.filter(item => ['open', 'deferred'].includes(item.status)).map(item => item.question)
+        : s.openQuestions || [],
+    },
+    draftText: composeRequirementNotes(s),
+    dbDesign: design,
+    ddl: design ? buildDdl(design, dialect, null, { title: s.name }) : null,
+    migrationDdl: design ? buildMigrationDdl(prevSnap, design, dialect, { title: s.name }) : null,
+  };
+  try {
+    const r = await api.repoExport(plain(payload));
+    if (r?.ok === false) {
+      showToast(r.error ? `导出失败：${r.error}` : '导出仓库规范失败', 3200);
+      return false;
+    }
+    showToast(`✓ 已导出规范到 .mailuo/reqs/${cleanSlug}`, 2800);
+    return true;
+  } catch (e) {
+    showToast(e?.message || '导出仓库规范失败', 3200);
+    return false;
+  }
+}

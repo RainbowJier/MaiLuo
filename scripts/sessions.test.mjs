@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalizeSessions, WORKFLOW_STAGES, createEmptyStages, GUIDE_KEYS, createEmptyGuide } from '../src/session-key.js';
+import { canonicalizeSessions, normalizeStages, WORKFLOW_STAGES, createEmptyStages, GUIDE_KEYS, createEmptyGuide } from '../src/session-key.js';
 import { MAX_DRAFT_ENTRIES, DRAFT_LOG_LIMIT, createEmptyDraft } from '../src/draft.js';
 
 test('canonicalizeSessions drops legacy component-only sessions and normalizes requirements', () => {
@@ -213,4 +213,135 @@ test('canonicalizeSessions maps every legacy guide index to the next current ste
     }]).sessions[0];
     assert.equal(migrated.guideStep, currentIndex, `legacy guideStep ${legacyIndex} should map to ${currentIndex}`);
   }
+});
+
+test('normalizeStages preserves history (with lineage), lineage, manual, source, filters malformed entries, caps at 10, and keeps empty slots strict', () => {
+  const validHistory = Array.from({ length: 12 }, (_, i) => ({
+    version: i === 1 ? 'bad-ver' : i + 1,
+    at: `2026-12-0${(i % 9) + 1}T00:00:00.000Z`,
+    source: i % 2 === 0 ? 'ai' : 'manual',
+    data: { tables: [{ id: `t_${i}` }] },
+    lineage: i === 2 ? { upstream: 'invalid' } : { upstream: { discuss: { version: i + 1, hash: `h_${i}` } } },
+  }));
+  const mixedHistory = [
+    null,
+    'not-an-object',
+    ['array-entry'],
+    { version: 99, data: null },
+    { version: 98, data: ['array-data'] },
+    ...validHistory,
+  ];
+
+  const normalized = normalizeStages({
+    dbDesign: {
+      data: { tables: [{ id: 't_cur' }] },
+      confirmed: true,
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      manual: true,
+      source: ' manual ',
+      lineage: { upstream: { discuss: { version: 5, hash: 'cur_hash' } }, codebaseCommit: 'abc123' },
+      history: mixedHistory,
+    },
+    bizFlow: {
+      data: null,
+      confirmed: true,
+      manual: true,
+      source: 'ai',
+      lineage: { upstream: { discuss: { version: 1, hash: 'ignored' } } },
+      history: [{ version: 1, data: { nodes: [] } }],
+    },
+  });
+
+  const db = normalized.dbDesign;
+  assert.equal(db.confirmed, true);
+  assert.equal(db.manual, true);
+  assert.equal(db.source, 'manual');
+  assert.deepEqual(db.lineage, {
+    upstream: { discuss: { version: 5, hash: 'cur_hash' } },
+    codebaseCommit: 'abc123',
+  });
+  assert.equal(db.history.length, 10, 'history must be capped at MAX_STAGE_HISTORY (10) after filtering malformed items');
+  assert.equal(db.history[0].version, 1);
+  assert.deepEqual(db.history[0].lineage, { upstream: { discuss: { version: 1, hash: 'h_0' } } });
+  assert.equal(db.history[1].version, 2, 'invalid history item version falls back to sequential 1-based index');
+  assert.equal('lineage' in db.history[2], false, 'malformed history item lineage is dropped');
+
+  for (const emptyKey of ['bizFlow', 'apiFlow', 'tasks', 'implement']) {
+    const slot = normalized[emptyKey];
+    assert.deepEqual(Object.keys(slot).sort(), ['confirmed', 'data', 'updatedAt']);
+    assert.deepEqual(slot, { data: null, confirmed: false, updatedAt: null });
+  }
+});
+
+test('canonicalizeSessions preserves stage metadata and daemonRequirementId across reload and mergeTwo duplicate claudeId merge', () => {
+  const weak = {
+    id: 10,
+    isRequirement: true,
+    name: '旧名称',
+    claudeId: 'dup-cid',
+    daemonRequirementId: '  req-old  ',
+    stage: 'discuss',
+    stages: createEmptyStages(),
+  };
+  const winner = {
+    id: 11,
+    isRequirement: true,
+    name: '新名称',
+    claudeId: 'dup-cid',
+    daemonRequirementId: '  req-winner  ',
+    stage: 'dbDesign',
+    status: 'running',
+    stages: {
+      ...createEmptyStages(),
+      dbDesign: {
+        data: { dialect: 'mysql', tables: [{ id: 't_order' }], relations: [] },
+        confirmed: true,
+        updatedAt: '2026-12-11T02:00:00.000Z',
+        manual: true,
+        source: 'manual',
+        lineage: { upstream: { discuss: { version: 3, hash: 'hash_v3' } } },
+        history: [
+          { bad: true },
+          {
+            version: 1,
+            at: '2026-12-10T01:00:00.000Z',
+            source: 'ai',
+            data: { dialect: 'mysql', tables: [{ id: 't_old' }], relations: [] },
+            lineage: { upstream: { discuss: { version: 1, hash: 'hash_v1' } } },
+          },
+        ],
+      },
+      bizFlow: { data: null, confirmed: true, manual: true, source: 'ai', history: [{ version: 1, data: {} }] },
+    },
+  };
+
+  const mergedRes = canonicalizeSessions([weak, winner], { root: 'D:/p', activeId: 11 });
+  assert.equal(mergedRes.sessions.length, 1);
+  assert.equal(mergedRes.activeId, 10);
+  const merged = mergedRes.sessions[0];
+  assert.equal(merged.id, 10);
+  assert.equal(merged.name, '新名称');
+  assert.equal(merged.status, 'idle');
+  assert.equal(merged.stage, 'dbDesign');
+  assert.equal(merged.daemonRequirementId, 'req-winner');
+  assert.equal(merged.stages.dbDesign.manual, true);
+  assert.equal(merged.stages.dbDesign.source, 'manual');
+  assert.deepEqual(merged.stages.dbDesign.lineage, { upstream: { discuss: { version: 3, hash: 'hash_v3' } } });
+  assert.equal(merged.stages.dbDesign.history.length, 1);
+  assert.deepEqual(merged.stages.dbDesign.history[0].lineage, { upstream: { discuss: { version: 1, hash: 'hash_v1' } } });
+  assert.deepEqual(merged.stages.bizFlow, { data: null, confirmed: false, updatedAt: null });
+
+  // Reloading the serialized merged session preserves all metadata identically
+  const reloaded = canonicalizeSessions([JSON.parse(JSON.stringify(merged))], { root: 'D:/p', activeId: 10 }).sessions[0];
+  assert.equal(reloaded.daemonRequirementId, 'req-winner');
+  assert.equal(reloaded.stages.dbDesign.manual, true);
+  assert.equal(reloaded.stages.dbDesign.source, 'manual');
+  assert.deepEqual(reloaded.stages.dbDesign.lineage, merged.stages.dbDesign.lineage);
+  assert.deepEqual(reloaded.stages.dbDesign.history, merged.stages.dbDesign.history);
+  assert.deepEqual(reloaded.stages.bizFlow, { data: null, confirmed: false, updatedAt: null });
+
+  // If winning duplicate lacks daemonRequirementId, fallback preserves the other duplicate's daemonRequirementId
+  const winnerNoDaemon = { ...winner, daemonRequirementId: '' };
+  const fallbackRes = canonicalizeSessions([weak, winnerNoDaemon], { root: 'D:/p', activeId: 11 });
+  assert.equal(fallbackRes.sessions[0].daemonRequirementId, 'req-old');
 });

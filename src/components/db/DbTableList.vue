@@ -2,6 +2,13 @@
 /** 表清单（v1.2 FR-15 / FR-22）：搜索、排序、状态标记、变更角标；点击选中表（不自动滚动页面） */
 import { computed } from 'vue';
 import { DB_STATUS_LABEL, relationsOf, changeMark } from '../../db-design.js';
+import AppSelect from '../AppSelect.vue';
+
+const SORT_OPTIONS = [
+  { value: 'name', label: '按名称' },
+  { value: 'fields', label: '按字段数' },
+  { value: 'relations', label: '按关联数' },
+];
 
 const props = defineProps({
   contract: { type: Object, required: true },
@@ -26,11 +33,7 @@ const items = computed(() => {
   <aside class="card db-table-list">
     <div class="db-list-head">
       <input v-model="filter" class="db-search" placeholder="搜索表名 / 注释" aria-label="搜索表">
-      <select v-model="sort" class="db-select db-sort" aria-label="排序">
-        <option value="name">按名称</option>
-        <option value="fields">按字段数</option>
-        <option value="relations">按关联数</option>
-      </select>
+      <AppSelect v-model="sort" :options="SORT_OPTIONS" aria-label="排序" placement="bottom-end" class="db-sort-select" test-id="db-sort-select" :menu-min-width="112" />
     </div>
     <div class="db-list" role="listbox" aria-label="表清单">
       <button v-for="it in items" :key="it.t.id" type="button" class="db-item" :class="{ active: it.t.id === selected }" role="option"

@@ -1,25 +1,60 @@
 import { app, BrowserWindow, ipcMain, dialog, screen } from 'electron';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
+import { chmod, unlink, writeFile } from 'node:fs/promises';
 import { readJson, writeJson, flushWrites } from './persist.mjs';
 import { detectProjects } from './project.mjs';
-import { createTerminalHost, resolveClaudeExecutable } from './terminal-host.mjs';
-import nodePty from 'node-pty';
+import { BLOCKED_CHILD_ENV_KEYS, sanitizeChildEnv } from './child-env.mjs';
+import { createLogger } from './logger.mjs';
+import { createTerminalHost } from './terminal-host.mjs';
+import { buildPiTerminalArgs, findPiSessionFile, resolvePiRuntime } from './agent-runtime.mjs';
+import { createDaemonBridge } from './daemon-bridge.mjs';
+import { createPiCliProvider } from '../../daemon/agent-provider.mjs';
+import { indexWorkspace } from '../../daemon/workspace-indexer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const INVALID_FILENAME_RE = /[\x00-\x1f\x7f<>:"/\\|?*]/;
+const ALLOWED_DEV_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const RENDERER_FILE = path.join(__dirname, '../renderer/index.html');
+const TRUSTED_FILE_URL = pathToFileURL(RENDERER_FILE).href;
+
 let win = null;
 let evalWatcher = null;
+let daemonBridge = null;
+let activeTrustedOrigin = null;
 
-/* 调试日志：开发期落到 .verify/renderer.log；打包后落到 userData/logs，避免写入只读 asar */
-const LOG_FILE = app.isPackaged
-  ? path.join(app.getPath('userData'), 'logs', 'renderer.log')
-  : path.join(app.getAppPath(), '.verify', 'renderer.log');
-try { mkdirSync(path.dirname(LOG_FILE), { recursive: true }); writeFileSync(LOG_FILE, ''); } catch {}
+/** 向渲染层主窗口推送 v2 run:event 事件。 */
+function emitRunEvent(event) {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    win.webContents.send('run:event', event);
+  }
+}
+
+/* 单实例锁：默认仅允许运行一个主实例；显式设置 MAILUO_ALLOW_MULTI_INSTANCE=1 时跳过 */
+const allowMultiInstance = process.env.MAILUO_ALLOW_MULTI_INSTANCE === '1';
+const gotSingleInstanceLock = allowMultiInstance ? true : app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+/* 按天轮转的结构化 JSONL 日志：始终落盘到 userData/logs 且永不清空历史，开发期同时镜像到 .verify/renderer.log */
+const logger = gotSingleInstanceLock
+  ? createLogger({
+      dir: path.join(app.getPath('userData'), 'logs'),
+      retentionDays: 7,
+      mirrorFile: app.isPackaged ? null : path.join(app.getAppPath(), '.verify', 'renderer.log'),
+    })
+  : null;
+
 function debugLog(line) {
-  try { appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${line}\n`); } catch {}
+  logger?.line(line);
 }
 
 /* 品牌改名后 userData 目录随之变化（%APPDATA%\<appName>），首次启动时迁移旧配置 */
@@ -34,12 +69,11 @@ function migrateOldUserData() {
       const dst = path.join(newDir, f);
       if (existsSync(src) && !existsSync(dst)) copyFileSync(src, dst);
     }
-    debugLog(`userData migrated: ${oldDir} -> ${newDir}`);
+    logger.info('userData migrated', { from: oldDir, to: newDir });
   } catch (e) {
-    debugLog(`userData migrate failed: ${e.message}`);
+    logger.warn('userData migrate failed', { error: e?.message || String(e) });
   }
 }
-migrateOldUserData();
 
 /** 开发期求值钩子：仅在显式设置 MAILUO_DEV_EVAL=1 且未打包时启用，避免 preview/日常开发无意执行本地脚本。 */
 function setupDevEvalHarness() {
@@ -55,7 +89,7 @@ function setupDevEvalHarness() {
       if (fn === 'capture') {
         win.webContents.capturePage()
           .then((img) => { try { writeFileSync(path.join(dir, 'page.png'), img.toPNG()); } catch {} })
-          .catch((e) => debugLog(`capture failed: ${e.message}`));
+          .catch((e) => logger.warn('capture failed', { error: e?.message || String(e) }));
         return;
       }
       if (fn !== 'eval.js') return;
@@ -72,7 +106,39 @@ function setupDevEvalHarness() {
       }, 120);
     });
   } catch (e) {
-    debugLog(`eval harness unavailable: ${e.message}`);
+    logger.warn('eval harness unavailable', { error: e?.message || String(e) });
+  }
+}
+
+function resolveDevRendererUrl() {
+  if (app.isPackaged) return null;
+  const raw = process.env.ELECTRON_RENDERER_URL || process.env.EVITE_DEV_SERVER_URL;
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (!ALLOWED_DEV_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return { url: parsed.href, origin: parsed.origin };
+  } catch {
+    return null;
+  }
+}
+
+function isTrustedNavigation(targetUrl) {
+  if (!targetUrl || typeof targetUrl !== 'string') return false;
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.username || parsed.password) return false;
+    if (activeTrustedOrigin) return parsed.origin === activeTrustedOrigin;
+    if (parsed.protocol !== 'file:') return false;
+    parsed.hash = '';
+    parsed.search = '';
+    return process.platform === 'win32'
+      ? parsed.href.toLowerCase() === TRUSTED_FILE_URL.toLowerCase()
+      : parsed.href === TRUSTED_FILE_URL;
+  } catch {
+    return false;
   }
 }
 
@@ -93,10 +159,10 @@ function createWindow() {
     title: 'MaiLuo',
     backgroundColor: '#FAF9F5',
     webPreferences: {
-      preload: path.join(__dirname, '../preload/index.mjs'),
+      preload: path.join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false   // ESM preload 需要；渲染层仍受 contextIsolation 隔离
+      sandbox: true
     }
   });
   const wc = win.webContents;
@@ -108,36 +174,19 @@ function createWindow() {
   win.on('closed', () => { win = null; });
   wc.on('console-message', (_e, level, message, line, sourceId) =>
     debugLog(`console(${level}) ${message} @ ${sourceId}:${line}`));
-  wc.on('preload-error', (_e, p, err) => debugLog(`preload-error ${p}: ${err?.stack || err}`));
-  wc.on('did-fail-load', (_e, code, desc, url) => debugLog(`did-fail-load ${code} ${desc} ${url}`));
-  wc.on('render-process-gone', (_e, d) => debugLog(`render-process-gone ${JSON.stringify(d)}`));
-  wc.on('did-finish-load', () => debugLog(`did-finish-load ${wc.getURL()}`));
+  wc.on('preload-error', (_e, p, err) => logger.error('preload-error', { preload: p, error: err?.stack || String(err) }));
+  wc.on('did-fail-load', (_e, code, desc, url) => logger.error('did-fail-load', { code, desc, url }));
+  wc.on('render-process-gone', (_e, d) => logger.error('render-process-gone', d));
+  wc.on('did-finish-load', () => logger.info('did-finish-load', { url: wc.getURL() }));
   // 禁止打开外部新窗口；仅允许当前开发源或内置本地入口页的导航
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
 
-  // electron-vite v2 在 dev 模式注入 ELECTRON_RENDERER_URL
-  const devUrl = process.env.ELECTRON_RENDERER_URL || process.env.EVITE_DEV_SERVER_URL;
-  const rendererFile = path.join(__dirname, '../renderer/index.html');
-  const trustedOrigin = devUrl ? new URL(devUrl).origin : null;
-  const trustedFileUrl = pathToFileURL(rendererFile).href;
-  const isTrustedNavigation = (targetUrl) => {
-    try {
-      const parsed = new URL(targetUrl);
-      if (parsed.username || parsed.password) return false;
-      if (trustedOrigin) return parsed.origin === trustedOrigin;
-      if (parsed.protocol !== 'file:') return false;
-      parsed.hash = '';
-      parsed.search = '';
-      return process.platform === 'win32'
-        ? parsed.href.toLowerCase() === trustedFileUrl.toLowerCase()
-        : parsed.href === trustedFileUrl;
-    } catch {
-      return false;
-    }
-  };
+  // electron-vite v2 在非打包 dev 模式注入 ELECTRON_RENDERER_URL（仅限本机回环 http）
+  const devTarget = resolveDevRendererUrl();
+  activeTrustedOrigin = devTarget ? devTarget.origin : null;
   const guardNavigation = (event, targetUrl) => {
     if (!isTrustedNavigation(targetUrl)) {
-      debugLog(`blocked navigation to ${targetUrl}`);
+      logger.warn('blocked navigation', { targetUrl });
       event.preventDefault();
     }
   };
@@ -152,20 +201,26 @@ function createWindow() {
     }
   });
 
-  if (devUrl) {
-    debugLog(`loadURL ${devUrl}`);
-    win.loadURL(devUrl);
+  if (devTarget) {
+    logger.info('loadURL', { url: devTarget.url });
+    win.loadURL(devTarget.url);
   } else {
-    debugLog('loadFile ../renderer/index.html');
-    win.loadFile(rendererFile);
+    logger.info('loadFile', { file: '../renderer/index.html' });
+    win.loadFile(RENDERER_FILE);
   }
   win.setMenu(null);
   setupDevEvalHarness();
 }
 
-/** 统一校验 IPC 来源：仅接受当前主窗口主 Frame 的调用，避免子 Frame 或失效窗口越权触发主进程操作。 */
+/** 统一校验 IPC 来源：仅接受当前主窗口受信任主 Frame 的调用，避免子 Frame 或失效窗口越权触发主进程操作。 */
 function isTrustedEvent(event) {
-  return !!win && !win.isDestroyed() && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
+  return (
+    !!win &&
+    !win.isDestroyed() &&
+    event.sender === win.webContents &&
+    event.senderFrame === win.webContents.mainFrame &&
+    isTrustedNavigation(event.senderFrame?.url)
+  );
 }
 function handleTrusted(channel, handler) {
   ipcMain.handle(channel, async (event, ...args) => {
@@ -174,107 +229,467 @@ function handleTrusted(channel, handler) {
   });
 }
 
-/* 原生终端：PTY 里跑本机 claude TUI，会话 jsonl 用于分析结果提取。 */
-const terminalHost = createTerminalHost({
-  notify: (event) => {
-    if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
-      win.webContents.send('terminal:event', event);
-  },
-  spawnPty: (file, args, options) => nodePty.spawn(file, args, options),
-  debug: (line) => debugLog(line)
-});
-const tickTimer = setInterval(() => terminalHost.tick(), 1000);
-tickTimer.unref();
-for (const action of ['start', 'write', 'resize', 'stop', 'analyze', 'cancel', 'inject']) {
-  handleTrusted(`terminal:${action}`, async (_event, data) => {
-    try { return terminalHost[action](data || {}); }
-    catch (e) { return { ok: false, error: e.message }; }
+/* 可选延迟加载 node-pty：缺失或未编译原生二进制时仍允许应用正常启动，仅在打开内嵌 PTY 终端时给出明确提示。 */
+let cachedNodePty = null;
+let nodePtyLoadError = null;
+let nodePtyLoading = null;
+
+function formatNodePtyError(err) {
+  const detail = err?.message ? `（${err.message}）` : '';
+  return `内置 PTY 终端组件 (node-pty) 未就绪，无法启动内嵌终端${detail}。请改用外部系统终端，或在项目目录执行 npm run rebuild:pty。`;
+}
+
+async function ensureNodePty() {
+  if (cachedNodePty) return cachedNodePty;
+  if (nodePtyLoading) return nodePtyLoading;
+  nodePtyLoading = import('node-pty')
+    .then((mod) => {
+      const pty = mod?.default || mod;
+      if (typeof pty?.spawn !== 'function') {
+        throw new Error('node-pty 导出缺少 spawn 接口');
+      }
+      cachedNodePty = pty;
+      nodePtyLoadError = null;
+      return pty;
+    })
+    .catch((err) => {
+      nodePtyLoadError = err;
+      logger?.warn('node-pty unavailable', { error: err?.message || String(err) });
+      return null;
+    })
+    .finally(() => {
+      nodePtyLoading = null;
+    });
+  return nodePtyLoading;
+}
+
+/* 外部系统终端启动辅助（Windows wt.exe / PowerShell、macOS Terminal.app、Linux x-terminal-emulator） */
+function spawnDetached(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let child;
+    try {
+      child = spawn(command, args, { detached: true, stdio: 'ignore', ...options });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve({ pid: child.pid });
+    });
   });
 }
-let workspaceClosing = false;
-app.on('will-quit', (event) => {
-  if (workspaceClosing) return;
-  event.preventDefault();
-  workspaceClosing = true;
-  clearInterval(tickTimer);
-  try { evalWatcher?.close(); } catch {}
-  evalWatcher = null;
-  terminalHost.dispose();
-  // 所有窗口关闭并完成 beforeunload 同步入队写入后，等待在途原子落盘完成再退出
-  flushWrites(2000).finally(() => app.quit());
-});
 
-/* ---------------- IPC ---------------- */
+function quotePosixShell(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
 
-handleTrusted('dialog:selectFolder', async () => {
-  const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
-  return r.canceled ? null : r.filePaths[0];
-});
+function normalizePathForCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 
-handleTrusted('project:detect', async (_e, root) => detectProjects(root));
+async function isAuthorizedRepoRoot(targetRoot) {
+  const normalizedTarget = normalizePathForCompare(targetRoot);
+  const [cfg, sessData] = await Promise.all([
+    readJson('config.json', {}),
+    readJson('sessions.json', { sessions: [] }),
+  ]);
+  const allowed = new Set();
+  if (typeof cfg?.root === 'string' && cfg.root.trim()) {
+    allowed.add(normalizePathForCompare(cfg.root.trim()));
+  }
+  const sessions = Array.isArray(sessData?.sessions) ? sessData.sessions : [];
+  for (const s of sessions) {
+    if (typeof s?.projectRoot === 'string' && s.projectRoot.trim()) {
+      allowed.add(normalizePathForCompare(s.projectRoot.trim()));
+    }
+  }
+  return allowed.has(normalizedTarget);
+}
 
-handleTrusted('config:get', async () => {
-  const c = await readJson('config.json', {});
-  return { root: '', frontend: '', backend: '', ...c };
-});
-handleTrusted('config:save', async (_e, cfg) => { await writeJson('config.json', cfg); return true; });
+async function openExternalTerminal(payload = {}) {
+  const { root, sessionId, model } = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const rawRoot = typeof root === 'string' ? root.trim() : '';
+  if (
+    !rawRoot ||
+    CTRL_CHAR_RE.test(rawRoot) ||
+    !path.isAbsolute(rawRoot) ||
+    !statSync(rawRoot, { throwIfNoEntry: false })?.isDirectory()
+  ) {
+    return { ok: false, error: `项目根目录无效：${JSON.stringify(root)}` };
+  }
+  const rawSessionId = sessionId === undefined || sessionId === null
+    ? ''
+    : (typeof sessionId === 'string' ? sessionId.trim() : null);
+  if (rawSessionId === null || (rawSessionId && !UUID_RE.test(rawSessionId))) {
+    return { ok: false, error: '会话 ID 无效' };
+  }
+  const cleanModel = typeof model === 'string' ? model.trim() : '';
+  if (cleanModel && !MODEL_RE.test(cleanModel)) {
+    return { ok: false, error: '无效的模型' };
+  }
 
-handleTrusted('sessions:load', async () => readJson('sessions.json', { sessions: [], activeId: null }));
-handleTrusted('sessions:save', async (_e, data) => { await writeJson('sessions.json', data); return true; });
-ipcMain.on('sessions:save-sync', (event, data) => {
-  if (!isTrustedEvent(event)) { event.returnValue = false; return; }
-  // beforeunload 同步排入主进程写入队列后立即返回，磁盘写入由 will-quit 等待落盘。
-  writeJson('sessions.json', data).catch(() => {});
-  event.returnValue = true;
-});
-
-handleTrusted('layouts:load', async () => readJson('layouts.json', {}));
-handleTrusted('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });
-ipcMain.on('layouts:save-sync', (event, data) => {
-  if (!isTrustedEvent(event)) { event.returnValue = false; return; }
-  writeJson('layouts.json', data).catch(() => {});
-  event.returnValue = true;
-});
-
-/* 库表设计导出（v1.2 FR-25）：系统保存对话框 + 异步写文件；取消返回 { ok: false, canceled: true } */
-handleTrusted('dbd:export', async (_e, payload = {}) => {
-  const name = path.basename(String(payload.name || 'export'));
-  if (typeof payload.content !== 'string' || !name) return { ok: false, error: '参数无效' };
-  const r = await dialog.showSaveDialog(win, {
-    defaultPath: name,
-    filters: [...(Array.isArray(payload.filters) ? payload.filters : []), { name: '所有文件', extensions: ['*'] }],
-  });
-  if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+  let piRuntime;
   try {
-    await writeFile(r.filePath, payload.content, 'utf8');
-    return { ok: true, path: r.filePath };
+    piRuntime = resolvePiRuntime();
   } catch (e) {
-    return { ok: false, error: e?.message || '写入文件失败' };
+    return { ok: false, error: e?.message || '未找到 pi 程序' };
   }
-});
+  if (typeof piRuntime.command !== 'string' || !piRuntime.command || CTRL_CHAR_RE.test(piRuntime.command)) {
+    return { ok: false, error: '无效的 pi 程序路径' };
+  }
 
-handleTrusted('claude:check', async () => {
-  // 与终端走同一个解析器（原生 claude.exe，不经 shell）：状态栏显示「已检测到」时，
-  // 终端就一定能启动；只认 PATH 里的 .cmd 垫片会让两边结论不一致。
+  const piArgs = [...piRuntime.prefix, ...buildPiTerminalArgs(rawSessionId, cleanModel)];
+  const piCommand = [piRuntime.command, ...piArgs];
+  let mode = 'bare';
+  if (rawSessionId) mode = findPiSessionFile(rawRoot, rawSessionId) ? 'resume' : 'new';
+  const cleanEnv = sanitizeChildEnv();
+
+  function launched(terminal) {
+    const details = { terminal, mode, sessionId: rawSessionId || null };
+    logger.info('external terminal launched', details);
+    return { ok: true, ...details };
+  }
+
   try {
-    const exe = resolveClaudeExecutable();
-    const stdout = await new Promise((resolve, reject) =>
-      execFile(exe, ['--version'], { windowsHide: true, timeout: 20000 }, (err, out) => err ? reject(err) : resolve(String(out))));
-    return { ok: true, version: stdout.trim() };
-  } catch {
-    return { ok: false };
+    if (process.platform === 'win32') {
+      // Windows Terminal (wt.exe) 优先；分号在 wt 命令行中有特殊语义，遇分号或未安装 wt 时回退 PowerShell。
+      if (!rawRoot.includes(';') && !piCommand.some(part => part.includes(';'))) {
+        try {
+          await spawnDetached('wt.exe', ['-d', rawRoot, '--', ...piCommand], {
+            cwd: rawRoot,
+            env: cleanEnv,
+            windowsHide: false,
+          });
+          return launched('wt.exe');
+        } catch (err) {
+          if (err?.code !== 'ENOENT') {
+            logger.warn('wt.exe launch failed, falling back to powershell', { error: err?.message || String(err) });
+          }
+        }
+      }
+      // 通过环境变量传递路径与参数，PowerShell 脚本正文零插值，避免任何脚本/引号注入风险。
+      const psEnv = {
+        ...cleanEnv,
+        MAILUO_EXT_CWD: rawRoot,
+        MAILUO_EXT_EXE: piRuntime.command,
+        MAILUO_EXT_ARGS: JSON.stringify(piArgs),
+      };
+      const innerCmd = '$piArgs = @(ConvertFrom-Json $env:MAILUO_EXT_ARGS); & $env:MAILUO_EXT_EXE @piArgs';
+      const encodedInner = Buffer.from(innerCmd, 'utf16le').toString('base64');
+      const launcherCmd = `Start-Process -FilePath 'powershell.exe' -WorkingDirectory $env:MAILUO_EXT_CWD -ArgumentList '-NoExit','-EncodedCommand','${encodedInner}'`;
+      const encodedLauncher = Buffer.from(launcherCmd, 'utf16le').toString('base64');
+      await spawnDetached('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encodedLauncher], {
+        cwd: rawRoot,
+        env: psEnv,
+        windowsHide: true,
+      });
+      return launched('powershell.exe');
+    }
+
+    if (process.platform === 'darwin') {
+      // 写入临时 0700 .command 脚本经由 /bin/sh 执行（运行首行自清理），绕过用户登录 shell（如 fish）的转义差异与 TTY 注入风险。
+      const scriptPath = path.join(os.tmpdir(), `mailuo-term-${randomUUID()}.command`);
+      const scriptContent = [
+        '#!/bin/sh',
+        'rm -f -- "$0"',
+        `unset ${BLOCKED_CHILD_ENV_KEYS.join(' ')}`,
+        `cd ${quotePosixShell(rawRoot)} || exit 1`,
+        `exec ${piCommand.map(quotePosixShell).join(' ')}`,
+        '',
+      ].join('\n');
+      await writeFile(scriptPath, scriptContent, { encoding: 'utf8', mode: 0o700, flag: 'wx' });
+      await chmod(scriptPath, 0o700);
+      try {
+        await spawnDetached('open', ['-a', 'Terminal', scriptPath], { env: cleanEnv });
+      } catch (err) {
+        await unlink(scriptPath).catch(() => {});
+        throw err;
+      }
+      return launched('Terminal.app');
+    }
+
+    const linuxCandidates = [
+      ['x-terminal-emulator', ['-e', ...piCommand]],
+      ['gnome-terminal', ['--', ...piCommand]],
+      ['konsole', ['-e', ...piCommand]],
+      ['xterm', ['-e', ...piCommand]],
+    ];
+    let lastErr = null;
+    for (const [bin, args] of linuxCandidates) {
+      try {
+        await spawnDetached(bin, args, { cwd: rawRoot, env: cleanEnv });
+        return launched(bin);
+      } catch (err) {
+        lastErr = err;
+        if (err?.code !== 'ENOENT') break;
+      }
+    }
+    throw lastErr || new Error('未找到可用的系统终端（x-terminal-emulator）');
+  } catch (e) {
+    logger.error('external terminal launch failed', { error: e?.message || String(e), sessionId: rawSessionId || null });
+    return { ok: false, error: e?.message || '无法启动外部系统终端' };
   }
-});
+}
 
-/* 窗口控制 */
-handleTrusted('window:minimize', () => { win.minimize(); return true; });
-handleTrusted('window:maximize', () => { win.isMaximized() ? win.unmaximize() : win.maximize(); return true; });
-handleTrusted('window:close', () => { win.close(); return true; });
-handleTrusted('window:isMaximized', () => win.isMaximized());
-handleTrusted('window:toggleDevTools', () => { win.webContents.toggleDevTools(); return true; });
+if (gotSingleInstanceLock) {
+  logger.info('app starting', { version: app.getVersion(), packaged: app.isPackaged });
+  migrateOldUserData();
 
-app.whenReady().then(() => {
-  createWindow();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-});
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+  app.on('second-instance', () => {
+    logger.info('second-instance activated existing window');
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    } else if (app.isReady()) {
+      createWindow();
+    }
+  });
+
+  /* 原生终端：PTY 里跑本机 pi TUI，pi 的会话 jsonl 用于分析结果提取。 */
+  const terminalHost = createTerminalHost({
+    notify: (event) => {
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
+        win.webContents.send('terminal:event', event);
+    },
+    spawnPty: (file, args, options) => {
+      if (!cachedNodePty) throw new Error(formatNodePtyError(nodePtyLoadError));
+      return cachedNodePty.spawn(file, args, options);
+    },
+    debug: (line) => logger.debug(line)
+  });
+  for (const action of ['start', 'write', 'resize', 'stop', 'analyze', 'cancel', 'inject']) {
+    handleTrusted(`terminal:${action}`, async (_event, data) => {
+      try {
+        if (action === 'start') {
+          const pty = await ensureNodePty();
+          if (!pty) return { ok: false, error: formatNodePtyError(nodePtyLoadError) };
+        }
+        return terminalHost[action](data || {});
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
+    });
+  }
+  handleTrusted('terminal:openExternal', async (_event, payload) => openExternalTerminal(payload || {}));
+
+  let workspaceClosing = false;
+  app.on('will-quit', (event) => {
+    if (workspaceClosing) return;
+    event.preventDefault();
+    workspaceClosing = true;
+    try { evalWatcher?.close(); } catch {}
+    evalWatcher = null;
+    terminalHost.dispose();
+    const disposeBridge = () => {
+      try {
+        return Promise.resolve(daemonBridge?.dispose?.());
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    let disposeTimer = null;
+    const disposeWithTimeout = Promise.race([
+      disposeBridge(),
+      new Promise((resolve) => {
+        disposeTimer = setTimeout(resolve, 1500);
+        disposeTimer.unref?.();
+      }),
+    ]).finally(() => {
+      if (disposeTimer) clearTimeout(disposeTimer);
+    });
+    // 所有窗口关闭并完成 beforeunload 同步入队写入后，等待在途原子落盘与桥接释放完成再退出
+    Promise.allSettled([flushWrites(2000), disposeWithTimeout]).finally(() => app.quit());
+  });
+
+  /* ---------------- IPC ---------------- */
+
+  handleTrusted('dialog:selectFolder', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+
+  handleTrusted('project:detect', async (_e, root) => {
+    const detected = await detectProjects(root);
+    if (!root || typeof root !== 'string') return detected;
+    try {
+      const idx = await indexWorkspace(root);
+      return {
+        ...detected,
+        frontend: detected.frontend || idx?.frontend || '',
+        backend: detected.backend || idx?.backend || '',
+        stacks: Array.isArray(idx?.stacks) ? idx.stacks : [],
+        modules: Array.isArray(idx?.modules) ? idx.modules : [],
+      };
+    } catch (e) {
+      logger.warn('project:detect workspace enrichment failed', { error: e?.message || String(e) });
+      return detected;
+    }
+  });
+
+  handleTrusted('config:get', async () => {
+    const c = await readJson('config.json', {});
+    return { root: '', frontend: '', backend: '', ...c };
+  });
+  handleTrusted('config:save', async (_e, cfg) => { await writeJson('config.json', cfg); return true; });
+
+  handleTrusted('sessions:load', async () => readJson('sessions.json', { sessions: [], activeId: null }));
+  handleTrusted('sessions:save', async (_e, data) => { await writeJson('sessions.json', data); return true; });
+  ipcMain.on('sessions:save-sync', (event, data) => {
+    if (!isTrustedEvent(event)) { event.returnValue = false; return; }
+    // beforeunload 同步排入主进程写入队列后立即返回，磁盘写入由 will-quit 等待落盘。
+    writeJson('sessions.json', data).catch(() => {});
+    event.returnValue = true;
+  });
+
+  handleTrusted('layouts:load', async () => readJson('layouts.json', {}));
+  handleTrusted('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });
+  ipcMain.on('layouts:save-sync', (event, data) => {
+    if (!isTrustedEvent(event)) { event.returnValue = false; return; }
+    writeJson('layouts.json', data).catch(() => {});
+    event.returnValue = true;
+  });
+
+  /* 库表设计导出（v1.2 FR-25）：系统保存对话框 + 异步写文件；取消返回 { ok: false, canceled: true } */
+  handleTrusted('dbd:export', async (_e, payload = {}) => {
+    const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    if (typeof p.content !== 'string') return { ok: false, error: '参数无效' };
+    const candidateName = typeof p.name === 'string' ? path.basename(p.name.trim()) : '';
+    const safeName = candidateName && !/^\.+$/.test(candidateName) && !INVALID_FILENAME_RE.test(candidateName)
+      ? candidateName
+      : 'schema.sql';
+    const safeFilters = (Array.isArray(p.filters) ? p.filters : [])
+      .filter((f) => f && typeof f === 'object' && Array.isArray(f.extensions))
+      .map((f) => ({
+        name: String(f.name ?? '文件').slice(0, 100),
+        extensions: f.extensions.filter((e) => typeof e === 'string' && /^[a-zA-Z0-9]+$/.test(e)),
+      }))
+      .filter((f) => f.extensions.length > 0);
+    const r = await dialog.showSaveDialog(win, {
+      defaultPath: safeName,
+      filters: [...safeFilters, { name: '所有文件', extensions: ['*'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    try {
+      await writeFile(r.filePath, p.content, 'utf8');
+      return { ok: true, path: r.filePath };
+    } catch (e) {
+      return { ok: false, error: e?.message || '写入文件失败' };
+    }
+  });
+
+  /* 诊断日志脱敏导出：弹出系统保存对话框并写入近期脱敏日志包 */
+  handleTrusted('app:exportDiagnostics', async (_e, options = {}) => {
+    const maxFiles = Number.isInteger(options?.maxFiles) && options.maxFiles > 0 ? options.maxFiles : 3;
+    const bundle = logger.exportDiagnostics({ maxFiles });
+    if (!bundle.ok) return { ok: false, error: bundle.error || '收集诊断日志失败' };
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出 MaiLuo 诊断日志',
+      defaultPath: `mailuo-diagnostics-${stamp}.log`,
+      filters: [
+        { name: '诊断日志', extensions: ['log', 'txt'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    try {
+      await writeFile(r.filePath, bundle.content, 'utf8');
+      logger.info('diagnostics exported', { files: bundle.files });
+      return { ok: true, path: r.filePath, files: bundle.files };
+    } catch (e) {
+      logger.error('diagnostics export failed', { error: e?.message || String(e) });
+      return { ok: false, error: e?.message || '写入诊断文件失败' };
+    }
+  });
+
+  /* Daemon IPC 在桥接初始化前返回待就绪状态。 */
+  const DAEMON_BRIDGE_ROUTES = [
+    ['run:start', 'runStart'],
+    ['run:cancel', 'runCancel'],
+    ['run:list', 'runList'],
+    ['run:events', 'runEvents'],
+    ['revision:list', 'revisionsList'],
+    ['revision:rollback', 'revisionRollback'],
+    ['workspace:index', 'workspaceIndex'],
+    ['repo:export', 'repoExport'],
+    ['daemon:status', 'daemonStatus'],
+  ];
+  for (const [channel, method] of DAEMON_BRIDGE_ROUTES) {
+    handleTrusted(channel, async (_event, payload) => {
+      if (channel === 'repo:export') {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          return { ok: false, error: '导出参数无效' };
+        }
+        const rawRepoRoot = typeof payload.repoRoot === 'string' ? payload.repoRoot.trim() : '';
+        if (
+          !rawRepoRoot ||
+          CTRL_CHAR_RE.test(rawRepoRoot) ||
+          !path.isAbsolute(rawRepoRoot) ||
+          !statSync(rawRepoRoot, { throwIfNoEntry: false })?.isDirectory()
+        ) {
+          return { ok: false, error: '导出仓库根目录无效' };
+        }
+        if (!(await isAuthorizedRepoRoot(rawRepoRoot))) {
+          logger.warn('blocked repo:export to unauthorized root', { repoRoot: rawRepoRoot });
+          return { ok: false, error: '目标目录未在当前工作区或会话配置中授权' };
+        }
+      }
+      const fn = daemonBridge?.[method];
+      if (typeof fn !== 'function') {
+        if (channel === 'daemon:status') {
+          return { ok: false, ready: false, error: 'Daemon 未就绪' };
+        }
+        return { ok: false, error: 'Daemon 未就绪' };
+      }
+      try {
+        const effectivePayload = channel === 'repo:export'
+          ? { ...payload, repoRoot: path.resolve(payload.repoRoot.trim()) }
+          : payload;
+        return await fn(effectivePayload);
+      } catch (e) {
+        logger.error(`daemon ipc ${channel} failed`, { error: e?.message || String(e) });
+        return { ok: false, error: e?.message || 'Daemon 调用失败' };
+      }
+    });
+  }
+
+  const { checkHealth: checkPi } = createPiCliProvider({ healthTimeoutMs: 20_000 });
+  handleTrusted('claude:check', async () => {
+    const { ok, version } = await checkPi();
+    return ok ? { ok, version } : { ok };
+  });
+
+  /* 窗口控制 */
+  handleTrusted('window:minimize', () => { win.minimize(); return true; });
+  handleTrusted('window:maximize', () => { win.isMaximized() ? win.unmaximize() : win.maximize(); return true; });
+  handleTrusted('window:close', () => { win.close(); return true; });
+  handleTrusted('window:isMaximized', () => win.isMaximized());
+  handleTrusted('window:toggleDevTools', () => { win.webContents.toggleDevTools(); return true; });
+
+  app.whenReady().then(() => {
+    const bridge = createDaemonBridge({
+      userDataDir: app.getPath('userData'),
+      repoRoot: app.getAppPath(),
+      emitRunEvent,
+      logger,
+    });
+    daemonBridge = bridge;
+    bridge.init().catch((e) => {
+      logger.warn('daemon bridge init failed', { error: e?.message || String(e) });
+    });
+    createWindow();
+    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  });
+  app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+}

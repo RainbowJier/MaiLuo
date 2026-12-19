@@ -20,7 +20,7 @@
 
     <nav class="nav groups">
       <div v-if="!S.config.root" class="empty-hint">请先点击上方项目卡片<br/>配置项目根路径</div>
-      <div v-else-if="!S.sessions.length" class="empty-hint">暂无需求<br/>点击右上 + 新建需求<br/>开始引导式需求讨论</div>
+      <div v-else-if="!S.sessions.length" class="empty-hint">暂无需求<br/>点击右上 + 新建需求<br/>和 MaiLuo 讨论需求</div>
       <template v-else>
         <div v-for="s in S.sessions" :key="s.id"
              class="req-card"
@@ -52,7 +52,7 @@
         <div>
           <p class="user-name">MaiLuo Studio</p>
           <p class="user-status" :class="{ bad: !S.claudeOk }">
-            {{ S.claudeOk ? `Claude Code ${S.claudeVersion.split(' ')[0]}` : 'Claude 未检测到' }}
+            {{ S.claudeOk ? `Pi ${S.claudeVersion.split(' ')[0]}` : 'Pi 未检测到' }}
           </p>
         </div>
       </div>
@@ -81,7 +81,7 @@
           <label for="create-req-name">需求名称</label>
           <input id="create-req-name" ref="createInput" v-model="newName" type="text" placeholder="例如：下单叠加优惠券"
                  maxlength="60" @keydown.enter="onCreateEnter" />
-          <p class="create-hint">创建后自动进入需求草稿讨论；名称可随时在列表里重命名。</p>
+          <p class="create-hint">创建后可以自由讨论，也可以让 MaiLuo 根据名称起草文档。</p>
         </div>
       </div>
       <div class="modal-footer">
@@ -188,6 +188,8 @@ function commitRename(id) {
 }
 
 function hasSessionContent(s) {
+  const d = s.discussion;
+  if (d?.document || d?.messages.length || d?.input || d?.edit || d?.decisions.length) return true;
   if (Object.values(s.stages || {}).some(st => st?.data)) return true;
   if (Object.values(s.draft || {}).some(step => step?.entries?.length > 0)) return true;
   return !!String(s.notes || '').trim();
@@ -197,7 +199,7 @@ function onDelete(s) {
   if (s.id === S.activeId && S.analyzing) {
     if (!window.confirm(`需求「${s.name}」正在执行中，确定删除吗？`)) return;
   } else if (hasSessionContent(s)
-    && !window.confirm(`确定删除需求「${s.name}」及其所有草稿与阶段产物吗？`)) {
+    && !window.confirm(`确定删除需求「${s.name}」及其讨论记录、文档和阶段产物吗？`)) {
     return;
   }
   deleteRequirement(s.id);

@@ -1,4 +1,5 @@
 import { normalizeDraft, draftText } from './draft.js';
+import { loadDiscussion } from './discussion.js';
 
 /** 需求工作流会话模型与载入归一（纯函数，与 Vue 无关，可单测）。 */
 
@@ -66,11 +67,13 @@ export function createEmptyGuide() {
   return g;
 }
 
-/**
- * 需求讨论是否已完成：全部引导步骤都有非空内容（每一步的草稿至少有一条）。
- * v1.2 起是「数据库表设计」的前置门禁（见 REQUIREMENTS.md FR-4a）；纯函数，供 store 与 UI 共用。
- */
+/** v1.3 使用当前文档的确认状态。未迁移的旧调用仍按原有草稿判断。 */
 export function isDiscussionComplete(session) {
+  const d = session?.discussion;
+  if (d && (d.version || d.document || d.messages?.length || d.edit != null)) {
+    return !!d.document.trim() && d.confirmed === true && d.edit == null && !d.retry &&
+      !d.decisions.some(item => item.status === 'open' || item.conflict) && session.runningStage !== 'discuss';
+  }
   const g = session?.guide && typeof session.guide === 'object' ? session.guide : null;
   if (!g) return false;
   return GUIDE_STEPS.every(st => String(g[st.key] || '').trim().length > 0);
@@ -145,14 +148,85 @@ export function normalizeGuideStep(raw) {
   return Number.isInteger(n) ? Math.max(0, Math.min(GUIDE_STEPS.length - 1, n)) : 0;
 }
 
+const MAX_STAGE_HISTORY = 10;
+
+function isPlainObj(v) {
+  return !!(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function sanitizeLineage(raw) {
+  if (!isPlainObj(raw) || !isPlainObj(raw.upstream)) return null;
+  const upstream = {};
+  for (const [k, v] of Object.entries(raw.upstream)) {
+    if (isPlainObj(v)) upstream[k] = { ...v };
+  }
+  return { ...raw, upstream };
+}
+
 function normalizeStageSlot(raw) {
   const s = raw && typeof raw === 'object' ? raw : {};
   const data = s.data && typeof s.data === 'object' ? s.data : null;
-  return {
+  const slot = {
     data,
     confirmed: !!(data && s.confirmed),
     updatedAt: s.updatedAt || null,
   };
+  if (data) {
+    if (Array.isArray(s.history)) {
+      const history = [];
+      for (const item of s.history) {
+        if (!isPlainObj(item) || !isPlainObj(item.data)) continue;
+        const ver = Number(item.version);
+        const entry = {
+          version: Number.isFinite(ver) && ver > 0 ? ver : (history.length + 1),
+          at: item.at ? String(item.at) : null,
+          source: typeof item.source === 'string' && item.source.trim() ? item.source.trim() : 'ai',
+          data: item.data,
+        };
+        const lin = sanitizeLineage(item.lineage);
+        if (lin) entry.lineage = lin;
+        history.push(entry);
+        if (history.length >= MAX_STAGE_HISTORY) break;
+      }
+      slot.history = history;
+    }
+    const lineage = sanitizeLineage(s.lineage);
+    if (lineage) slot.lineage = lineage;
+    if (typeof s.manual === 'boolean') slot.manual = s.manual;
+    if (typeof s.source === 'string' && s.source.trim()) slot.source = s.source.trim();
+    if (isPlainObj(s.changes) && isPlainObj(s.changes.summary)) {
+      const sum = s.changes.summary;
+      const count = Number(s.changes.count);
+      const changes = {
+        summary: {
+          addedTables: Array.isArray(sum.addedTables) ? sum.addedTables.filter(x => typeof x === 'string') : [],
+          removedTables: Array.isArray(sum.removedTables) ? sum.removedTables.filter(x => typeof x === 'string') : [],
+          modifiedTables: Array.isArray(sum.modifiedTables)
+            ? sum.modifiedTables.filter(isPlainObj).map(m => ({
+              id: String(m.id || ''),
+              addedFields: Array.isArray(m.addedFields) ? m.addedFields.filter(x => typeof x === 'string') : [],
+              removedFields: Array.isArray(m.removedFields) ? m.removedFields.filter(x => typeof x === 'string') : [],
+              modifiedFields: Array.isArray(m.modifiedFields)
+                ? m.modifiedFields.filter(isPlainObj).map(f => ({
+                  name: String(f.name || ''),
+                  changes: Array.isArray(f.changes) ? f.changes.filter(x => typeof x === 'string') : [],
+                })).filter(f => f.name)
+                : [],
+              ...(m.comment != null ? { comment: String(m.comment) } : {}),
+            })).filter(m => m.id)
+            : [],
+          addedRelations: Array.isArray(sum.addedRelations) ? sum.addedRelations.filter(x => typeof x === 'string') : [],
+          removedRelations: Array.isArray(sum.removedRelations) ? sum.removedRelations.filter(x => typeof x === 'string') : [],
+        },
+        count: Number.isFinite(count) && count >= 0 ? count : 0,
+      };
+      if (isPlainObj(s.changes.baseline) && Array.isArray(s.changes.baseline.tables)) {
+        changes.baseline = s.changes.baseline;
+      }
+      slot.changes = changes;
+    }
+  }
+  return slot;
 }
 
 export function normalizeStages(raw) {
@@ -172,13 +246,19 @@ function mergeTwo(a, b) {
     0
   );
   const primary = score(b) > score(a) ? b : a;
+  // 重复记录可能分别持有较新的讨论和较完整的下游设计。
+  const discussion = b.discussion.version > a.discussion.version ? b.discussion
+    : a.discussion.version > b.discussion.version ? a.discussion : primary.discussion;
+  const daemonRequirementId = primary.daemonRequirementId || a.daemonRequirementId || b.daemonRequirementId;
   return {
     ...primary,
+    discussion,
     id: a.id,
     name: primary.name || a.name,
     projectRoot: a.projectRoot || primary.projectRoot,
     claudeId: primary.claudeId || a.claudeId || null,
     status: primary.status === 'running' ? 'idle' : (primary.status || 'idle'),
+    ...(daemonRequirementId ? { daemonRequirementId } : {}),
   };
 }
 
@@ -226,6 +306,10 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
       runningDraft: null,
       draftFailure: null,
     };
+    session.discussion = loadDiscussion(raw, session, GUIDE_STEPS);
+    if (typeof raw.daemonRequirementId === 'string' && raw.daemonRequirementId.trim()) {
+      session.daemonRequirementId = raw.daemonRequirementId.trim();
+    }
     const seen = slots.get(key);
     if (!seen) {
       slots.set(key, { index: order.length, session });

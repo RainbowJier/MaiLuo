@@ -11,7 +11,19 @@
       <span class="td-status">{{ statusText }}</span>
       <ContextUsageBar />
       <span class="td-spacer"></span>
-      <span class="td-tip">Claude Code 原生会话</span>
+      <button type="button" class="td-mini-btn" title="在系统外部终端打开当前 pi 会话" @click.stop="openExternalTerminal">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4l4 3.5-4 3.5M8.5 11.5h5"/>
+        </svg>
+        <span>外部终端</span>
+      </button>
+      <button type="button" class="td-mini-btn" title="导出脱敏诊断日志" @click.stop="exportDiagnostics">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2.5v7.5M5 7l3 3 3-3M3 12.5h10"/>
+        </svg>
+        <span>诊断日志</span>
+      </button>
+      <span class="td-tip">Pi 原生会话</span>
     </header>
     <div class="td-body">
       <ClaudeTerminal />
@@ -21,7 +33,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, ref } from 'vue';
-import { S, activeSession, currentStage } from '../store.js';
+import { S, activeSession, currentStage, openExternalTerminal, exportDiagnostics } from '../store.js';
 import { STAGE_LABELS } from '../session-key.js';
 import ClaudeTerminal from './ClaudeTerminal.vue';
 import ContextUsageBar from './ContextUsageBar.vue';

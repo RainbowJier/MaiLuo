@@ -1,5 +1,8 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 const realSetTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (fn, ms, ...args) => {
@@ -11,9 +14,16 @@ globalThis.setTimeout = (fn, ms, ...args) => {
 const calls = [];
 const listeners = new Set();
 const onEvent = (ev) => { for (const cb of [...listeners]) cb(ev); };
+const runListeners = new Set();
+const onRunEvent = (ev) => { for (const cb of [...runListeners]) cb(ev); };
 let saved = null;
 let analyzeReply;
 let injectReply;
+let runStartReply;
+let runCancelReply;
+let runListReply;
+let repoExportReply;
+let workspaceIndexReply;
 const api = {
   getConfig: async () => ({ root: 'D:/p', frontend: 'frontend', backend: 'backend' }),
   loadSessions: async () => ({ sessions: [], activeId: null }),
@@ -32,19 +42,31 @@ const api = {
   },
   terminalInject: async (p) => { calls.push(['terminalInject', p]); return injectReply(p); },
   terminalCancel: async (p) => { calls.push(['terminalCancel', p]); return { ok: true }; },
-  onTerminalEvent: (cb) => { listeners.add(cb); return () => { listeners.delete(cb); }; }
+  onTerminalEvent: (cb) => { listeners.add(cb); return () => { listeners.delete(cb); }; },
+  onRunEvent: (cb) => { runListeners.add(cb); return () => { runListeners.delete(cb); }; },
+  runStart: async (p) => { structuredClone(p); calls.push(['runStart', p]); return runStartReply(p); },
+  runCancel: async (p) => { structuredClone(p); calls.push(['runCancel', p]); return runCancelReply(p); },
+  runList: async (p) => { calls.push(['runList', p]); return runListReply(p); },
+  repoExport: async (p) => { structuredClone(p); calls.push(['repoExport', p]); return repoExportReply(p); },
+  workspaceIndex: async (root) => { calls.push(['workspaceIndex', root]); return workspaceIndexReply(root); },
 };
 globalThis.window = { api };
 const {
   S, initApp, createRequirement, switchSession, deleteRequirement, runStage, confirmAndAdvance,
   cancelAnalysis, activeSession, composeRequirementNotes, resetWorkflow,
   setStage, backToDiscussion, adjustDbDesign, updateDbTable, updateDbField, addDbField, removeDbField, addDbTable, removeDbTable, setDbDialect, dismissDbChanges,
+  moveDbField, moveDbFieldTo, ensureDbSchemaBaseline,
+  undoDbEdit, redoDbEdit, canUndoDb, canRedoDb, rollbackDbDesign, stageStaleness, markStageFresh,
+  startDaemonStageRun, cancelRun, exportRepoSpec, sanitizeRepoSlug,
   draftStep, retryDraft, dismissDraftError, confirmDraftSlot, addDraftEntries, editDraftEntry, removeDraftEntry,
   undoRemoveDraftEntry, confirmDraftEntry, acceptDraftRewrite, rejectDraftRewrite, selectDraftStep,
   digestBlockReason, persistSessions, saveLayoutQuiet,
+  sendDiscussion, resolveDecision, saveDiscussionDocument, updateDiscussionInput, updateDiscussionEdit,
+  confirmDiscussion, restoreDiscussionVersion, retryDiscussion, resolveDiscussionConflict, syncDiscussionFlow,
 } = await import('../src/store.js');
 const { GUIDE_KEYS, isDiscussionComplete, createEmptyGuide, canonicalizeSessions } = await import('../src/session-key.js');
 const { entryTag, isPending, pendingCount, stepCountLabel, createEmptyDraft, MAX_DRAFT_ENTRIES } = await import('../src/draft.js');
+const { exportRequirementToRepo } = await import('../daemon/repo-sync.mjs');
 await initApp();
 
 const last = name => calls.filter(c => c[0] === name).at(-1)?.[1];
@@ -63,9 +85,17 @@ const canon = value => Array.isArray(value) ? value.map(canon)
 beforeEach(() => {
   cancelAnalysis();
   S.sessions = []; S.activeId = null; S.analyzing = false;
+  S.runs = {};
+  S.dbChanges = {}; S.dbManual = {}; S.dbSchemaByRoot = {};
+  S.toast = ''; S.toastAction = null;
   S.config.root = 'D:/p';
   ready(); calls.length = 0; saved = null;
   analyzeReply = injectReply = async () => ({ ok: true });
+  runStartReply = async () => ({ ok: true, runId: 'run-default' });
+  runCancelReply = async () => ({ ok: true });
+  runListReply = async () => ({ runs: [] });
+  repoExportReply = async () => ({ ok: true });
+  workspaceIndexReply = async () => ({ ok: false, error: 'Daemon 未就绪' });
 });
 
 /* ---------------- 需求草稿：测试数据 ---------------- */
@@ -588,7 +618,7 @@ for (const action of ['switch', 'create', 'delete', 'reset']) {
   });
 }
 
-test('reset clears the whole requirement and starts a fresh Claude session', async () => {
+test('reset clears the whole requirement and starts a fresh Pi session', async () => {
   const s = fresh('完整清空');
   const oldClaudeId = s.claudeId;
   await seed('goal', ['目标一', SLOT_ENTRY]);
@@ -734,8 +764,9 @@ test('switch immediately saves the selected requirement and its draft before rel
   assert.equal(saved.sessions.find(x => x.id === b.id).guide.goal, '');
 });
 
-test('persisted sessions keep the draft but never a live operation token or an in-memory error', async () => {
+test('persisted sessions keep draft and daemon identity while clearing transient operations', async () => {
   const s = fresh();
+  s.daemonRequirementId = 'req-daemon-77';
   await seed('goal', ['保留草稿']);
   await draftStep('goal', 'continue');
   reply(last('terminalInject'), '不是 JSON');
@@ -753,6 +784,7 @@ test('persisted sessions keep the draft but never a live operation token or an i
   const again = canonicalizeSessions(JSON.parse(json(saved.sessions)), { root: 'D:/p', activeId: saved.activeId }).sessions[0];
   assert.equal(json(canon(again.draft)), json(canon(s.draft)), 'what is saved loads back as the same draft');
   assert.equal(json(canon(again.guide)), json(canon(s.guide)));
+  assert.equal(again.daemonRequirementId, 'req-daemon-77');
 });
 
 test('usage events update the active session without a tracked request and reset on session transitions', () => {
@@ -967,6 +999,110 @@ test('manual edits mark the design as modified, drop confirmation and keep relat
   assert.equal(S.dbDialect, 'postgresql', 'unknown dialects are ignored');
 });
 
+test('moveDbField reorders fields with undo/redo and without fake diffs, while updateDbField records real diffs', () => {
+  const s = fresh();
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: true, updatedAt: 'x' };
+  const order = () => s.stages.dbDesign.data.tables[1].fields.map(f => f.name);
+  assert.equal(moveDbField('t_order', 'id', -1), false, 'first field cannot move up');
+  assert.equal(moveDbField('t_order', 'sku_id', 1), false, 'last field cannot move down');
+  assert.equal(moveDbField('t_order', 'missing', 1), false, 'missing field is ignored');
+  assert.equal(moveDbField('t_order', 'id', 0), false, 'zero delta is ignored');
+  assert.equal(s.stages.dbDesign.confirmed, true, 'no-op moves keep confirmation');
+  assert.equal(canUndoDb.value, false, 'no-op moves push no undo entry');
+
+  assert.equal(moveDbField('t_order', 'sku_id', -1), true);
+  assert.deepEqual(order(), ['sku_id', 'id']);
+  assert.equal(s.stages.dbDesign.confirmed, false);
+  assert.equal(S.dbManual[s.id], true);
+  assert.equal(S.dbChanges[s.id], undefined, 'reordering alone does not create fake field diffs');
+
+  assert.equal(undoDbEdit(), true);
+  assert.deepEqual(order(), ['id', 'sku_id']);
+  assert.equal(s.stages.dbDesign.confirmed, true);
+  assert.equal(S.dbManual[s.id], false);
+
+  assert.equal(redoDbEdit(), true);
+  assert.deepEqual(order(), ['sku_id', 'id']);
+  assert.equal(s.stages.dbDesign.confirmed, false);
+
+  assert.equal(updateDbField('t_order', 'sku_id', { comment: '关联商品' }), true);
+  assert.deepEqual(S.dbChanges[s.id]?.summary?.modifiedTables?.[0]?.modifiedFields, [
+    { name: 'sku_id', changes: ['comment'] },
+  ]);
+  const clone = v => JSON.parse(JSON.stringify(v));
+  const diffSnapshot = clone(S.dbChanges[s.id]);
+
+  assert.equal(moveDbField('t_order', 'sku_id', 1), true);
+  assert.deepEqual(order(), ['id', 'sku_id']);
+  assert.deepEqual(clone(S.dbChanges[s.id]), diffSnapshot, 'reordering after edit keeps the real diff intact');
+
+  assert.equal(undoDbEdit(), true);
+  assert.deepEqual(order(), ['sku_id', 'id']);
+  assert.deepEqual(clone(S.dbChanges[s.id]), diffSnapshot, 'undoing reorder preserves the real diff');
+
+  assert.equal(undoDbEdit(), true);
+  assert.equal(s.stages.dbDesign.data.tables[1].fields[0].comment, '商品');
+  assert.equal(S.dbChanges[s.id], undefined, 'undoing edit restores the prior change state');
+});
+
+test('moveDbFieldTo jumps directly to target index as a single undo step without fake diffs', () => {
+  const s = fresh();
+  const data = structuredClone(DB);
+  data.tables[1].fields.push(
+    { name: 'coupon_count', type: 'INT', nullable: false, default: '0', pk: false, autoIncrement: false, unique: false, comment: '券数' },
+    { name: 'refund_status', type: 'TINYINT', nullable: true, default: '', pk: false, autoIncrement: false, unique: false, comment: '退款状态' },
+  );
+  s.stages.dbDesign = { data, confirmed: true, updatedAt: 'x' };
+  const order = () => s.stages.dbDesign.data.tables[1].fields.map(f => f.name);
+
+  assert.equal(moveDbFieldTo('t_order', 'id', 0), false, 'same index is a no-op');
+  assert.equal(moveDbFieldTo('t_order', 'missing', 1), false, 'missing field is ignored');
+  assert.equal(moveDbFieldTo('t_order', 'id', Number.NaN), false, 'non-finite index is ignored');
+  assert.equal(s.stages.dbDesign.confirmed, true);
+
+  assert.equal(moveDbFieldTo('t_order', 'refund_status', 1), true);
+  assert.deepEqual(order(), ['id', 'refund_status', 'sku_id', 'coupon_count']);
+  assert.equal(s.stages.dbDesign.confirmed, false);
+  assert.equal(S.dbChanges[s.id], undefined, 'canvas drag reorder does not invent diffs');
+
+  assert.equal(undoDbEdit(), true);
+  assert.deepEqual(order(), ['id', 'sku_id', 'coupon_count', 'refund_status'], 'single undo reverts multi-slot jump');
+  assert.equal(s.stages.dbDesign.confirmed, true);
+
+  assert.equal(redoDbEdit(), true);
+  assert.deepEqual(order(), ['id', 'refund_status', 'sku_id', 'coupon_count']);
+
+  // Out-of-bounds target index clamps to ends cleanly.
+  assert.equal(moveDbFieldTo('t_order', 'id', 99), true);
+  assert.deepEqual(order(), ['refund_status', 'sku_id', 'coupon_count', 'id']);
+});
+
+test('dbDesign field diffs persist on the slot across canonicalization and schema baseline caches only valid results', async () => {
+  const s = fresh();
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: 'x' };
+  updateDbField('t_order', 'sku_id', { comment: '关联商品' });
+  assert.ok(s.stages.dbDesign.changes?.summary, 'manual edit stores changes on the persisted slot');
+  const canonRes = canonicalizeSessions([JSON.parse(JSON.stringify(s))], { root: 'D:/p', activeId: s.id });
+  assert.deepEqual(canonRes.sessions[0].stages.dbDesign.changes.summary.modifiedTables, [
+    { id: 't_order', addedFields: [], removedFields: [], modifiedFields: [{ name: 'sku_id', changes: ['comment'] }] },
+  ]);
+
+  dismissDbChanges();
+  assert.equal(S.dbChanges[s.id], undefined);
+  assert.equal(s.stages.dbDesign.changes, undefined, 'dismissing clears persisted changes too');
+
+  // Failed index responses are not cached; valid existingSchema results are cached per root.
+  workspaceIndexReply = async () => ({ ok: false, error: 'index unavailable' });
+  assert.equal(await ensureDbSchemaBaseline({ projectRoot: 'D:/repo-a' }), null);
+  assert.equal(Object.prototype.hasOwnProperty.call(S.dbSchemaByRoot, 'D:/repo-a'), false);
+  const schema = { tables: [{ name: 'sys_user', fields: [], indexes: [] }], sources: [], sourcesCount: 1 };
+  workspaceIndexReply = async () => ({ root: 'D:/repo-a', existingSchema: schema });
+  assert.deepEqual(await ensureDbSchemaBaseline({ projectRoot: 'D:/repo-a' }), schema);
+  assert.equal(count('workspaceIndex'), 2);
+  assert.deepEqual(await ensureDbSchemaBaseline({ projectRoot: 'D:/repo-a' }), schema);
+  assert.equal(count('workspaceIndex'), 2, 'cached schema avoids repeated IPC calls');
+});
+
 test('removing a referenced parent field drops the direct relation too, indirect relations survive', () => {
   const s = fresh();
   s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: 'x' };
@@ -1082,9 +1218,421 @@ test('initApp is idempotent for terminal event wiring and survives partial IPC f
     api.claudeCheck = origCheck;
   }
   assert.equal(listeners.size, 1, 're-initializing must unregister the prior terminal:event listener instead of stacking duplicates');
+  assert.equal(runListeners.size, 1, 're-initializing must unregister the prior run:event listener instead of stacking duplicates');
   const s = fresh();
   await draftStep('goal', 'seed');
   reply(last('terminalInject'), json({ entries: ['只落地一次'] }));
   assert.equal(s.draft.goal.entries.length, 1);
   assert.equal(s.draft.goal.version, 1);
+});
+
+/* ---------------- v2 回归：后台运行、撤销/重做、回滚血缘、过时检测、仓库导出 ---------------- */
+
+test('cancelRun recovers cleanly when runCancel throws/fails or reports ALREADY_FINISHED completed', async () => {
+  const s = fillGuide(fresh('后台取消恢复'));
+  runStartReply = async () => ({ ok: true, runId: 'run-cancel-1' });
+  await startDaemonStageRun('dbDesign');
+  onRunEvent({ type: 'run:started', runId: 'run-cancel-1', sessionId: s.id, stage: 'dbDesign' });
+  const slotKey = `${s.id}:dbDesign`;
+  assert.equal(S.runs[slotKey].status, 'running');
+
+  // 1) runCancel throws -> must restore previous running state, never wedge in canceling
+  const pendingErr = deferred();
+  runCancelReply = () => pendingErr.promise;
+  const cancelingPromise = cancelRun('run-cancel-1');
+  assert.equal(S.runs[slotKey].status, 'canceling');
+  pendingErr.reject(new Error('daemon disconnected'));
+  assert.equal(await cancelingPromise, false);
+  assert.equal(S.runs[slotKey].status, 'running', 'throwing runCancel must restore prior run state');
+  assert.match(S.toast, /daemon disconnected/);
+
+  // 2) runCancel returns { ok: false, error } -> restores running state
+  runCancelReply = async () => ({ ok: false, error: '无法连接子进程' });
+  assert.equal(await cancelRun('run-cancel-1'), false);
+  assert.equal(S.runs[slotKey].status, 'running');
+  assert.match(S.toast, /取消任务失败：无法连接子进程/);
+
+  // 3) runCancel returns ALREADY_FINISHED with status: 'completed' -> transitions cleanly out of canceling
+  runCancelReply = async () => ({ ok: false, code: 'ALREADY_FINISHED', status: 'completed', result: structuredClone(DB) });
+  assert.equal(await cancelRun('run-cancel-1'), false);
+  assert.equal(S.runs[slotKey].status, 'completed', 'ALREADY_FINISHED completed must transition cleanly out of canceling');
+  assert.deepEqual(S.runs[slotKey].result.summary, DB.summary);
+});
+
+test('onRunEvent lands dbDesign with lineage + history, bumps dataRev, and run:failed surfaces errors', async () => {
+  const s = fillGuide(fresh('后台事件流'));
+  const rev0 = S.dataRev;
+
+  runStartReply = async () => ({ ok: true, runId: 'run-ev-1' });
+  await startDaemonStageRun('dbDesign');
+  onRunEvent({ type: 'run:started', runId: 'run-ev-1', sessionId: s.id, stage: 'dbDesign' });
+  onRunEvent({ type: 'run:completed', runId: 'run-ev-1', sessionId: s.id, stage: 'dbDesign', data: structuredClone(DB) });
+
+  assert.equal(S.dataRev, rev0 + 1);
+  assert.equal(s.stages.dbDesign.data.summary, DB.summary);
+  assert.ok(s.stages.dbDesign.lineage?.upstream?.discuss?.hash, 'dbDesign must record upstream discuss lineage');
+  assert.deepEqual(s.stages.dbDesign.history, []);
+  assert.equal(S.runs[`${s.id}:dbDesign`].status, 'completed');
+
+  // Second run: previous result is archived into history with its lineage
+  const DB2 = structuredClone(DB);
+  DB2.summary = '下单叠加优惠券 v2';
+  runStartReply = async () => ({ ok: true, runId: 'run-ev-2' });
+  await startDaemonStageRun('dbDesign');
+  onRunEvent({ type: 'run:started', runId: 'run-ev-2', sessionId: s.id, stage: 'dbDesign' });
+  onRunEvent({ type: 'run:completed', runId: 'run-ev-2', sessionId: s.id, stage: 'dbDesign', data: DB2 });
+
+  assert.equal(S.dataRev, rev0 + 2);
+  assert.equal(s.stages.dbDesign.data.summary, '下单叠加优惠券 v2');
+  assert.equal(s.stages.dbDesign.history.length, 1);
+  assert.equal(s.stages.dbDesign.history[0].data.summary, DB.summary);
+  assert.ok(s.stages.dbDesign.history[0].lineage?.upstream?.discuss?.hash, 'archived history entry must retain lineage');
+
+  // run:failed surfaces error in s.claudeError and S.toast
+  runStartReply = async () => ({ ok: true, runId: 'run-ev-3' });
+  await startDaemonStageRun('dbDesign');
+  onRunEvent({ type: 'run:started', runId: 'run-ev-3', sessionId: s.id, stage: 'dbDesign' });
+  onRunEvent({ type: 'run:failed', runId: 'run-ev-3', sessionId: s.id, stage: 'dbDesign', error: '模型返回结构非法' });
+
+  assert.equal(S.runs[`${s.id}:dbDesign`].status, 'failed');
+  assert.equal(s.claudeError, '模型返回结构非法');
+  assert.equal(S.toast, '模型返回结构非法');
+  assert.equal(s.status, 'error');
+});
+
+test('mutateDbDesign ignores no-op edits and undoDbEdit/redoDbEdit faithfully restore confirmed, manual, and updatedAt', () => {
+  const s = fresh('撤销重做');
+  const origUpdatedAt = '2026-12-01T12:00:00.000Z';
+  s.stages.dbDesign = {
+    data: structuredClone(DB),
+    confirmed: true,
+    manual: false,
+    updatedAt: origUpdatedAt,
+  };
+  S.dbManual[s.id] = false;
+
+  // No-op edits: duplicate field rename and identical values
+  assert.equal(updateDbField('t_order', 'sku_id', { name: 'id' }), false, 'duplicate field rename is a no-op');
+  assert.equal(updateDbField('t_order', 'sku_id', { comment: '商品', type: 'BIGINT', nullable: false }), false, 'identical field values are a no-op');
+  assert.equal(updateDbTable('t_order', { comment: '订单' }), false, 'identical table comment is a no-op');
+
+  assert.equal(s.stages.dbDesign.confirmed, true);
+  assert.equal(s.stages.dbDesign.manual, false);
+  assert.equal(S.dbManual[s.id], false);
+  assert.equal(s.stages.dbDesign.updatedAt, origUpdatedAt);
+  assert.equal(canUndoDb.value, false);
+
+  // Real edit revokes confirmed, sets manual, updates updatedAt
+  assert.equal(updateDbField('t_order', 'sku_id', { comment: '关联商品ID' }), true);
+  assert.equal(s.stages.dbDesign.confirmed, false);
+  assert.equal(s.stages.dbDesign.manual, true);
+  assert.equal(S.dbManual[s.id], true);
+  assert.notEqual(s.stages.dbDesign.updatedAt, origUpdatedAt);
+  assert.equal(canUndoDb.value, true);
+
+  // Undo restores confirmed: true, manual: false, and original updatedAt
+  assert.equal(undoDbEdit(), true);
+  assert.equal(s.stages.dbDesign.data.tables[1].fields[1].comment, '商品');
+  assert.equal(s.stages.dbDesign.confirmed, true);
+  assert.equal(s.stages.dbDesign.manual, false);
+  assert.equal(S.dbManual[s.id], false);
+  assert.equal(s.stages.dbDesign.updatedAt, origUpdatedAt);
+  assert.equal(canUndoDb.value, false);
+  assert.equal(canRedoDb.value, true);
+
+  // Redo reapplies the manual edit
+  assert.equal(redoDbEdit(), true);
+  assert.equal(s.stages.dbDesign.data.tables[1].fields[1].comment, '关联商品ID');
+  assert.equal(s.stages.dbDesign.confirmed, false);
+  assert.equal(s.stages.dbDesign.manual, true);
+  assert.equal(S.dbManual[s.id], true);
+});
+
+test('rollbackDbDesign preserves and restores lineage accurately for staleness detection and unconfirms downstream stages', async () => {
+  const s = fillGuide(fresh('回滚血缘'));
+
+  // Generate v1 matching initial discussion
+  setStage('dbDesign');
+  await runStage('dbDesign');
+  done(last('terminalAnalyze'), structuredClone(DB));
+  const v1LineageHash = s.stages.dbDesign.lineage.upstream.discuss.hash;
+  assert.equal(stageStaleness('dbDesign', s).status, 'fresh');
+
+  // Edit discussion -> v1 becomes stale
+  addDraftEntries('goal', '新增会员积分规则');
+  assert.equal(stageStaleness('dbDesign', s).status, 'stale');
+
+  // Generate v2 matching updated discussion -> v1 archived into history[0] with v1 lineage
+  const DB2 = structuredClone(DB);
+  DB2.summary = '下单叠加优惠券与积分';
+  await runStage('dbDesign');
+  done(last('terminalAnalyze'), DB2);
+  const v2LineageHash = s.stages.dbDesign.lineage.upstream.discuss.hash;
+  assert.notEqual(v2LineageHash, v1LineageHash);
+  assert.equal(stageStaleness('dbDesign', s).status, 'fresh');
+  assert.equal(s.stages.dbDesign.history.length, 1);
+  assert.equal(s.stages.dbDesign.history[0].lineage.upstream.discuss.hash, v1LineageHash);
+
+  // Confirm downstream stage bizFlow
+  s.stages.bizFlow = { data: { title: '业务流程', nodes: [], edges: [] }, confirmed: true, updatedAt: '2026-12-10T00:00:00.000Z' };
+
+  // Roll back to v1 -> restores v1 lineage (now stale against updated discuss) and unconfirms bizFlow
+  assert.equal(rollbackDbDesign(0), true);
+  assert.equal(s.stages.dbDesign.data.summary, DB.summary);
+  assert.equal(s.stages.dbDesign.lineage.upstream.discuss.hash, v1LineageHash);
+  assert.equal(stageStaleness('dbDesign', s).status, 'stale', 'restored v1 lineage must accurately flag stale vs updated discuss');
+  assert.equal(s.stages.bizFlow.confirmed, false, 'rollback must unconfirm downstream stages');
+  assert.equal(s.stages.dbDesign.history[0].lineage.upstream.discuss.hash, v2LineageHash, 'pushed snapshot preserves v2 lineage');
+
+  // Roll back to pushed v2 snapshot -> restores v2 lineage -> fresh again
+  assert.equal(rollbackDbDesign(0), true);
+  assert.equal(s.stages.dbDesign.data.summary, DB2.summary);
+  assert.equal(s.stages.dbDesign.lineage.upstream.discuss.hash, v2LineageHash);
+  assert.equal(stageStaleness('dbDesign', s).status, 'fresh', 'restored v2 lineage must accurately flag fresh');
+});
+
+test('deleteRequirement of a non-active requirement does not wipe the active requirement DB undo stack', () => {
+  const a = fresh('需求A');
+  a.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: 'x' };
+  const b = fresh('需求B');
+  b.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: 'y' };
+
+  switchSession(a.id);
+  assert.equal(updateDbTable('t_order', { comment: 'A的修改' }), true);
+  assert.equal(canUndoDb.value, true);
+
+  // Delete non-active requirement B
+  deleteRequirement(b.id);
+  assert.equal(S.activeId, a.id);
+  assert.equal(canUndoDb.value, true, 'deleting a non-active requirement must preserve active requirement DB undo stack');
+  assert.equal(undoDbEdit(), true);
+  assert.equal(a.stages.dbDesign.data.tables[1].comment, '订单');
+});
+
+test('discuss staleness ignores rejected draft rewrites, triggers on notes edits, and clears on markStageFresh', async () => {
+  const s = fillGuide(fresh('讨论血缘隔离'));
+  setStage('dbDesign');
+  await runStage('dbDesign');
+  done(last('terminalAnalyze'), structuredClone(DB));
+  assert.equal(stageStaleness('dbDesign', s).status, 'fresh');
+
+  // Propose and reject a draft rewrite -> only touches proposals/objections, not guide/notes/profile
+  await draftStep('goal', 'rewrite', { entryId: 'e1', reason: '想换个措辞' });
+  reply(last('terminalInject'), json({ entries: ['新的表达方式'] }));
+  assert.equal(rejectDraftRewrite('goal', 'e1'), true);
+  assert.equal(s.draft.goal.objections.length, 1);
+  assert.equal(stageStaleness('dbDesign', s).status, 'fresh', 'rejecting a draft rewrite must NOT falsely mark dbDesign stale');
+
+  // Edit s.notes -> must mark dbDesign stale
+  s.notes = '订单号长度调整为 64 位';
+  const staleCheck = stageStaleness('dbDesign', s);
+  assert.equal(staleCheck.status, 'stale');
+  assert.ok(staleCheck.reasons.some(r => r.upstreamStage === 'discuss'));
+
+  // markStageFresh clears staleness
+  assert.equal(markStageFresh('dbDesign'), true);
+  assert.equal(stageStaleness('dbDesign', s).status, 'fresh');
+});
+
+test('exportRepoSpec sanitizes .., leading ./_, and Windows reserved names without violating repo-sync.mjs rules', async () => {
+  const SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+  const WINDOWS_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.[a-zA-Z0-9._-]*)?$/i;
+
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mailuo-repo-export-'));
+  try {
+    S.config.root = tempRoot;
+    const s = fillGuide(fresh('仓库导出测试'));
+    s.stages.dbDesign = { data: structuredClone(DB), confirmed: true, updatedAt: '2026-12-11T00:00:00.000Z' };
+
+    const inputs = ['..', '../escape/../../dir', 'foo..bar', '.hidden', '_leading', '__double', 'CON', 'nul', 'COM1', 'LPT9', ''];
+    for (const rawSlug of inputs) {
+      const sanitized = sanitizeRepoSlug(rawSlug, `req-${s.id}`);
+      assert.match(sanitized, SLUG_RE, `slug "${rawSlug}" -> "${sanitized}" must satisfy SLUG_RE`);
+      assert.equal(sanitized.includes('..'), false, `slug "${sanitized}" must not contain ..`);
+      assert.equal(WINDOWS_RESERVED_RE.test(sanitized), false, `slug "${sanitized}" must not be Windows reserved`);
+      assert.equal(/[.\s]$/.test(sanitized), false, `slug "${sanitized}" must not end with dot or space`);
+    }
+
+    repoExportReply = async (payload) => {
+      await exportRequirementToRepo(payload);
+      return { ok: true };
+    };
+
+    for (const badSlug of ['..', '.dotfile', '_underscore', 'CON', 'NUL', '../traversal..test']) {
+      const ok = await exportRepoSpec(badSlug);
+      assert.equal(ok, true, `exportRepoSpec("${badSlug}") must succeed against real repo-sync.mjs`);
+      const sent = last('repoExport');
+      assert.match(sent.slug, SLUG_RE);
+      assert.equal(sent.slug.includes('..'), false);
+      assert.equal(WINDOWS_RESERVED_RE.test(sent.slug), false);
+      const specPath = path.join(tempRoot, '.mailuo', 'reqs', sent.slug, 'spec.json');
+      const rawSpec = await fs.readFile(specPath, 'utf8');
+      assert.equal(JSON.parse(rawSpec).requirement.name, '仓库导出测试');
+    }
+  } finally {
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+/* ---------------- v1.3 自由讨论与需求文档 ---------------- */
+
+test('讨论选择、重试与表设计使用同一份已确认的文档', async () => {
+  const s = fresh('优惠券');
+  assert.equal(isDiscussionComplete(s), false);
+  assert.equal(await startDaemonStageRun('dbDesign'), null);
+  updateDiscussionInput('一单可以叠加优惠券');
+  assert.equal(await sendDiscussion(s.discussion.input), true);
+  const first = last('terminalInject');
+  assert.match(first.text, /【需求讨论】优惠券/);
+  assert.equal(s.discussion.input, '');
+  reply(first, json({ document: '# 优惠券\n\n订单可以叠加优惠券。', message: '已起草。', decisions: [], question: {
+    key: 'coupon.limit', question: '最多叠加多少张？', options: ['3 张', '5 张'], why: '影响订单金额',
+  } }));
+  assert.equal(s.discussion.decisions[0].status, 'open');
+  assert.equal(confirmDiscussion(), false);
+  assert.equal(await resolveDecision('coupon.limit', '5 张'), true);
+  const second = last('terminalInject');
+  assert.match(second.text, /已确定|confirmed/);
+  assert.match(second.text, /5 张/);
+  onEvent({ type: 'discussion', sessionId: second.sessionId, requestId: second.requestId, ok: false, error: '网络中断' });
+  assert.equal(s.discussion.decisions[0].answer, '5 张');
+  assert.ok(s.discussion.retry);
+  assert.equal(confirmDiscussion(), false);
+  assert.equal(await retryDiscussion(), true);
+  const third = last('terminalInject');
+  assert.notEqual(third.requestId, second.requestId);
+  reply(third, json({ document: '# 优惠券\n\n订单最多叠加 5 张券。', message: '已更新。', decisions: [], question: null }));
+  assert.equal(s.discussion.retry, '');
+  assert.equal(confirmDiscussion(), true);
+  assert.equal(s.stage, 'dbDesign');
+  assert.equal(await runStage('dbDesign'), true);
+  assert.match(last('terminalAnalyze').context.notes, /最多叠加 5 张券/);
+  done(last('terminalAnalyze'), DB);
+  assert.equal(stageStaleness('dbDesign').status, 'fresh');
+  backToDiscussion();
+  updateDiscussionEdit(s.discussion.document);
+  assert.equal(saveDiscussionDocument('# 优惠券\n\n订单最多叠加 6 张券。'), true);
+  assert.equal(stageStaleness('dbDesign').status, 'stale');
+  assert.equal(isDiscussionComplete(s), false);
+  // 回到生成表设计时的同一版本，内容指纹应一致，不再误报过时。
+  const generated = s.discussion.history.find(item => item.document.includes('5 张'));
+  assert.equal(restoreDiscussionVersion(generated.version), true);
+  assert.equal(stageStaleness('dbDesign').status, 'fresh');
+});
+
+test('输入、编辑草稿、取消的请求和版本可重载，恢复旧版本不会带入新决定', async () => {
+  const s = fresh('版本与恢复');
+  assert.equal(saveDiscussionDocument('# 文档\n\n版本一'), true);
+  updateDiscussionInput('尚未发送的说明');
+  updateDiscussionEdit('# 未保存的编辑');
+  await persistSessions(true);
+  const restored = canonicalizeSessions(saved.sessions).sessions[0];
+  assert.equal(restored.discussion.input, '尚未发送的说明');
+  assert.equal(restored.discussion.edit, '# 未保存的编辑');
+  updateDiscussionEdit(null);
+  updateDiscussionInput('');
+  assert.equal(await sendDiscussion('补充业务规则'), true);
+  const pending = last('terminalInject');
+  cancelAnalysis();
+  reply(pending, json({ document: '# 不应回填', decisions: [], question: null }));
+  assert.equal(s.discussion.document, '# 文档\n\n版本一');
+  assert.ok(s.discussion.retry);
+  assert.equal(confirmDiscussion(), false);
+  updateDiscussionEdit(s.discussion.document);
+  assert.equal(saveDiscussionDocument(s.discussion.document), true);
+  assert.equal(s.discussion.retry, '');
+  assert.equal(saveDiscussionDocument('# 文档\n\n版本二'), true);
+  assert.equal(restoreDiscussionVersion(1), true);
+  assert.equal(s.discussion.document, '# 文档\n\n版本一');
+  assert.equal(s.discussion.history[0].document, '# 文档\n\n版本二');
+  assert.equal(s.discussion.confirmed, false);
+});
+
+test('后台和仓库导出使用 v1.3 文档而不是历史四步内容', async () => {
+  const s = fresh('后台文档');
+  assert.equal(saveDiscussionDocument('# 当前文档\n\n使用新规则。'), true);
+  assert.equal(confirmDiscussion(), true);
+  assert.ok(await startDaemonStageRun('dbDesign'));
+  const payload = last('runStart');
+  assert.match(payload.draft.requirement.entries[0].parts[0].text, /使用新规则/);
+  assert.deepEqual(payload.steps, [{ key: 'requirement', title: '需求文档' }]);
+  assert.equal(payload.profile, null);
+  assert.equal(await exportRepoSpec('new-spec'), true);
+  assert.match(last('repoExport').draftText, /使用新规则/);
+});
+
+test('决策闭环：影响面、锚点冲突三选一与表设计/流程图同步状态联动', async () => {
+  const s = fresh('决策闭环');
+  assert.equal(await sendDiscussion('做一个订单库存管理，单笔订单最多使用 3 张券。'), true);
+  const baseDoc = '# 订单\n\n## 核心流程\n1. 提交订单\n2. 处理订单库存\n3. 等待支付\n\n## 规则\n单笔订单最多使用 3 张券。';
+  reply(last('terminalInject'), json({
+    document: baseDoc,
+    message: '已梳理流程。',
+    decisions: [{
+      key: 'order.coupon.limit', question: '最多用几张券？', answer: '3 张',
+      status: 'confirmed', evidence: '单笔订单最多使用 3 张券。', anchor: '单笔订单最多使用 3 张券。',
+      affects: ['订单表', '营销校验'],
+    }],
+    question: {
+      key: 'order.stock.policy', question: '库存怎么处理？', why: '影响超卖风险', anchor: '处理订单库存',
+      affects: ['核心流程'],
+      options: [{ label: '下单预占', desc: '保留 15 分钟', affects: ['库存表'], suggested: true }, { label: '直接扣减', desc: '取消需回补' }],
+    },
+  }));
+  assert.equal(s.discussion.flow.nodes.find(n => n.label === '处理订单库存').questionKey, 'order.stock.policy');
+  assert.equal(await resolveDecision('order.stock.policy', '下单预占'), true);
+  const stockDec = s.discussion.decisions.find(item => item.key === 'order.stock.policy');
+  assert.equal(stockDec.source, '选择选项');
+  assert.deepEqual(stockDec.affects, ['核心流程', '库存表']);
+  assert.equal(stockDec.anchor, '处理订单库存');
+  assert.ok(stockDec.decidedAt);
+  const syncedDoc = baseDoc.replace('处理订单库存', '预占订单库存');
+  reply(last('terminalInject'), json({ document: syncedDoc, message: '已同步。', decisions: [], question: null }));
+  assert.equal(confirmDiscussion(), true);
+  assert.equal(await runStage('dbDesign'), true);
+  assert.match(last('terminalAnalyze').context.notes, /影响：核心流程、库存表/);
+  done(last('terminalAnalyze'), DB);
+  assert.equal(stageStaleness('dbDesign').status, 'fresh');
+
+  // 手动修改已锚定的确认规则：触发冲突并阻塞继续到表设计
+  backToDiscussion();
+  const edited = syncedDoc.replace('3 张券', '5 张券');
+  assert.equal(saveDiscussionDocument(edited), true);
+  assert.ok(s.discussion.decisions.find(item => item.key === 'order.coupon.limit').conflict);
+  assert.equal(confirmDiscussion(), false);
+  assert.equal(isDiscussionComplete(s), false);
+  assert.equal(stageStaleness('dbDesign').status, 'stale');
+
+  // 恢复原文档后：冲突解除、表设计回到 fresh
+  assert.equal(resolveDiscussionConflict('order.coupon.limit', 'restore-document'), true);
+  assert.equal(s.discussion.decisions.find(item => item.key === 'order.coupon.limit').conflict, null);
+  assert.equal(stageStaleness('dbDesign').status, 'fresh');
+
+  // 再次手动改写 → 选择「保留修改并标记待更新」：冲突解除，流程与表设计保持待更新
+  assert.equal(saveDiscussionDocument(edited), true);
+  assert.equal(resolveDiscussionConflict('order.coupon.limit', 'keep-edit'), true);
+  assert.equal(s.discussion.decisions.find(item => item.key === 'order.coupon.limit').syncStatus, 'stale');
+  assert.equal(s.discussion.flow.stale, true);
+  assert.equal(stageStaleness('dbDesign').status, 'stale');
+  assert.equal(syncDiscussionFlow(), true);
+  assert.equal(s.discussion.flow.stale, false);
+  assert.ok(s.discussion.flow.nodes.some(n => n.label === '预占订单库存'));
+
+  // 再次手动改写 → 选择「更新决定为当前正文」：自动提取 5 张并解除冲突
+  const prevSnap = s.discussion.history.find(item => item.document.includes('3 张券'));
+  assert.equal(restoreDiscussionVersion(prevSnap.version), true);
+  assert.equal(saveDiscussionDocument(syncedDoc.replace('3 张券', '8 张券')), true);
+  assert.ok(s.discussion.decisions.find(item => item.key === 'order.coupon.limit').conflict);
+  assert.equal(resolveDiscussionConflict('order.coupon.limit', 'update-decision'), true);
+  const updated = s.discussion.decisions.find(item => item.key === 'order.coupon.limit');
+  assert.equal(updated.conflict, null);
+  assert.equal(updated.answer, '8 张');
+  assert.equal(updated.source, '冲突更新');
+  assert.equal(updated.syncStatus, '');
+
+  // 没有核心流程章节时同步不清空已有节点
+  const countBefore = s.discussion.flow.nodes.length;
+  assert.equal(saveDiscussionDocument('# 只有正文\n\n没有核心流程列表。'), true);
+  assert.equal(syncDiscussionFlow(), false);
+  assert.equal(s.discussion.flow.nodes.length, countBefore);
 });

@@ -1,8 +1,12 @@
 <template>
   <header class="title-bar" aria-label="MaiLuo">
     <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-        <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.5 17V8.1a2.1 2.1 0 0 1 3.8-1.25L12 13.7l4.7-6.85a2.1 2.1 0 0 1 3.8 1.25V17"/>
+        <path d="M3.5 17h4.2M16.3 17h3.2"/>
+        <circle cx="3.5" cy="17" r="1.35" fill="var(--brand)" stroke="none"/>
+        <circle cx="12" cy="13.7" r="1.35" fill="var(--brand)" stroke="none"/>
+        <circle cx="20.5" cy="17" r="1.35" fill="var(--brand)" stroke="none"/>
       </svg>
       <span class="logo-name serif">MaiLuo</span>
     </div>

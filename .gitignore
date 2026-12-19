@@ -2,4 +2,7 @@ node_modules/
 out/
 dist/
 .verify/
+.mailuo-worktrees/
 *.log
+*.db-wal
+*.db-shm
