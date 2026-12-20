@@ -30,6 +30,8 @@ public record UserUpdateRequest(
         @NotNull(message = "请选择角色")
         Long roleId,
 
+        Long deptId,
+
         @NotNull(message = "请选择状态")
         @Min(value = 0, message = "状态取值只能为 0 或 1")
         @Max(value = 1, message = "状态取值只能为 0 或 1")

@@ -7,6 +7,8 @@ import com.example.admin.common.BusinessException;
 import com.example.admin.common.PageResult;
 import com.example.admin.common.Status;
 import com.example.admin.common.Texts;
+import com.example.admin.module.department.Department;
+import com.example.admin.module.department.DepartmentMapper;
 import com.example.admin.module.role.Role;
 import com.example.admin.module.role.RoleMapper;
 import com.example.admin.security.LoginUser;
@@ -14,6 +16,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -30,11 +33,16 @@ public class UserService {
 
     private final UserMapper userMapper;
     private final RoleMapper roleMapper;
+    private final DepartmentMapper departmentMapper;
     private final PasswordEncoder passwordEncoder;
 
-    public UserService(UserMapper userMapper, RoleMapper roleMapper, PasswordEncoder passwordEncoder) {
+    public UserService(UserMapper userMapper,
+                       RoleMapper roleMapper,
+                       DepartmentMapper departmentMapper,
+                       PasswordEncoder passwordEncoder) {
         this.userMapper = userMapper;
         this.roleMapper = roleMapper;
+        this.departmentMapper = departmentMapper;
         this.passwordEncoder = passwordEncoder;
     }
 
@@ -65,6 +73,7 @@ public class UserService {
         }
         wrapper.eq(query.getStatus() != null, User::getStatus, query.getStatus());
         wrapper.eq(query.getRoleId() != null, User::getRoleId, query.getRoleId());
+        wrapper.eq(query.getDeptId() != null, User::getDeptId, query.getDeptId());
         wrapper.orderByDesc(User::getId);
         Page<User> page = userMapper.selectPage(new Page<>(query.getSafePage(), query.getSafeSize()), wrapper);
         return new PageResult<>(toVOs(page.getRecords()), page.getTotal(), page.getCurrent(), page.getSize());
@@ -81,6 +90,8 @@ public class UserService {
             throw BusinessException.conflict("用户名已存在");
         }
         Role role = requireRole(req.roleId());
+        Department dept = requireDepartment(req.deptId());
+        ensureDepartmentEnabled(dept);
         User user = new User();
         user.setUsername(req.username());
         user.setPassword(passwordEncoder.encode(req.password()));
@@ -88,6 +99,7 @@ public class UserService {
         user.setEmail(Texts.trimToNull(req.email()));
         user.setPhone(Texts.trimToNull(req.phone()));
         user.setRoleId(role.getId());
+        user.setDeptId(dept.getId());
         applyStatus(user, req.status());
         user.setRemark(Texts.trimToNull(req.remark()));
         userMapper.insert(user);
@@ -101,6 +113,14 @@ public class UserService {
         if (BUILTIN_ADMIN.equals(user.getUsername()) && !Objects.equals(user.getRoleId(), role.getId())) {
             throw BusinessException.conflict("内置管理员的角色不可变更");
         }
+        Long deptId = req.deptId();
+        if (deptId != null) {
+            boolean unchanged = Objects.equals(user.getDeptId(), deptId);
+            Department dept = requireDepartment(deptId);
+            if (!unchanged) {
+                ensureDepartmentEnabled(dept);
+            }
+        }
         // 逐列显式 SET：可选字段留空时要能真正清空（updateById 会跳过 null 字段）
         userMapper.update(null, Wrappers.<User>lambdaUpdate()
                 .eq(User::getId, id)
@@ -108,6 +128,7 @@ public class UserService {
                 .set(User::getEmail, Texts.trimToNull(req.email()))
                 .set(User::getPhone, Texts.trimToNull(req.phone()))
                 .set(User::getRoleId, role.getId())
+                .set(User::getDeptId, deptId)
                 .set(User::getStatus, user.getStatus())
                 .set(User::getRemark, Texts.trimToNull(req.remark()))
                 .set(User::getUpdatedAt, LocalDateTime.now()));
@@ -145,7 +166,7 @@ public class UserService {
         userMapper.deleteById(id);
     }
 
-    /** 批量把用户转成 VO，角色信息一次查出后在内存里关联（避免 N+1） */
+    /** 批量把用户转成 VO，角色和部门信息各一次查出后在内存里关联（避免 N+1） */
     public List<UserVO> toVOs(List<User> users) {
         if (users.isEmpty()) {
             return List.of();
@@ -153,8 +174,14 @@ public class UserService {
         Set<Long> roleIds = users.stream().map(User::getRoleId).filter(Objects::nonNull).collect(Collectors.toSet());
         Map<Long, Role> roles = roleIds.isEmpty() ? Map.of()
                 : roleMapper.selectByIds(roleIds).stream().collect(Collectors.toMap(Role::getId, Function.identity()));
+        Set<Long> deptIds = users.stream().map(User::getDeptId).filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<Long, Department> departments = deptIds.isEmpty() ? Map.of()
+                : departmentMapper.selectByIds(deptIds).stream().collect(Collectors.toMap(Department::getId, Function.identity()));
         return users.stream()
-                .map(user -> UserVO.of(user, user.getRoleId() == null ? null : roles.get(user.getRoleId())))
+                .map(user -> UserVO.of(
+                        user,
+                        user.getRoleId() == null ? null : roles.get(user.getRoleId()),
+                        user.getDeptId() == null ? null : departments.get(user.getDeptId())))
                 .toList();
     }
 
@@ -164,6 +191,27 @@ public class UserService {
             throw BusinessException.badRequest("角色不存在");
         }
         return role;
+    }
+
+    private Department requireDepartment(Long deptId) {
+        Department dept = deptId == null ? null : departmentMapper.selectById(deptId);
+        if (dept == null) {
+            throw BusinessException.badRequest("部门不存在");
+        }
+        return dept;
+    }
+
+    /** 校验部门及其上级链路均为启用状态，防止向停用部门或其下级分配用户 */
+    private void ensureDepartmentEnabled(Department dept) {
+        Set<Long> visited = new HashSet<>();
+        Department current = dept;
+        while (current != null && visited.add(current.getId())) {
+            if (!Objects.equals(current.getStatus(), Status.ENABLED)) {
+                throw BusinessException.badRequest("停用部门不能作为用户的归属部门");
+            }
+            Long parentId = current.getParentId();
+            current = parentId == null ? null : departmentMapper.selectById(parentId);
+        }
     }
 
     private static void applyStatus(User user, Integer status) {
