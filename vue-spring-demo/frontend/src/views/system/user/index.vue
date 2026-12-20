@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, RefreshLeft, Search } from '@element-plus/icons-vue';
 
+import { getDepartmentOptions } from '@/api/department';
 import { listAllRoles } from '@/api/role';
 import {
   createUser,
@@ -16,12 +17,33 @@ import {
 /** 与后端保持一致：内置超管不可删除、不可停用 */
 const BUILTIN_ADMIN = 'admin';
 
+/* ---------- 部门树转换 ---------- */
+/** 将扁平部门选项（id/deptName/parentId）转为 el-tree-select 树形数据；父节点不可见时提升为根节点 */
+function buildDeptTree(items) {
+  if (!Array.isArray(items)) return [];
+  const map = new Map();
+  for (const item of items) {
+    map.set(item.id, { ...item, children: [] });
+  }
+  const roots = [];
+  for (const node of map.values()) {
+    if (node.parentId != null && map.has(node.parentId)) {
+      map.get(node.parentId).children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}
+
 /* ---------- 列表与查询 ---------- */
-const query = reactive({ page: 1, size: 10, keyword: '', status: '' });
+const query = reactive({ page: 1, size: 10, keyword: '', status: '', deptId: null });
 const list = ref([]);
 const total = ref(0);
 const loading = ref(false);
 const roles = ref([]);
+const deptOptions = ref([]);
+const deptTreeOptions = computed(() => buildDeptTree(deptOptions.value));
 
 async function load() {
   loading.value = true;
@@ -30,6 +52,7 @@ async function load() {
     const keyword = query.keyword.trim();
     if (keyword) params.keyword = keyword;
     if (query.status !== '' && query.status != null) params.status = query.status;
+    if (query.deptId != null && query.deptId !== '') params.deptId = query.deptId;
     const data = await pageUsers(params);
     list.value = data.list;
     total.value = data.total;
@@ -48,6 +71,15 @@ async function loadRoles() {
   }
 }
 
+async function loadDepartments() {
+  try {
+    const data = await getDepartmentOptions();
+    deptOptions.value = Array.isArray(data) ? data : [];
+  } catch {
+    // 错误提示已由 request 统一处理
+  }
+}
+
 function handleSearch() {
   query.page = 1;
   load();
@@ -56,6 +88,7 @@ function handleSearch() {
 function resetSearch() {
   query.keyword = '';
   query.status = '';
+  query.deptId = null;
   handleSearch();
 }
 
@@ -69,6 +102,7 @@ function handleSizeChange() {
 /* ---------- 新增 / 编辑弹窗 ---------- */
 const dialog = reactive({ visible: false, mode: 'create', id: null, submitting: false });
 const formRef = ref();
+const currentDept = ref(null);
 const emptyForm = () => ({
   username: '',
   password: '',
@@ -76,14 +110,33 @@ const emptyForm = () => ({
   email: '',
   phone: '',
   roleId: null,
+  deptId: null,
   status: 1,
   remark: '',
 });
 const form = reactive(emptyForm());
 const isCreate = computed(() => dialog.mode === 'create');
 
+/** 弹窗部门下拉树：仅含启用部门；编辑时若原部门已停用则追加禁用项以保证回显 */
+const dialogDeptTree = computed(() => {
+  const items = [...deptOptions.value];
+  if (
+    !isCreate.value &&
+    currentDept.value?.id != null &&
+    !items.some((item) => item.id === currentDept.value.id)
+  ) {
+    items.push({
+      id: currentDept.value.id,
+      deptName: `${currentDept.value.deptName || '原部门'}（已停用）`,
+      parentId: null,
+      disabled: true,
+    });
+  }
+  return buildDeptTree(items);
+});
+
 // 与后端 Rules 中的正则保持一致
-const rules = {
+const rules = computed(() => ({
   username: [
     { required: true, message: '请输入用户名', trigger: 'blur' },
     { pattern: /^[A-Za-z0-9_]{3,30}$/, message: '3-30 位字母、数字或下划线', trigger: 'blur' },
@@ -102,13 +155,16 @@ const rules = {
   ],
   phone: [{ pattern: /^1[3-9]\d{9}$/, message: '手机号格式不正确', trigger: 'blur' }],
   roleId: [{ required: true, message: '请选择角色', trigger: 'change' }],
-};
+  deptId: isCreate.value ? [{ required: true, message: '请选择部门', trigger: 'change' }] : [],
+}));
 
 function openCreate() {
   Object.assign(form, emptyForm());
+  currentDept.value = null;
   dialog.mode = 'create';
   dialog.id = null;
   dialog.visible = true;
+  loadDepartments();
 }
 
 function openEdit(row) {
@@ -119,12 +175,15 @@ function openEdit(row) {
     email: row.email || '',
     phone: row.phone || '',
     roleId: row.roleId,
+    deptId: row.deptId ?? null,
     status: row.status,
     remark: row.remark || '',
   });
+  currentDept.value = row.deptId != null ? { id: row.deptId, deptName: row.deptName } : null;
   dialog.mode = 'edit';
   dialog.id = row.id;
   dialog.visible = true;
+  loadDepartments();
 }
 
 async function submit() {
@@ -138,6 +197,7 @@ async function submit() {
       email: form.email.trim(),
       phone: form.phone.trim(),
       roleId: form.roleId,
+      deptId: form.deptId ?? null,
       status: form.status,
       remark: form.remark.trim(),
     };
@@ -214,6 +274,7 @@ async function handleDelete(row) {
 onMounted(() => {
   load();
   loadRoles();
+  loadDepartments();
 });
 </script>
 
@@ -228,6 +289,21 @@ onMounted(() => {
             clearable
             style="width: 220px"
             @keyup.enter="handleSearch"
+            @clear="handleSearch"
+          />
+        </el-form-item>
+        <el-form-item label="部门">
+          <el-tree-select
+            v-model="query.deptId"
+            :data="deptTreeOptions"
+            node-key="id"
+            :props="{ label: 'deptName', value: 'id', children: 'children' }"
+            check-strictly
+            clearable
+            :render-after-expand="false"
+            placeholder="全部部门"
+            style="width: 180px"
+            @change="handleSearch"
             @clear="handleSearch"
           />
         </el-form-item>
@@ -252,10 +328,10 @@ onMounted(() => {
 
       <!-- 列宽合计需 ≤ 约 1080（1366 宽屏 + 侧栏展开时的表格宽度），否则固定的操作列会盖住「创建时间」 -->
       <el-table v-loading="loading" :data="list" stripe>
-        <el-table-column prop="id" label="ID" width="60" />
-        <el-table-column prop="username" label="用户名" min-width="100" show-overflow-tooltip />
-        <el-table-column prop="nickname" label="昵称" min-width="90" show-overflow-tooltip />
-        <el-table-column label="角色" min-width="114" show-overflow-tooltip>
+        <el-table-column prop="id" label="ID" width="54" />
+        <el-table-column prop="username" label="用户名" min-width="96" show-overflow-tooltip />
+        <el-table-column prop="nickname" label="昵称" min-width="84" show-overflow-tooltip />
+        <el-table-column label="角色" min-width="100" show-overflow-tooltip>
           <template #default="{ row }">
             <el-tag v-if="row.roleName" :type="row.roleCode === 'admin' ? 'danger' : 'info'" effect="plain">
               {{ row.roleName }}
@@ -263,9 +339,14 @@ onMounted(() => {
             <span v-else class="text-muted">未分配</span>
           </template>
         </el-table-column>
-        <el-table-column prop="email" label="邮箱" min-width="176" show-overflow-tooltip />
-        <el-table-column prop="phone" label="手机号" width="116" />
-        <el-table-column label="状态" width="76" align="center">
+        <el-table-column label="部门" min-width="100" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.deptName || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="email" label="邮箱" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="phone" label="手机号" width="114" />
+        <el-table-column label="状态" width="70" align="center">
           <template #default="{ row }">
             <el-switch
               v-model="row.status"
@@ -352,6 +433,19 @@ onMounted(() => {
               :disabled="role.status !== 1 && role.id !== form.roleId"
             />
           </el-select>
+        </el-form-item>
+        <el-form-item label="部门" prop="deptId">
+          <el-tree-select
+            v-model="form.deptId"
+            :data="dialogDeptTree"
+            node-key="id"
+            :props="{ label: 'deptName', value: 'id', children: 'children', disabled: 'disabled' }"
+            check-strictly
+            clearable
+            :render-after-expand="false"
+            placeholder="请选择部门"
+            style="width: 100%"
+          />
         </el-form-item>
         <el-form-item label="状态" prop="status">
           <el-radio-group v-model="form.status" :disabled="!isCreate && form.username === BUILTIN_ADMIN">
