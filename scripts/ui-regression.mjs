@@ -2920,38 +2920,84 @@ async function testImplementRestore() {
   await shot('20-implement-restore');
 }
 
-async function testWideBoard() {
+async function testWideBoard(record) {
   const session = departmentSession();
   await resetScenario([session]);
   await waitVisible('wave-next');
   const { bounds } = await getState();
+  let sidebarClosed = false;
+  const alignment = index => evalJs(`(() => {
+    const b = document.querySelector('.tk-waves.board');
+    const wave = b.children[${index}];
+    const left = wave.getBoundingClientRect().left - b.getBoundingClientRect().left;
+    return { scroll: b.scrollLeft, max: b.scrollWidth - b.clientWidth, left };
+  })()`);
+  const waitAligned = async (index, label) => {
+    let actual;
+    try {
+      await waitFor(async () => {
+        actual = await alignment(index);
+        return Math.abs(actual.left) < 2;
+      }, label);
+    } catch (error) {
+      throw new AssertionError(error.message, { index, ...actual });
+    }
+    return actual;
+  };
   try {
-    for (const width of [1520, 1280, 1000]) {
+    for (const { width, closed } of [
+      { width: 1520, closed: false }, { width: 1280, closed: false },
+      { width: 1000, closed: false }, { width: 1000, closed: true },
+    ]) {
       await rpc.call('resize-window', { width, height: width === 1520 ? 930 : 820 });
-      await sleep(350);
+      if (closed) {
+        await click('.menu-btn');
+        sidebarClosed = true;
+        await sleep(600);
+      }
+      await evalJs("document.querySelector('.tk-waves.board').scrollTo({ left: 0, behavior: 'instant' })");
+      await waitAligned(0, 'first wave aligned');
       const layout = await evalJs(`(() => {
         const b = document.querySelector('.tk-waves.board');
         const w = b.firstElementChild;
         const card = w.querySelector('.tk-card');
         const title = card.querySelector('.tk-card-title');
-        return { width: b.clientWidth, column: w.clientWidth, extra: card.clientWidth - title.offsetWidth,
+        return { width: b.clientWidth, column: w.getBoundingClientRect().width,
+          gap: parseFloat(getComputedStyle(b).columnGap), waves: b.children.length,
+          sidebarClosed: document.querySelector('.sidebar').classList.contains('closed'),
+          extra: card.clientWidth - title.offsetWidth,
           overflow: document.querySelector('.tab-tasks').scrollWidth - document.querySelector('.tab-tasks').clientWidth,
-          closed: !card.querySelector('details').open };
+          detailsClosed: !card.querySelector('details').open };
       })()`);
       const columns = layout.width >= 1100 ? 3 : layout.width >= 760 ? 2 : 1;
-      assert(layout.closed && layout.extra < 42 && layout.overflow < 2 && Math.abs(layout.column - ((layout.width + 16)/columns - 16)) < 2, 'board uses full width and fits readable columns', layout);
-      await shot('19-board-' + width);
+      record.notes.push(`board width=${width} ${JSON.stringify(layout)} columns=${columns}`);
+      assert(layout.sidebarClosed === closed && layout.detailsClosed && layout.extra < 42 && layout.overflow < 2
+        && Math.abs(layout.column - ((layout.width + 16) / columns - 16)) < 2,
+      'board uses full width and fits readable columns', layout);
+      if (width === 1000 && !closed) {
+        await shot('19-board-' + width);
+        await click('.tk-more summary');
+        assert(await evalJs("!!document.querySelector('.tk-more[open] .tk-file-chip')"), 'details reveal full paths');
+        await click('.tk-more summary');
+      } else {
+        await shot('19-board-' + width + (closed ? '-sidebar-closed' : ''));
+      }
+      assert(!await enabled('wave-prev'), 'first wave disables previous');
+      for (let i = 1; i <= layout.waves - columns; i++) {
+        assert(await enabled('wave-next'), 'next wave available before last page', { i, layout });
+        await click(byId('wave-next'));
+        const actual = await waitAligned(i, `next wave ${i + 1} aligned`);
+        record.notes.push(`wave ${i + 1} ${JSON.stringify(actual)}`);
+      }
+      const last = await alignment(layout.waves - columns);
+      assert(!await enabled('wave-next') && Math.abs(last.scroll - last.max) < 2,
+        'last page reached and next disabled', { layout, last });
+      await click(byId('wave-prev'));
+      await waitAligned(layout.waves - columns - 1, 'previous wave aligned');
+      assert(await enabled('wave-next'), 'next enabled after moving back');
     }
-    await click('.tk-more summary');
-    assert(await evalJs("!!document.querySelector('.tk-more[open] .tk-file-chip')"), 'details reveal full paths');
-    for (let i = 1; i <= 4; i++) {
-      await click(byId('wave-next'));
-      await waitFor(() => evalJs(`Math.abs(document.querySelector('.tk-waves').scrollLeft - (document.querySelector('.tk-waves').clientWidth + 16) * ${i}) < 2`), 'next wave aligned');
-    }
-    assert(!await enabled('wave-next'), 'last column reached');
-    await click(byId('wave-prev'));
-    await waitFor(() => enabled('wave-next'), 'previous wave');
   } finally {
+    if (sidebarClosed) await click('.menu-btn');
     await rpc.call('resize-window', { width: bounds.width, height: bounds.height });
   }
 }
