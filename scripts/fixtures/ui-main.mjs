@@ -312,7 +312,13 @@ ipcMain.handle('revision:rollback', async (_e, payload = {}) => {
   record('revision:rollback', payload);
   return { ok: false, error: 'Daemon 未就绪' };
 });
+let preflightFixture = null;
+ipcMain.handle('run:preflight', async (_e, payload = {}) => {
+  record('run:preflight', payload);
+  return preflightFixture || { ok: true, blockers: [], warnings: [], suggestions: [], base: '0123456789012345678901234567890123456789' };
+});
 ipcMain.handle('run:start', async (_e, payload = {}) => {
+  preflightFixture = null;
   record('run:start', payload);
   if (payload.taskQueue) {
     win.webContents.send('run:event', { stage: 'implement', runId: payload.runId, taskQueue: true, type: 'run:started', seq: 1 });
@@ -567,6 +573,10 @@ function waitForLoad(timeoutMs = 15000) {
 
 async function handle(cmd) {
   switch (cmd.cmd) {
+    case 'preflight': {
+      preflightFixture = cmd.result || null;
+      return true;
+    }
     case 'eval': {
       const value = await win.webContents.executeJavaScript(String(cmd.code || 'undefined'), true);
       return value === undefined ? null : value;

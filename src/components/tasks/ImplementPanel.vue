@@ -4,10 +4,11 @@ import TaskActivity from './TaskActivity.vue';
 import DeliveryPanel from './DeliveryPanel.vue';
 import VerificationPanel from './VerificationPanel.vue';
 import TaskDiff from './TaskDiff.vue';
+import TaskDiagnosis from './TaskDiagnosis.vue';
 import {
   activeSession, currentTasks, currentImplement, setStage, implementationBlockReason,
   startImplementation, implementationRun, implementing, cancelRun, cancelImplementationTask,
-  stageStaleness, copyText,
+  stageStaleness, copyText, canReconfirmImplementation, reconfirmImplementation,
 } from '../../store.js';
 import { buildTaskExecutionPlan } from '../../task-execution.js';
 import '../../styles/implement.css';
@@ -15,6 +16,19 @@ import '../../styles/implement.css';
 const data = computed(() => currentImplement());
 const review = ref(null);
 const recovery = ref(null);
+function openDiagnosisRecovery(task, { files = [], notes = '' } = {}) {
+  recovery.value = { id:task.id, files:files.join('\n'), notes, check:'maven' };
+}
+function installDependencies(task, check) {
+  if (!['build','test','maven'].includes(check)) return;
+  if (!window.confirm('确认在可信项目中安装依赖并执行所选验证命令？已有改动时，验证成功后将采纳改动。没有改动时由 AI 重试。后续任务可能产生模型费用。')) return;
+  startImplementation({retryTaskId:task.id,recovery:{mode:'install',check,extraFiles:[],notes:''}});
+}
+function locateTask(id) {
+  const card = [...document.querySelectorAll('[data-task-id]')].find(element => element.dataset.taskId === id);
+  card?.scrollIntoView({ behavior:'smooth', block:'center' });
+  card?.focus({ preventScroll:true });
+}
 function recover(task,mode) {
   const {files,notes,check} = recovery.value;
   const extraFiles = files.split('\n').map(f=>f.trim().replaceAll('\\','/')).filter(Boolean);
@@ -40,6 +54,12 @@ watch(running, (active, _, cleanup) => {
 }, { immediate: true });
 const canceling = computed(() => implementationRun()?.status === 'canceling');
 const stale = computed(() => stageStaleness('implement').status === 'stale');
+const canReconfirm = computed(() => stale.value && canReconfirmImplementation());
+function confirmExistingResult() {
+  if (window.confirm('请确认已核对需求与表设计的变更，现有实现仍满足全部验收条件。沿用结果不会重新执行任务或测试。')) {
+    reconfirmImplementation();
+  }
+}
 const queue = computed(() => !stale.value && data.value?.queue);
 const records = computed(() => new Map((queue.value?.tasks || []).map(t => [t.taskId, t])));
 const plan = computed(() => buildTaskExecutionPlan(currentTasks(),
@@ -99,6 +119,7 @@ function outcome(id) {
 function headline() {
   if (canceling.value) return '正在停止队列';
   if (running.value) return '正在执行任务';
+  if (canReconfirm.value) return '需求或表设计已更新';
   if (stale.value) return '任务蓝图已更新';
   if (finished.value) return '全部任务已完成';
   if (data.value?.error) return '执行已中断';
@@ -125,7 +146,8 @@ function headline() {
           <div class="im-hero-copy">
             <h2 aria-live="polite">{{ headline() }}</h2>
             <p>从 Git 已提交版本创建独立工作目录。同批任务可并行，前置任务全部成功后继续。改动保留在独立分支，供你审查。</p>
-            <p v-if="stale">上次结果仅供参考，新计划将从 HEAD 重新开始。</p>
+            <p v-if="canReconfirm">任务蓝图未变，上一轮已全部完成。核对变更后可沿用上次结果。</p>
+            <p v-else-if="stale">上次结果仅供参考，新计划将从 HEAD 重新开始。</p>
             <p v-if="reason || data?.error" class="im-error" role="alert">{{ reason || data.error }}</p>
           </div>
           <div class="im-hero-actions">
@@ -133,6 +155,7 @@ function headline() {
               @click="cancelRun(implementationRun().requestId)">取消队列</button>
             <template v-else>
               <button class="btn-ghost" @click="setStage('tasks')">返回任务蓝图</button>
+              <button v-if="canReconfirm" class="btn-ghost" data-testid="implement-reconfirm" :disabled="verifying" @click="confirmExistingResult">核对后沿用结果</button>
               <button v-if="resumable" class="btn-ghost" :disabled="!!reason || verifying" @click="startImplementation()">从头运行</button>
               <button class="btn-primary" data-testid="implement-start-btn" :disabled="!!reason || verifying"
                 @click="startImplementation({ resume: resumable })">{{ resumable ? '继续未完成任务' : data ? '重新运行' : '开始实现' }}</button>
@@ -159,7 +182,7 @@ function headline() {
               <span class="im-wave-state">{{ wave.filter(t => t.status === 'done').length }} / {{ wave.length }} 已完成</span>
             </div>
             <div class="im-task-grid">
-              <article v-for="task in wave" :key="task.id" class="im-task-card" :data-task-id="task.id"
+              <article v-for="task in wave" :key="task.id" class="im-task-card" :data-task-id="task.id" tabindex="-1"
                 :class="{ critical: plan.criticalSet.has(task.id) }" :data-status="status(task)">
                 <div class="im-task-card-head">
                   <span class="task-id">{{ task.id }}</span>
@@ -174,8 +197,13 @@ function headline() {
                 </div>
                 <TaskActivity v-if="records.get(task.id)?.startedAt || records.get(task.id)?.history?.length"
                   :task="records.get(task.id)" :now="now" :live="status(task) === 'running'" />
-                <p v-if="records.get(task.id)?.error || outcome(task.id)?.notes"
+                <p v-if="!['failed','partial','blocked'].includes(status(task)) && (records.get(task.id)?.error || outcome(task.id)?.notes)"
                   :class="{ 'im-error': records.get(task.id)?.error }">{{ records.get(task.id)?.error || outcome(task.id)?.notes }}</p>
+                <TaskDiagnosis :task="task" :status="status(task)" :record="records.get(task.id)"
+                  :result="outcome(task.id)" :status-by-id="plan.statusById" :disabled="running || !!reason || verifying || !resumable" :navigation-disabled="running || verifying"
+                  :can-recover="resumable && ['failed','partial'].includes(status(task)) && !!outcome(task.id)?.worktreePath"
+                  @recover="openDiagnosisRecovery(task, $event)" @retry="startImplementation({ retryTaskId: task.id })"
+                  @discuss="setStage('discuss')" @locate="locateTask" @install="installDependencies(task, $event)" />
                 <button v-if="outcome(task.id)?.review?.files?.length" class="btn-ghost btn-sm" :data-testid="'im-files-'+task.id"
                   @click="query=task.id+' '+task.title; selectTab('review')">
                   查看 {{ outcome(task.id).review.files.length }} 个变更文件 ›

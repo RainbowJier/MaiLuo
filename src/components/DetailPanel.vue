@@ -211,6 +211,7 @@
         <ImplementPanel :key="`${session.id}:${session.claudeId}`" />
       </template>
     </div>
+    <PreflightDialog />
   </main>
 </template>
 
@@ -231,6 +232,7 @@ import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
 import TasksPanel from './tasks/TasksPanel.vue';
 import ImplementPanel from './tasks/ImplementPanel.vue';
+import PreflightDialog from './tasks/PreflightDialog.vue';
 import RunProgressBar from './RunProgressBar.vue';
 
 // 阶段图谱按需懒加载（任务 DAG / 接口 / 业务流程），避免启动首屏解析整包渲染引擎

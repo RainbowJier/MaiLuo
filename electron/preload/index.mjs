@@ -43,6 +43,7 @@ const api = {
 
   /* v2 架构前向兼容 IPC（后台任务、修订回滚、工作区索引、外部终端、诊断导出与守护状态） */
   supportsTaskRecovery: true,
+  runPreflight: (p) => ipcRenderer.invoke('run:preflight', p),
   runStart: (p) => ipcRenderer.invoke('run:start', p),
   runCancel: (p) => ipcRenderer.invoke('run:cancel', p),
   runList: (p) => ipcRenderer.invoke('run:list', p),

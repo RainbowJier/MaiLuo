@@ -7,6 +7,8 @@ import {
 import { readBusinessFlow } from '../../discussion-flow.js';
 import DiscussionFlow from './DiscussionFlow.vue';
 import DiscussionMarkdown from './DiscussionMarkdown.vue';
+import RequirementCheck from './RequirementCheck.vue';
+import { checkRequirements, applyRequirementFix } from '../../requirement-check.js';
 import AppSelect from '../AppSelect.vue';
 
 const props = defineProps({
@@ -42,6 +44,70 @@ const confirmBlock = computed(() => {
   if (props.openCount) return `还有 ${props.openCount} 项待决定，可先暂缓`;
   return '';
 });
+
+const checkOpen = ref(false);
+const findings = ref([]);
+const ignored = ref([]);
+const checkedDocument = ref('');
+const checkedSession = ref(null);
+function runRequirementCheck() {
+  if (props.running || editing.value || snapshot.value || !props.discussion.document.trim()) return;
+  const session = activeSession();
+  if (!session || session.discussion !== props.discussion) return;
+  const document = props.discussion.document;
+  if (checkedDocument.value !== document || checkedSession.value !== session.id) ignored.value = [];
+  checkedDocument.value = document;
+  checkedSession.value = session.id;
+  findings.value = checkRequirements(document);
+  checkOpen.value = true;
+}
+function confirm() {
+  runRequirementCheck();
+  if (checkedDocument.value !== props.discussion.document || checkedSession.value !== activeSession()?.id) return;
+  if (findings.value.some(item => !ignored.value.includes(item.id))) return;
+  confirmDiscussion({ document: checkedDocument.value, ignored: ignored.value });
+}
+function applyFix(finding, target, replacement) {
+  const session = activeSession();
+  if (!session || session.id !== checkedSession.value || session.discussion !== props.discussion || props.running || editing.value) return;
+  const updated = applyRequirementFix(props.discussion.document, checkedDocument.value, finding, target, replacement);
+  if (updated == null || updated === props.discussion.document) {
+    showToast('文档或建议已变化，请重新检查');
+    runRequirementCheck();
+    return;
+  }
+  if (saveDiscussionDocument(updated)) {
+    ignored.value = [];
+    runRequirementCheck();
+    showToast('已保存修改并重新检查');
+  }
+}
+async function locateEvidence(evidence) {
+  showFlow.value = false;
+  await nextTick();
+  const plainLine = line => line.replace(/^\s*(?:[-+*]|\d+[.)])\s+/, '')
+    .replace(/`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*/g,
+      (_, ...parts) => parts.slice(0, 5).find(Boolean) || '').trim();
+  const text = plainLine(evidence.text);
+  const occurrence = props.discussion.document.split(/\r\n|\r|\n/).slice(0, evidence.line - 1)
+    .filter(line => plainLine(line) === text).length;
+  const element = [...(reader.value?.querySelectorAll('p, li, blockquote, tr, h1, h2, h3, h4, h5, h6') || [])]
+    .filter(node => node.textContent.trim() === text)[occurrence];
+  if (!element) { showToast(`请在「${evidence.section}」查看第 ${evidence.line} 行`); return; }
+  element.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  const selected = window.getSelection();
+  selected.removeAllRanges();
+  selected.addRange(range);
+}
+watch([() => props.discussion.document, () => activeSession()?.id], () => {
+  ignored.value = [];
+  findings.value = [];
+  checkedDocument.value = '';
+  checkedSession.value = null;
+  checkOpen.value = false;
+}, { flush: 'sync' });
 
 function startEditing() {
   if (props.running) return;
@@ -125,6 +191,7 @@ watch(() => props.running, running => { if (running) selectedVersion.value = nul
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4m5-5-5 5 5 5"/></svg>返回当前版本
         </button>
         <template v-else>
+          <button v-if="hasText" type="button" class="dc-tool" data-testid="requirement-check-run" :disabled="running" @click="runRequirementCheck">一致性检查</button>
           <button v-if="hasText" type="button" class="dc-tool" data-testid="doc-edit" title="编辑文档" aria-label="编辑文档" :disabled="running" @click="startEditing">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m3 13 10.5-10.5 4 4L7 17l-4.5.5L3 13Zm8.5-8.5 4 4"/></svg><span>编辑</span>
           </button>
@@ -186,6 +253,10 @@ watch(() => props.running, running => { if (running) selectedVersion.value = nul
       查看核心流程图 · {{ steps.length }} 步
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg>
     </button>
+    <RequirementCheck v-if="checkOpen && !snapshot && !editing && !running" :findings="findings" :ignored="ignored"
+                      @close="checkOpen = false" @locate="locateEvidence" @apply="applyFix"
+                      @ignore="id => { if (!ignored.includes(id)) ignored.push(id); }"
+                      @restore="id => { ignored = ignored.filter(item => item !== id); }" />
     <footer class="dc-doc-foot">
       <template v-if="snapshot">
         <span>当前版本 v{{ discussion.version }}</span>
@@ -200,7 +271,7 @@ watch(() => props.running, running => { if (running) selectedVersion.value = nul
         <span v-else-if="discussion.confirmed" class="dc-confirmed">需求已确认</span>
         <span v-else-if="deferred">{{ deferred }} 项暂缓，可继续</span>
         <span v-else-if="hasText">{{ markdown.replace(/\s/g, '').length }} 字</span>
-        <button type="button" class="btn-primary" data-testid="doc-confirm" :disabled="!!confirmBlock" :title="confirmBlock || '进入数据库表设计'" @click="confirmDiscussion()">
+        <button type="button" class="btn-primary" data-testid="doc-confirm" :disabled="!!confirmBlock" :title="confirmBlock || '进入数据库表设计'" @click="confirm()">
           {{ discussion.confirmed ? '继续到表设计' : '确认需求并继续' }}
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h13m-5-5 5 5-5 5"/></svg>
         </button>

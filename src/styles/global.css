@@ -3,7 +3,7 @@
   color-scheme: light;
   /* Claude-inspired light canvas. Keep the surface neutral white and use
      restrained gray layers for separation instead of a warm beige wash. */
-  --bg-main: #F7F7F5;
+  --bg-main: #FFFFFF;
   --bg-sidebar: #F1F1EF;
   --bg-card: #FFFFFF;
   --bg-hover: #ECECE9;

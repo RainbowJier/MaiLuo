@@ -1217,6 +1217,26 @@ async function testDecisionDeduplication() {
   await shot('05-decision-custom');
 }
 
+async function testRequirementCheck() {
+  await resetScenario([makeSession(1, '部门编码检查')]);
+  const doc = '# 部门管理\n\n## 3. 业务规则\n部门编码仅允许小写字母、数字、下划线。\n\n## 9. 验收示例\n部门编码为 `sales-east`，创建成功。';
+  await click(byId('doc-edit'));
+  await fill('doc-input', doc);
+  await click(byId('doc-save'));
+  await waitDiscussion(d => d.document === doc, 'conflicting Markdown saved');
+  await click(byId('doc-confirm'));
+  await waitVisible('requirement-check-finding');
+  assert(await visible('doc-confirm'), 'conflicts keep the user in discussion');
+  await shot('05-requirement-check');
+  await click(byId('requirement-check-ignore'));
+  await waitVisible('requirement-check-restore');
+  await click(byId('requirement-check-restore'));
+  await click(byId('requirement-check-replace'));
+  await waitDiscussion(d => !d.confirmed && d.document === doc.replace('sales-east','sales_east'), 'only the example is corrected');
+  await click(byId('doc-confirm'));
+  await waitDiscussion(d => d.confirmed, 'corrected document can advance');
+}
+
 async function testDocumentEdit() {
   await resetScenario([makeSession(1, '自己写文档')]);
   await click(byId('doc-edit'));
@@ -2687,13 +2707,23 @@ async function testTasksTab() {
   await shot('18-implement-empty');
 
   // 7. 启动实现请求，显示执行态并落地结果卡片
+  const file = 'backend/src/test/java/admin/BaseApiTest.java';
+  const base = 'a'.repeat(40);
+  await rpc.call('preflight', { result: { ok:true, base, blockers:[], warnings:[],
+    suggestions:[{taskId:'T4',file,evidence:'UserCreateRequest.deptId 必填，newUserRequest 未赋值'}] } });
   await click('[data-testid="implement-start-btn"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.preflight-dialog summary')`), 'preflight before starting a run');
+  await click('.preflight-dialog summary');
+  assert(await evalJs(`document.querySelector('.preflight-dialog').innerText.includes('deptId')`), 'preflight evidence');
+  await shot('18-preflight');
+  await click('.preflight-dialog .btn-primary');
   await waitVisible('implement-cancel-btn');
   const latest = async channel => (await getState()).calls.findLast(c => c.channel === channel)?.payload;
   const job = await latest('run:start');
+  assert(job.preflightBase === base && job.stages.tasks.data.tasks.find(t=>t.id==='T4').files.includes(file), 'approved scope reaches pinned run');
   assert(job.taskQueue && job.stages.tasks.data.tasks.length === 5 && job.notes, 'implementation sends current plan and requirement', job);
   const send = (runId, seq, type, extra) => rpc.call('queue-event', { event: { stage:'implement', taskQueue:true, runId, seq, type, ...extra } });
-  const queue = { runId: job.runId, workspace: { branch: 'mailuo/plan-test' },
+  const queue = { runId: job.runId, workspace: { branch: 'mailuo/plan-test', head: base },
     tasks: ['running','queued','queued','queued','running'].map((status,i) => ({taskId:'T'+(i+1),status})) };
   const startedAt = Date.now() - 9000;
   Object.assign(queue.tasks[0], {runId:'child-1', startedAt, attempt:1});
@@ -2727,7 +2757,11 @@ async function testTasksTab() {
   queue.tasks.forEach((t,i) => t.status = ['done','partial','blocked','blocked','canceled'][i]);
   await send(job.runId, 4, 'run:completed', { data: { queue, summary:'已完成 1 / 5 项任务', results:[], nextSteps:['检查部门接口'] } });
   await waitVisible('retry-T2');
-  await click(byId('recover-T2'));
+  await waitVisible('diagnosis-T2');
+  await click(byId('diagnose-scope-T2'));
+  assert(await evalJs(`document.querySelector('.im-recovery textarea[aria-label="批准追加文件"]').value === 'notes.html'`), 'diagnosis proposes only out-of-scope files');
+  assert(!await visible('implement-cancel-btn'), 'scope suggestion does not run without approval');
+  await shot('18-diagnosis');
   assert(await evalJs("document.querySelector('.im-recovery').innerText.includes('验证并采纳')"),'manual recovery actions');
   await evalJs("document.querySelector('.im-recovery').scrollIntoView({block:'center'})");
   await shot('18-recovery');
@@ -2755,6 +2789,13 @@ async function testTasksTab() {
   await waitFor(async () => !await visible('task-diff'), 'escape closes review');
   assert(await evalJs("document.querySelector('.im-meter').value === 1 && document.querySelectorAll('.im-status.blocked').length === 2"), 'progress and blocked tasks');
   await click(byId('im-tab-work'));
+  await waitFor(() => enabled('retry-T2'), 'retry available after closing review');
+  await evalJs(`document.querySelector('[data-testid="retry-T2"]').scrollIntoView({block:'center',behavior:'instant'})`);
+  await waitFor(() => evalJs(`(() => {
+    const b = document.querySelector('[data-testid="retry-T2"]');
+    const r = b.getBoundingClientRect();
+    return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2) === b;
+  })()`), 'retry button unobstructed');
   await click(byId('retry-T2'));
   await waitVisible('implement-cancel-btn');
   const retry = await latest('run:start');
@@ -3016,6 +3057,7 @@ const tests = [
   ['05-document-history-restore', testDocumentHistory],
   ['05-decision-dedupe-custom', testDecisionDeduplication],
   ['05-document-edit', testDocumentEdit],
+  ['05-requirement-check', testRequirementCheck],
   ['05-decision-defer', testDecisionDefer],
   ['05-discussion-error-retry', testDiscussionErrorRetry],
   ['05-gate-coverage', testGateCoverage],

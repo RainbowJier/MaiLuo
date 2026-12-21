@@ -21,6 +21,7 @@ import { readTaskDiff } from '../../daemon/task-diff.mjs';
 import { reviewInput, reviewTaskFile } from './task-review.mjs';
 import { createPiCliProvider } from '../../daemon/agent-provider.mjs';
 import { indexWorkspace } from '../../daemon/workspace-indexer.mjs';
+import { inspectTaskPreflight } from './task-preflight.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -549,6 +550,13 @@ if (gotSingleInstanceLock) {
   });
   handleTrusted('config:save', async (_e, cfg) => { await writeJson('config.json', cfg); return true; });
 
+  handleTrusted('run:preflight', async (_e, payload = {}) => {
+    if (typeof payload.cwd !== 'string' || !path.isAbsolute(payload.cwd) || !(await isAuthorizedRepoRoot(payload.cwd))) {
+      return { ok: false, blockers: ['请选择已配置的 Git 项目根目录'], warnings: [], suggestions: [] };
+    }
+    try { return await inspectTaskPreflight(payload); }
+    catch (error) { return { ok: false, blockers: [error.message], warnings: [], suggestions: [] }; }
+  });
   handleTrusted('sessions:load', async () => readJson('sessions.json', { sessions: [], activeId: null }));
   handleTrusted('sessions:save', async (_e, data) => { await writeJson('sessions.json', data); return true; });
   ipcMain.on('sessions:save-sync', (event, data) => {

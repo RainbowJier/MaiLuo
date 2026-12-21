@@ -129,9 +129,13 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
           const recovering = recovery && taskId===retry;
           if (recovering) {
             const record = previous.tasks.find(t=>t.taskId===retry);
-            const snapshot = await recoverFiles({record,repoRoot,root,files});
-            if (recovery.mode==='adopt') {
-              const check = await verifyRecovery(project,context,recovery.check,abort,cwd);
+            const install = recovery.mode==='install';
+            const snapshot = await recoverFiles({record,repoRoot,root,files,allowEmpty:install});
+            const prepareOnly = install && !snapshot.files.length;
+            const check = install || recovery.mode==='adopt'
+              ? await verifyRecovery(project,context,recovery.check,abort,cwd,{install,prepareOnly}) : null;
+            // An install by itself cannot complete a coding task. Retry the model below.
+            if (check && (!prepareOnly || check.status!=='passed')) {
               const ok = check.status==='passed';
               const summary = check.log.match(/Tests run: [^\r\n]+/g)?.at(-1);
               const detail = ok ? summary || '命令执行成功' : check.log.slice(-1600);
@@ -139,7 +143,8 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
               yield {type:'result',structuredOutput:{results:[{taskId,status:ok?'done':'partial',notes}]}};
               return;
             }
-            spec = {...spec,userPrompt:spec.userPrompt+'\n已恢复上一轮改动。上次失败摘要和用户补充：'+
+            const contextNote = prepareOnly ? '依赖已安装，请重新实现任务。' : '已恢复上一轮改动。';
+            spec = {...spec,userPrompt:spec.userPrompt+'\n'+contextNote+'上次失败摘要和用户补充：'+
               JSON.stringify({reason:String(record.error||'').slice(-2000),notes:recovery.notes})};
           }
           for await (const event of provider.execute({ ...spec, cwd: project }, abort)) {
@@ -211,8 +216,14 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
         },
       });
       signal.throwIfAborted();
+      let baseRef = previous?.workspace.head || 'HEAD';
+      if (params.preflightBase != null) {
+        const actual = await git(cwd, 'rev-parse', '--verify', `${baseRef}^{commit}`);
+        if (params.preflightBase !== actual) throw new Error('预检后 Git 基准已变化，请重新执行检查');
+        baseRef = actual;
+      }
       const info = await worktreeManager.createWorktree({
-        repoRoot, runId, slug: 'plan', baseRef: previous?.workspace.head || 'HEAD',
+        repoRoot, runId, slug: 'plan', baseRef,
       });
       workspace = { worktreePath: info.worktreePath, branch: info.branch, head: info.baseCommit };
       signal.throwIfAborted();

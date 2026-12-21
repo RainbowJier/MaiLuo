@@ -1,9 +1,10 @@
-import { reactive, computed } from 'vue';
+import { reactive, computed, watch } from 'vue';
 import {
   emptyDiscussion, discussionNotes, buildDiscussionPrompt, parseDiscussionReply,
   applyDiscussionReply, commitDiscussion, editDocument, mergeAffects, resolveDecisionConflict,
 } from './discussion.js';
 import { createFlowFromMarkdown, readBusinessFlow } from './discussion-flow.js';
+import { checkRequirements } from './requirement-check.js';
 import {
   WORKFLOW_STAGES,
   ENABLED_STAGES,
@@ -219,6 +220,31 @@ export function stageStaleness(stage, s = activeSession()) {
   } catch {
     return { status: 'fresh', reasons: [] };
   }
+}
+
+// Only completed runs with an unchanged blueprint can be reviewed against revised upstream text.
+export function canReconfirmImplementation(s = activeSession()) {
+  const slot = s?.stages?.implement;
+  const queue = slot?.data?.queue;
+  if (!queue?.workspace?.head || !queue.runId || queue.runId !== slot.data.executionId || slot.data.pending || slot.data.error
+      || implementing(s) || implementationBlockReason(s) || stageStaleness('implement', s).status !== 'stale') return false;
+  const plan = s.stages.tasks.data;
+  if (slot.lineage?.upstream?.tasks?.hash !== hashArtifact(plain(plan))) return false;
+  const done = new Set(queue.tasks?.filter(t => t.status === 'done').map(t => t.taskId));
+  return done.size === plan.tasks.length && done.size === queue.tasks?.length && plan.tasks.every(t => done.has(t.id));
+}
+
+export function reconfirmImplementation() {
+  const s = activeSession();
+  if (!canReconfirmImplementation(s)) return false;
+  const slot = s.stages.implement;
+  const previous = slot.lineage;
+  if (!markStageFresh('implement', s)) return false;
+  // Keep the original run inputs and signature intact for audit and recovery.
+  slot.reviewedAgainst = { runId: slot.data.queue.runId, original: slot.reviewedAgainst?.original || previous, at: new Date().toISOString() };
+  slot.confirmed = true;
+  persistSessions();
+  return true;
 }
 
 /** 忽略上游变更，将阶段血缘对齐到当前上游哈希并落盘。 */
@@ -1351,7 +1377,26 @@ async function recoverImplementation(s) {
   }
 }
 
-export async function startImplementation({ retryTaskId = '', resume = false, recovery = null } = {}) {
+export const implementationPreflight = reactive({ open: false, result: null, canAppend: false });
+let preflightResolve = null;
+let preflightBusy = false;
+export function resolveImplementationPreflight(choice) {
+  const resolve = preflightResolve;
+  preflightResolve = null;
+  implementationPreflight.open = false;
+  if (resolve) resolve(choice);
+}
+
+export async function startImplementation(options = {}) {
+  if (preflightBusy) return false;
+  preflightBusy = true;
+  let switched = false;
+  const stopWatch = watch(() => S.activeId, () => { switched = true; }, { flush: 'sync' });
+  try { return await startImplementationChecked(options, () => !switched); }
+  finally { stopWatch(); preflightBusy = false; }
+}
+
+async function startImplementationChecked({ retryTaskId = '', resume = false, recovery = null } = {}, stillSelected) {
   const s = activeSession();
   if (!s || implementing(s)) return false;
   const reason = implementationBlockReason(s);
@@ -1363,24 +1408,67 @@ export async function startImplementation({ retryTaskId = '', resume = false, re
     showToast('任务已变更，请重新运行');
     return false;
   }
+  if (previous && !/^[a-f\d]{40,64}$/i.test(previous.workspace?.head || '')) {
+    showToast('历史队列缺少有效基准，无法继续执行'); return false;
+  }
+  const next = plain(blueprint.data);
   if (recovery) {
     if (!api.supportsTaskRecovery) { showToast('请先重启桌面端和后台服务以加载任务恢复功能',5000); return false; }
-    const next = plain(blueprint.data);
     const task = next.tasks.find(t=>t.id===retryTaskId);
     if (!task || !previous) return false;
     const extraFiles = [...new Set(recovery.extraFiles)].filter(f=>!task.files.includes(f));
     recovery = {...recovery,extraFiles};
-    if (extraFiles.length) {
-      task.files.push(...extraFiles);
-      if (analyzeTaskPlan(next).stats.conflictCount) { showToast('新增文件与并行任务冲突'); return false; }
-      const history = blueprint.history || [];
-      s.stages.tasks = {...blueprint,data:next,manual:true,updatedAt:new Date().toISOString(),
-        history:[{version:history.length+1,at:blueprint.updatedAt,source:'scope-extension',data:blueprint.data,lineage:blueprint.lineage},...history]};
+    task.files.push(...extraFiles);
+    if (analyzeTaskPlan(next).stats.conflictCount) { showToast('新增文件与并行任务冲突'); return false; }
+  }
+  if (typeof api.runPreflight !== 'function') { showToast('请重启桌面端以加载执行预检'); return false; }
+  const input = plain({ cwd: s.projectRoot || S.config.root, plan: next,
+    frontendRel: s.frontend || S.config.frontend || '', backendRel: s.backend || S.config.backend || '',
+    baseRef: previous?.workspace?.head || 'HEAD' });
+  // Both checks and approvals may outlive the session or the plan they describe.
+  const inputs = () => JSON.stringify({
+    tasks: s.stages.tasks, db: s.stages.dbDesign, discussion: s.discussion, guide: s.guide,
+    name: s.name, root: s.projectRoot || S.config.root, frontend: s.frontend || S.config.frontend,
+    backend: s.backend || S.config.backend,
+  });
+  const current = () => stillSelected() && !requestBlockReason(s) && activeSession() === s && S.sessions.includes(s);
+  const snapshot = inputs();
+  const priorExecution = JSON.stringify(old);
+  const unchanged = () => current() && !implementing(s) && snapshot === inputs()
+    && priorExecution === JSON.stringify(s.stages.implement);
+  let result;
+  try { result = await api.runPreflight(input); }
+  catch (error) { showToast(error.message || '预检失败'); return false; }
+  if (!unchanged()) { showToast('需求或任务已变化，请重新预检'); return false; }
+  if (result?.ok && !/^[a-f\d]{40,64}$/i.test(result.base || '')) { showToast('预检未返回有效 Git 基准'); return false; }
+  if (!result?.ok || result.warnings?.length || result.suggestions?.length) {
+    implementationPreflight.result = result;
+    implementationPreflight.canAppend = !previous;
+    implementationPreflight.open = true;
+    const choice = await new Promise(resolve => { preflightResolve = resolve; });
+    if (!choice || !result?.ok || !unchanged()) return false;
+    let latest;
+    try { latest = await api.runPreflight(input); } catch { showToast('预检复核失败'); return false; }
+    if (!unchanged() || JSON.stringify(latest) !== JSON.stringify(result)) { showToast('预检结果已变化，请重新执行'); return false; }
+    if (Array.isArray(choice) && !previous) {
+      for (const [index, item] of (result.suggestions || []).entries()) {
+        if (!choice.includes(index)) continue;
+        const task = next.tasks.find(t => t.id === item.taskId);
+        if (task && !task.files.includes(item.file)) task.files.push(item.file);
+      }
+      const analysis = analyzeTaskPlan(next);
+      if (analysis.stats.conflictCount || analysis.stats.issueCount) { showToast('追加文件与其他任务冲突，请调整依赖后重试'); return false; }
     }
+  }
+  if (!unchanged()) return false;
+  if (JSON.stringify(next) !== JSON.stringify(blueprint.data)) {
+    const history = blueprint.history || [];
+    s.stages.tasks = {...blueprint,data:next,manual:true,updatedAt:new Date().toISOString(),
+      history:[{version:history.length+1,at:blueprint.updatedAt,source:'scope-extension',data:blueprint.data,lineage:blueprint.lineage},...history]};
   }
   const id = crypto.randomUUID();
   const payload = plain({
-    taskQueue: true, stage: 'implement', runId: id, cwd: s.projectRoot || S.config.root,
+    taskQueue: true, stage: 'implement', runId: id, cwd: s.projectRoot || S.config.root, preflightBase: result.base,
     requirementId: s.daemonRequirementId || String(s.id), requirementName: s.name,
     frontendRel: s.frontend || S.config.frontend || '', backendRel: s.backend || S.config.backend || '',
     notes: composeRequirementNotes(s),
@@ -1388,6 +1476,8 @@ export async function startImplementation({ retryTaskId = '', resume = false, re
     ...(previous ? { resumeRunId: previous.runId, retryTaskId } : {}),
     ...(recovery ? {recovery} : {}),
   });
+  const taskSnapshot = JSON.stringify(s.stages.tasks);
+  const executionSnapshot = inputs();
   const key = runSlotKey(s.id, 'implement');
   S.runs[key] = createRunState({ status: 'queued', requestId: id, stage: 'implement', sessionId: s.id, startedAt: Date.now() });
   s.stages.implement = {
@@ -1396,6 +1486,14 @@ export async function startImplementation({ retryTaskId = '', resume = false, re
   };
   await persistSessions(true);
   if (s.stages.implement.data?.executionId !== id || !S.sessions.includes(s)) return false;
+  if (!current() || executionSnapshot !== inputs()) {
+    s.stages.implement = old;
+    // Preserve edits made while the session write was pending.
+    if (JSON.stringify(s.stages.tasks) === taskSnapshot) s.stages.tasks = blueprint;
+    delete S.runs[key];
+    persistSessions(true);
+    return false;
+  }
   try {
     const reply = await api.runStart(payload);
     if (reply?.ok && reply.runId === id) return true;
@@ -1403,7 +1501,7 @@ export async function startImplementation({ retryTaskId = '', resume = false, re
   } catch (err) {
     if (s.stages.implement.data?.executionId === id && !s.stages.implement.data.lastSeq) {
       s.stages.implement = old;
-      if (recovery) s.stages.tasks = blueprint;
+      if (JSON.stringify(s.stages.tasks) === taskSnapshot) s.stages.tasks = blueprint;
       delete S.runs[key];
       persistSessions(true);
       showToast(err.message, 5000);
@@ -1680,10 +1778,12 @@ export function syncDiscussionFlow() {
   return true;
 }
 
-export function confirmDiscussion() {
+export function confirmDiscussion(check = {}) {
   const s = activeSession();
   const d = s?.discussion;
   if (!d || s.status === 'running' || d.edit != null || d.retry || !d.document.trim() || d.decisions.some(item => item.status === 'open' || item.conflict)) return false;
+  const ignored = check.document === d.document && Array.isArray(check.ignored) ? new Set(check.ignored) : new Set();
+  if (checkRequirements(d.document).some(item => !ignored.has(item.id))) return false;
   d.confirmed = true;
   setStage('dbDesign');
   return true;

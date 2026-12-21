@@ -282,6 +282,50 @@ test('manual recovery restores approved edits, rejects drift, verifies then rele
   });
 });
 
+test('dependency recovery requires a lockfile, installs in isolation and never adopts an empty retry', async () => {
+  await withTempDir('install-recovery-', async root => {
+    const git = initTempGitRepo(root);
+    const manifest = {name:'fixture',version:'1.0.0',scripts:{postinstall:'exit 1',test:'node check.cjs'}};
+    writeFileSync(path.join(root,'package.json'),JSON.stringify(manifest));
+    writeFileSync(path.join(root,'check.cjs'),"if(!require('fs').existsSync('src/allowed.js'))process.exit(1)");
+    const { verifyRecovery } = await import('../daemon/task-recovery.mjs');
+    await assert.rejects(verifyRecovery(root,{},'test',new AbortController().signal,null,{install:true}),/package-lock/);
+    writeFileSync(path.join(root,'package-lock.json'),JSON.stringify({lockfileVersion:3,packages:{'':manifest}}));
+    await assert.rejects(verifyRecovery(root,{},'test',new AbortController().signal,null,{install:true}),/gitignore/);
+    writeFileSync(path.join(root,'.gitignore'),'node_modules/\n');
+    git('add','.'); git('commit','-m','locked fixture');
+    let calls = 0;
+    const provider = {id:'local',async *execute({cwd,userPrompt}) {
+      assert.notEqual(cwd,root);
+      if (++calls===2) {
+        assert.match(userPrompt,/依赖已安装/);
+        writeFileSync(path.join(cwd,'src/allowed.js'),'repaired');
+      }
+      yield {type:'result',structuredOutput:{results:[{taskId:'T1',status:'partial',notes:'missing dependencies'}]}};
+    }};
+    const runner = createStageRunner({provider,worktreeManager:createWorktreeManager()});
+    const tasks = [{id:'T1',title:'retry',deps:[],files:['src/allowed.js']}];
+    const params = {stage:'implement',taskQueue:true,requirementId:'local',cwd:root,stages:{tasks:{data:{tasks}}}};
+    const recovery = {mode:'install',check:'test',extraFiles:[],notes:''};
+    try {
+      const stale = await (await runner.startRun({...params,preflightBase:git('rev-parse','HEAD~1').trim()})).done;
+      assert.equal(stale.status,'failed');
+      assert.equal(calls,0);
+      params.preflightBase = git('rev-parse','HEAD').trim();
+      const first = await (await runner.startRun(params)).done;
+      const retry = async run => (await runner.startRun({...params,resumeRunId:run.runId,retryTaskId:'T1',recovery})).done;
+      const second = await retry(first);
+      assert.equal(second.result.queue.tasks[0].status,'partial',JSON.stringify(second.result.queue.tasks));
+      assert.equal(calls,2);
+      const final = await retry(second);
+      assert.equal(final.result.queue.tasks[0].status,'done',JSON.stringify(final.result.queue.tasks));
+      assert.equal(calls,2);
+      assert.equal(git('show',final.result.queue.workspace.head+':src/allowed.js'),'repaired');
+      assert.equal(existsSync(path.join(root,'node_modules')),false);
+    } finally { await runner.dispose(); }
+  });
+});
+
 test('real Git queue publishes successful siblings, isolates out-of-scope changes and retries only unfinished tasks', async () => {
   await withTempDir('mailuo-queue-', async root => {
     const git = initTempGitRepo(root);

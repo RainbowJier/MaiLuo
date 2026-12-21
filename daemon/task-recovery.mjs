@@ -16,7 +16,7 @@ export function priorPlan(plan,id,recovery) {
   const task = prior.tasks.find(t=>t.id===id);
   const extra = recovery.extraFiles;
   if (!task || !Array.isArray(extra) || extra.length > 30 ||
-      !['adopt','retry'].includes(recovery.mode) || !['maven','build','test'].includes(recovery.check)
+      !['adopt','retry','install'].includes(recovery.mode) || !['maven','build','test'].includes(recovery.check)
       || typeof recovery.notes !== 'string' || recovery.notes.length > 4000)
     throw new Error('恢复参数无效');
   if (extra.length && JSON.stringify(task.files.splice(-extra.length)) !== JSON.stringify(extra))
@@ -24,7 +24,7 @@ export function priorPlan(plan,id,recovery) {
   return prior;
 }
 
-export async function recoverFiles({record,repoRoot,root,files}) {
+export async function recoverFiles({record,repoRoot,root,files,allowEmpty=false}) {
   const sourceId = record?.result?.recoverySource || record?.runId;
   if (!record?.result?.worktreePath || !/^[\w-]+$/.test(sourceId)) throw new Error('缺少原任务目录');
   const source = await realpath(record.result.worktreePath);
@@ -33,6 +33,7 @@ export async function recoverFiles({record,repoRoot,root,files}) {
     throw new Error('原任务目录不匹配');
   const base = record.result.review?.base || await git(source,'rev-parse','HEAD');
   const snapshot = await snapshotTask({worktreePath:source,baseCommit:base},files,'',false);
+  if (!snapshot.files.length && allowEmpty) return snapshot;
   if (!snapshot.files.length) throw new Error('原任务没有可接续的改动');
   for (const f of snapshot.files) {
     if (f.outside) throw new Error('请先批准额外文件 '+f.key);
@@ -43,7 +44,7 @@ export async function recoverFiles({record,repoRoot,root,files}) {
   return snapshot;
 }
 
-export async function verifyRecovery(project,context,check,signal,sourceProject) {
+export async function verifyRecovery(project,context,check,signal,sourceProject,{install=false,prepareOnly=false}={}) {
   const java = check==='maven';
   const dir = java ? context.backendRel : context.frontendRel;
   const sub = java ? 'backend' : 'frontend';
@@ -54,7 +55,22 @@ export async function verifyRecovery(project,context,check,signal,sourceProject)
   const manifest = path.join(cwd,file);
   if (rel.startsWith('..') || path.isAbsolute(rel) || path.relative(cwd,await realpath(cwd))
       || !(await lstat(manifest)).isFile()) throw new Error('验证目录不可用');
-  if (!java && sourceProject) {
+  if (install) {
+    // Only install into a fresh task worktree. Never resolve a new dependency tree.
+    if (!java) {
+      const lock = await lstat(path.join(cwd,'package-lock.json')).catch(()=>null);
+      if (!lock?.isFile()) throw new Error('缺少 package-lock.json，请先确认并提交依赖锁文件');
+      if (await lstat(path.join(cwd,'node_modules')).catch(()=>null)) throw new Error('依赖目录已存在，已停止安装');
+      // Generated packages must not enter the task diff or be offered for scope approval.
+      const ignored = await exec('git',['check-ignore','-q','--','node_modules/'],{cwd,windowsHide:true,timeout:10000})
+        .then(()=>true,()=>false);
+      if (!ignored) throw new Error('请先在项目 .gitignore 中忽略 node_modules/，再安装依赖');
+    }
+    const command = java ? 'mvn -B dependency:go-offline' : 'npm ci --ignore-scripts --no-audit --no-fund';
+    const result = await runCheck({id:'install',command,cwd},signal);
+    signal.throwIfAborted();
+    if (prepareOnly || result.status!=='passed') return {...result,command};
+  } else if (!java && sourceProject) {
     const modules = path.join(sourceProject,rel,'node_modules');
     const dest = path.join(cwd,'node_modules');
     if ((await lstat(modules).catch(()=>null))?.isDirectory() && !path.relative(modules,await realpath(modules)) &&

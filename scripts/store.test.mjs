@@ -44,6 +44,7 @@ const api = {
   terminalCancel: async (p) => { calls.push(['terminalCancel', p]); return { ok: true }; },
   onTerminalEvent: (cb) => { listeners.add(cb); return () => { listeners.delete(cb); }; },
   onRunEvent: (cb) => { runListeners.add(cb); return () => { runListeners.delete(cb); }; },
+  runPreflight: async (p) => { structuredClone(p); return {ok:true, base:'a'.repeat(40)}; },
   runStart: async (p) => { structuredClone(p); calls.push(['runStart', p]); return runStartReply(p); },
   runCancel: async (p) => { structuredClone(p); calls.push(['runCancel', p]); return runCancelReply(p); },
   runList: async (p) => { calls.push(['runList', p]); return runListReply(p); },
@@ -1113,6 +1114,33 @@ test('removing a referenced parent field drops the direct relation too, indirect
   assert.deepEqual(c.relations.map(r => r.id), ['rel_indirect'], 'only the direct relation is dropped');
 });
 
+test('completed implementation can be reconfirmed only against the same approved blueprint', async () => {
+  const { canReconfirmImplementation, reconfirmImplementation, markStageFresh, stageStaleness } = await import('../src/store.js');
+  const s = fillGuide(fresh());
+  s.stages.dbDesign = {confirmed:true, data:structuredClone(DB)};
+  s.stages.tasks = {confirmed:true, data:{tasks:[{id:'A',title:'建表',files:['schema.sql']}]}};
+  const queue = {runId:'r1',workspace:{head:'a'.repeat(40)},tasks:[{taskId:'A',status:'done'}]};
+  s.stages.implement = {data:{executionId:'r1',queue}};
+  markStageFresh('implement');
+  const original = json(s.stages.implement.lineage);
+  assert.equal(canReconfirmImplementation(),false);
+  s.stages.dbDesign.data.tables[0].comment = '修正示例';
+  s.stages.dbDesign.confirmed = false;
+  assert.equal(reconfirmImplementation(),false);
+  s.stages.dbDesign.confirmed = true;
+  s.stages.tasks.data.tasks[0].title = '替换表';
+  assert.equal(reconfirmImplementation(),false);
+  s.stages.tasks.data.tasks[0].title = '建表';
+  queue.tasks[0].status = 'partial';
+  assert.equal(reconfirmImplementation(),false);
+  queue.tasks[0].status = 'done';
+  assert.equal(reconfirmImplementation(),true);
+  assert.equal(stageStaleness('implement').status,'fresh');
+  assert.equal(s.stages.implement.confirmed,true);
+  assert.equal(json(s.stages.implement.reviewedAgainst.original),original);
+  assert.equal(count('runStart'),0);
+});
+
 test('queue owns its run across session switches, ignores stale events and cannot execute an unconfirmed blueprint', async () => {
   const a = fillGuide(fresh());
   a.stages.dbDesign = { confirmed: true, data: structuredClone(DB) };
@@ -1144,11 +1172,53 @@ test('queue owns its run across session switches, ignores stale events and canno
   assert.equal(a.stages.implement.data, null);
 });
 
+test('preflight approves selected files only and refuses a changed Git base', async () => {
+  const { startImplementation, resolveImplementationPreflight, implementationPreflight } = await import('../src/store.js');
+  const s = fillGuide(fresh());
+  s.stages.dbDesign = {confirmed:true,data:structuredClone(DB)};
+  s.stages.tasks = {confirmed:true,data:{tasks:[{id:'T4',title:'集成测试',files:['Test.java'],deps:[]}]}};
+  const original = api.runPreflight;
+  const suggestions = ['Ignored.java','BaseApiTest.java'].map(file => ({taskId:'T4',file}));
+  try {
+    for (const allow of [false,true]) {
+      let checks = 0;
+      api.runPreflight = async () => ({ok:true,base:(++checks===2 && !allow ? 'b' : 'a').repeat(40),suggestions});
+      runStartReply = async p => ({ok:true,runId:p.runId});
+      const pending = startImplementation();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(implementationPreflight.open,true);
+      assert.equal(count('runStart'),0);
+      resolveImplementationPreflight([1]);
+      assert.equal(await pending,allow);
+      assert.equal(checks,2);
+      if (!allow) assert.deepEqual(s.stages.tasks.data.tasks[0].files,['Test.java']);
+    }
+    assert.deepEqual(last('runStart').stages.tasks.data.tasks[0].files,['Test.java','BaseApiTest.java']);
+    assert.deepEqual(s.stages.tasks.history[0].data.tasks[0].files,['Test.java']);
+  } finally { api.runPreflight = original; resolveImplementationPreflight(null); }
+});
+
+test('implementation preflight stops if another request starts while checking', async () => {
+  const s = fillGuide(fresh());
+  s.stages.dbDesign = {confirmed:true,data:structuredClone(DB)};
+  s.stages.tasks = {confirmed:true,data:{tasks:[{id:'A',title:'修复',files:['test.js'],deps:[]}]}};
+  const original = api.runPreflight;
+  try {
+    api.runPreflight = async input => {
+      s.status = 'running';
+      return original(input);
+    };
+    assert.equal(await runStage('implement'),false);
+    assert.equal(count('runStart'),0);
+    assert.equal(s.stages.implement.data,null);
+  } finally { api.runPreflight = original; }
+});
+
 test('manual recovery rolls back rejected scope extension and keeps accepted task history', async ()=>{
   const s=fillGuide(fresh());
   s.stages.dbDesign={confirmed:true,data:structuredClone(DB)};
   s.stages.tasks={confirmed:true,data:{tasks:[{id:'A',title:'修复',files:['test.js'],deps:[]}]}};
-  s.stages.implement={data:{queue:{runId:'old',tasks:[{taskId:'A',status:'partial'}]}}};
+  s.stages.implement={data:{queue:{runId:'old',workspace:{head:'a'.repeat(40)},tasks:[{taskId:'A',status:'partial'}]}}};
   api.supportsTaskRecovery=true;
   const opts={retryTaskId:'A',recovery:{mode:'adopt',check:'test',notes:'',extraFiles:['base.js']}};
   try {
@@ -1170,7 +1240,7 @@ test('reloading an interrupted implementation retains done tasks and retries onl
   ] } };
   s.stage = 'implement';
   const runId = 'lost-plan';
-  const queue = { runId, active: 1, tasks: [{taskId:'A',status:'done'}, {taskId:'B',status:'running'}] };
+  const queue = { runId, workspace:{head:'a'.repeat(40)}, active: 1, tasks: [{taskId:'A',status:'done'}, {taskId:'B',status:'running'}] };
   s.stages.implement.data = { pending: true, executionId: runId, lastSeq: 4, queue };
   const load = api.loadSessions;
   api.loadSessions = async () => JSON.parse(json({sessions:[s], activeId:s.id}));
