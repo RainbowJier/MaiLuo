@@ -1308,14 +1308,10 @@ export async function createSqliteStore(dbPath) {
     for (const row of rows) {
       withTransaction(() => {
         const now = nowIso();
-        db.prepare(`
-          UPDATE runs SET status = 'failed', error_code = 'DAEMON_RESTARTED',
-            error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?
-        `).run(reason, now, now, row.id);
-        const nextSeq = (db.prepare('SELECT MAX(seq) AS max_seq FROM run_events WHERE run_id = ?').get(row.id)?.max_seq ?? 0) + 1;
-        db.prepare(`
-          INSERT INTO run_events (run_id, seq, type, payload_json, created_at) VALUES (?, ?, 'run:failed', ?, ?)
-        `).run(row.id, nextSeq, JSON.stringify({ error: reason, code: 'DAEMON_RESTARTED' }), now);
+        updateRun(row.id, { status: 'failed', error: reason, finishedAt: now });
+        const nextSeq = stmts.getMaxRunEventSeq.get(row.id).max_seq + 1;
+        stmts.insertRunEvent.run(row.id, nextSeq, 'run:failed',
+          JSON.stringify({ error: reason, code: 'DAEMON_RESTARTED' }), now);
       });
       recovered.push(row.id);
     }

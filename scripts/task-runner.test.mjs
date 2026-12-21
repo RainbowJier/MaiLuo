@@ -22,6 +22,217 @@ import {
 } from '../daemon/stage-runner.mjs';
 import { startDaemon } from '../daemon/index.mjs';
 import { createDaemonClient } from '../daemon/client.mjs';
+import { readTaskDiff, snapshotTask } from '../daemon/task-diff.mjs';
+import { createDeliveryGate } from '../electron/main/delivery-gate.mjs';
+import { parseTaskDiff } from '../src/task-diff.js';
+
+test('delivery confirmation excludes concurrent verification and file repair', () => {
+  const gate = createDeliveryGate();
+  const verify = gate.acquire('mutation');
+  assert.equal(gate.acquire('mutation'), null);
+  assert.equal(gate.acquire('merge'), null);
+  verify();
+  verify();
+  const fix = gate.acquire('mutation');
+  assert.ok(fix);
+  assert.equal(gate.acquire('merge'), null);
+  fix();
+  const merge = gate.acquire('merge');
+  assert.ok(merge);
+  assert.equal(gate.acquire('mutation'), null);
+  assert.equal(gate.acquire('merge'), null);
+  merge();
+  merge();
+  assert.ok(gate.acquire('mutation'));
+});
+import { reviewInput, reviewTaskFile, validateFindings } from '../electron/main/task-review.mjs';
+
+import { proposeFix, changeFix } from '../electron/main/task-fix.mjs';
+
+import { verificationPlan, runCheck, analyzeFailure } from '../electron/main/task-verify.mjs';
+
+import { inspectDelivery, deliveryDiff, mergeDelivery } from '../electron/main/task-delivery.mjs';
+
+test('delivery previews final diff, blocks conflicts and drift, merges only after approval',async ()=>{
+  await withTempDir('delivery-',async root=>{
+    const git = initTempGitRepo(root);
+    const runId = 'deliver';
+    const plan = await createWorktreeManager().createWorktree({repoRoot:root,runId,slug:'plan'});
+    const cwd = plan.worktreePath;
+    const key = 'src/allowed.js';
+    writeFileSync(path.join(cwd,key),'const limit = 4;\n');
+    git('-C',cwd,'commit','-am','plan');
+    const head = git('-C',cwd,'rev-parse','HEAD').trim();
+    const queue = {runId,workspace:{...plan,head},tasks:[{taskId:'a',status:'done'}]};
+    const session = {projectRoot:root,stages:{implement:{data:{queue}},tasks:{confirmed:true,
+      data:{tasks:[{id:'a',files:[key],accept:['limit']}]}}}};
+    const inspect = ()=>inspectDelivery(session,runId);
+    const blocked = await inspect();
+    assert.match(blocked.view.issues.join(),/人工验收/);
+    await assert.rejects(mergeDelivery(session,runId,blocked.view.token,'blocked'));
+    queue.verification = {accepted:[JSON.stringify(['a',0,'limit'])]};
+    const first = await inspect();
+    assert.deepEqual(first.view.issues,[]);
+    assert.match((await deliveryDiff(first,0)).patch,/limit = 4/);
+    git('commit','--allow-empty','-m','target moved');
+    await assert.rejects(mergeDelivery(session,runId,first.view.token,'stale'));
+    writeFileSync(path.join(root,key),'const limit = 9;\n');
+    assert.match((await inspect()).view.issues.join(),/未提交/);
+    git('commit','-am','conflict');
+    const conflict = await inspect();
+    assert.deepEqual(conflict.view.conflicts,[key]);
+    await assert.rejects(mergeDelivery(session,runId,conflict.view.token,'conflict'));
+    git('revert','--no-edit','HEAD');
+    const fixed = 'const limit = 3;\n';
+    writeFileSync(path.join(cwd,key),fixed);
+    assert.match((await inspect()).view.issues.join(),/额外编辑/);
+    const {createHash} = await import('node:crypto');
+    queue.tasks[0].result = {review:{files:[{key,fix:{head,digest:createHash('sha256').update(fixed).digest('hex')}}]}};
+    const ready = await inspect();
+    assert.deepEqual(ready.view.issues,[]);
+    assert.match((await deliveryDiff(ready,0)).patch,/limit = 3/);
+    const result = await mergeDelivery(session,runId,ready.view.token,'accept');
+    assert.equal(git('rev-parse','HEAD').trim(),result.commit);
+    assert.equal(readFileSync(path.join(root,key),'utf8').trim(),'const limit = 3;');
+    assert.equal(git('-C',cwd,'rev-parse','HEAD').trim(),head);
+    assert.equal((await inspect()).view.delivered,true);
+  });
+});
+
+test('verification uses published worktree, handles failures, masks tokens and rejects drift',async ()=>{
+  await withTempDir('verify-',async root=>{
+    initTempGitRepo(root);
+    const runId = 'checks';
+    const plan = await createWorktreeManager().createWorktree({repoRoot:root,runId,slug:'plan'});
+    const cwd = plan.worktreePath;
+    const queue = {runId,workspace:{...plan,head:plan.baseCommit},tasks:[{status:'done'}]};
+    const session = {projectRoot:root,stages:{implement:{data:{queue}}}};
+    writeFileSync(path.join(cwd,'package.json'),JSON.stringify({scripts:{
+      build:'node build.cjs',test:'node fail.cjs',
+    }}));
+    writeFileSync(path.join(cwd,'build.cjs'),'console.log("built")');
+    writeFileSync(path.join(cwd,'fail.cjs'),'console.log("token=private-value");process.exit(1)');
+    writeFileSync(path.join(cwd,'pom.xml'),'<project/>');
+    const checks = await verificationPlan({...session,frontend:'(根目录)',backend:'(根目录)'},runId);
+    assert.deepEqual(checks.map(c=>c.id),['build','test','compile','maven']);
+    const controller = new AbortController();
+    const ok = await runCheck(checks[0],controller.signal);
+    assert.equal(ok.status,'passed',ok.log);
+    const bad = await runCheck(checks[1],controller.signal);
+    assert.equal(bad.status,'failed');
+    assert.match(bad.log,/token=\*+/);
+    assert.doesNotMatch(bad.log,/private-value/);
+    const advice = await analyzeFailure({async *execute(spec){
+      assert.equal(spec.toolPolicy.mode,'none');
+      assert.equal(spec.userPrompt,bad.log);
+      yield {type:'result',text:'检查配置'};
+    }},bad.log,controller.signal);
+    assert.equal(advice,'检查配置');
+    writeFileSync(path.join(cwd,'build.cjs'),'setTimeout(()=>{},20000)');
+    const timed = await runCheck(checks[0],controller.signal,900);
+    assert.equal(timed.status,'timeout');
+    assert.ok(timed.ms < 10000,'timeout should stop the whole process tree');
+    const pending = runCheck(checks[0],controller.signal);
+    setTimeout(()=>controller.abort(),150);
+    const canceled = await pending;
+    assert.equal(canceled.status,'canceled');
+    assert.ok(canceled.ms < 10000,'cancel should stop the whole process tree');
+    const marker = path.join(cwd,'runner.pid');
+    writeFileSync(path.join(cwd,'build.cjs'),`require('node:fs').writeFileSync('runner.pid',String(process.pid));setTimeout(()=>{},20000)`);
+    const running = new AbortController();
+    const active = runCheck(checks[0],running.signal);
+    for (let i=0; i<100 && !existsSync(marker); i++) await new Promise(r=>setTimeout(r,50));
+    running.abort();
+    const stopped = await active;
+    assert.equal(stopped.status,'canceled');
+    assert.ok(stopped.ms < 10000);
+    const pid = Number(readFileSync(marker,'utf8'));
+    assert.ok(pid > 0);
+    assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+    await assert.rejects(verificationPlan({...session,frontend:'..'},runId),/越界/);
+    queue.workspace.head = 'wrong';
+    await assert.rejects(verificationPlan(session,runId),/版本/);
+  });
+});
+
+test('single-line fix previews without writing, guards drift and restores published bytes', async () => {
+  await withTempDir('fix-',async root => {
+    initTempGitRepo(root);
+    const manager = createWorktreeManager();
+    const child = await manager.createWorktree({repoRoot:root,runId:'child'});
+    const key = 'src/allowed.js';
+    const code = 'const limit = 4;\n';
+    writeFileSync(path.join(child.worktreePath,key),code);
+    const review = await snapshotTask(child,[key]);
+    const plan = await manager.createWorktree({repoRoot:root,runId:'plan1',slug:'plan'});
+    const cwd = plan.worktreePath;
+    const dest = path.join(cwd,key);
+    const git = (...args) => execFileSync('git',args,{cwd,encoding:'utf8',windowsHide:true}).trim();
+    git('restore','--source='+review.tree,'--staged','--worktree','--',key);
+    git('commit','-m','publish');
+    const file = review.files[0];
+    file.assessment = {findings:[{side:'new',line:1,kind:'mismatch',quote:'最多三张',title:'数量',reason:'上限错误',suggestion:'三张'}]};
+    const queue = {runId:'plan1',workspace:{...plan,head:git('rev-parse','HEAD')},tasks:[
+      {taskId:'A',runId:'child',status:'done',result:{review,worktreePath:child.worktreePath}},
+    ]};
+    const session = {projectRoot:root,discussion:{document:'最多三张',confirmed:true},stages:{
+      implement:{data:{queue}},tasks:{confirmed:true,data:{tasks:[{id:'A',files:[key]}]}},
+    }};
+    const p = {runId:'child',fileIndex:0,fixIndex:0,action:'apply'};
+    const generate = replacement => proposeFix(session,p,{async *execute(spec) {
+      assert.equal(spec.toolPolicy.mode,'none');
+      yield {type:'result',structuredOutput:{replacement}};
+    }},new AbortController().signal);
+    const read = () => readFileSync(dest,'utf8');
+    const original = read();
+    await assert.rejects(generate('one\ntwo'),/单行/);
+    const draft = await generate('const limit = 3;');
+    assert.equal(read(),original);
+    writeFileSync(dest,'external');
+    await assert.rejects(changeFix(session,p,draft),/修复条件/);
+    assert.equal(read(),'external');
+    writeFileSync(dest,original);
+    file.fix = (await changeFix(session,p,draft)).fix;
+    assert.equal(read(),original.replace('4','3'));
+    assert.equal(readFileSync(path.join(child.worktreePath,key),'utf8'),code);
+    assert.equal(git('diff','--cached','--name-only'),'');
+    p.action = 'undo';
+    const fixed = read();
+    writeFileSync(dest,'later');
+    await assert.rejects(changeFix(session,p),/修复条件/);
+    writeFileSync(dest,fixed);
+    await changeFix(session,p);
+    assert.equal(read(),original);
+  });
+});
+
+test('review enforces real change lines and requirement quotes, never gives Pi file tools', async () => {
+  const file = { name:'coupon.js' };
+  const record = { runId:'run', taskId:'A', result:{review:{files:[file]}} };
+  const session = {discussion:{document:'\n# 用券\n每笔订单最多使用三张优惠券。',confirmed:true}, stages:{
+    tasks:{confirmed:true,data:{tasks:[{id:'A',title:'用券'}]}},
+    implement:{data:{queue:{tasks:[record]}}},
+  }};
+  const params = {runId:'run',fileIndex:0};
+  const patch = '@@ -8,2 +9,2 @@\n context\n-return n <= 3\n+return n <= 4\n';
+  const input = reviewInput(session, params, patch);
+  const finding = {kind:'mismatch',side:'new',line:10,quote:'最多使用三张优惠券',title:'限制错误',reason:'允许四张',suggestion:'改为三张'};
+  const provider = { async *execute(spec) {
+    assert.equal(spec.toolPolicy.mode, 'none');
+    assert.equal(spec.session.mode, 'ephemeral');
+    yield {type:'result',text:JSON.stringify({findings:[finding,finding]})};
+  }};
+  const report = await reviewTaskFile(provider,input,new AbortController().signal);
+  assert.equal(report.findings.length,1);
+  assert.equal(report.findings[0].docLine,3);
+  assert.equal(validateFindings({findings:[{...finding,side:'old',line:9}]},input)[0].line,9);
+  for (const bad of [{line:9},{side:'old'},{quote:'伪造的需求原文'},{kind:'unknown'}]) {
+    assert.throws(() => validateFindings({findings:[{...finding,...bad}]},input));
+  }
+  assert.deepEqual(validateFindings({findings:[]},input),[]);
+  file.outside = true;
+  assert.throws(() => reviewInput(session,params,patch),/越界/);
+});
 import { createWorktreeManager } from '../daemon/worktree.mjs';
 import { createTaskRunnerPool, mergeUsage } from '../daemon/task-runner.mjs';
 
@@ -31,6 +242,45 @@ function withTempDir(prefix, fn) {
     .then(() => fn(dir))
     .finally(() => rmSync(dir, { recursive: true, force: true }));
 }
+
+test('manual recovery restores approved edits, rejects drift, verifies then releases dependents', async () => {
+  await withTempDir('recover-plan-', async root => {
+    const git = initTempGitRepo(root);
+    writeFileSync(path.join(root,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+    writeFileSync(path.join(root,'check.cjs'),"if(require('fs').readFileSync('src/other.js','utf8').trim()!=='fixed')process.exit(1)");
+    git('add','.'); git('commit','-m','test fixture');
+    const calls = [];
+    const provider = {id:'local',async *execute({cwd,userPrompt}) {
+      const id = userPrompt.match(/本次只处理任务 "(T\d)"/)[1];
+      calls.push(id);
+      if (id==='T1') writeFileSync(path.join(cwd,'src/allowed.js'),'initial');
+      else assert.equal(readFileSync(path.join(cwd,'src/other.js'),'utf8'),'fixed');
+      yield {type:'result',structuredOutput:{results:[{taskId:id,status:id==='T1'?'partial':'done'}]}};
+    }};
+    const runner = createStageRunner({provider,worktreeManager:createWorktreeManager()});
+    const tasks = [{id:'T1',title:'repair',deps:[],files:['src/allowed.js']},
+      {id:'T2',title:'downstream',deps:['T1'],files:['notes.txt']}];
+    const params = {stage:'implement',taskQueue:true,requirementId:'local',cwd:root,stages:{tasks:{data:{tasks}}}};
+    try {
+      const first = await (await runner.startRun(params)).done;
+      const work = first.result.queue.tasks[0].result.worktreePath;
+      const recovery = {extraFiles:['src/other.js'],mode:'adopt',check:'test',notes:''};
+      const resume = {...params,resumeRunId:first.runId,retryTaskId:'T1',recovery};
+      tasks[0].files.push('src/other.js');
+      tasks[1].title = 'changed';
+      await assert.rejects(runner.startRun(resume),/蓝图/);
+      tasks[1].title = 'downstream';
+      const fail = await (await runner.startRun(resume)).done;
+      assert.deepEqual(fail.result.queue.tasks.map(t=>t.status),['partial','blocked']);
+      writeFileSync(path.join(work,'src/other.js'),'fixed');
+      const ok = await (await runner.startRun(resume)).done;
+      assert.deepEqual(ok.result.queue.tasks.map(t=>t.status),['done','done']);
+      assert.deepEqual(calls,['T1','T2']);
+      assert.equal(git('show',ok.result.queue.workspace.head+':src/allowed.js'),'initial');
+      assert.equal(git('show',ok.result.queue.workspace.head+':src/other.js'),'fixed');
+    } finally {await runner.dispose();}
+  });
+});
 
 test('real Git queue publishes successful siblings, isolates out-of-scope changes and retries only unfinished tasks', async () => {
   await withTempDir('mailuo-queue-', async root => {
@@ -44,6 +294,9 @@ test('real Git queue publishes successful siblings, isolates out-of-scope change
       async *execute({ cwd, userPrompt }) {
         const id = userPrompt.match(/本次只处理任务 "(T\d)"/)[1];
         calls.push(id);
+        yield {type:'agent:tool_start', toolUseId:'write', toolName:'write', input:{path:id + '.txt', content:'private'}};
+        yield {type:'agent:tool_end', toolUseId:'write', output:'private'};
+        yield {type:'agent:usage', usage:{inputTokens:33,outputTokens:7,costUsd:0.01}};
         if (id === 'T2' || id === 'T3') {
           assert.equal(readFileSync(path.join(cwd, 'T1.txt'), 'utf8'), 'T1');
           if (calls.length === 3) release();
@@ -67,13 +320,30 @@ test('real Git queue publishes successful siblings, isolates out-of-scope change
       assert.equal((await runner.startRun(params)).code, 'DUPLICATE_ACTIVE_RUN');
       const a = await first.done;
       assert.equal(a.status, 'completed', a.error);
+      const activity = runner.getRunEvents(first.runId).filter(e => e.type === 'plan:activity');
+      assert.equal(activity.length, 9);
+      for (const e of activity) {
+        assert.equal(e.childId, a.result.queue.tasks.find(t => t.taskId === e.taskId).runId);
+        assert.equal(e.activity.events[0].file, e.taskId + '.txt');
+        assert.doesNotMatch(JSON.stringify(e), /private/);
+      }
       assert.deepEqual(a.result.queue.tasks.map(t => t.status), ['done', 'done', 'failed', 'blocked']);
+      const blocked = a.result.queue.tasks[2];
+      const fileIndex = blocked.result.review.files.findIndex(f => f.outside);
+      const session = {projectRoot: root, stages:{implement:{data:a.result}}};
+      const patch = await readTaskDiff(session, {runId:blocked.runId, fileIndex});
+      assert.match(patch.patch, /\+wrong/);
       assert.ok(!existsSync(path.join(a.result.queue.workspace.worktreePath, 'unexpected')));
       const second = await runner.startRun({ ...params, resumeRunId: first.runId, retryTaskId: 'T3' });
       const b = await second.done;
       assert.equal(b.status, 'completed', b.error);
       assert.deepEqual(b.result.queue.tasks.map(t => t.status), ['done','done','done','done']);
       assert.equal(b.result.queue.tasks[2].attempt, 2);
+      const [failed] = b.result.queue.tasks[2].history;
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.runId, a.result.queue.tasks[2].runId);
+      assert.equal(failed.usage.inputTokens, 33);
+      assert.equal(b.result.queue.tasks[2].activity.usage.inputTokens, 33);
       assert.equal(calls.length, 5);
       assert.equal(git('rev-parse', 'HEAD'), original);
       assert.ok(!existsSync(path.join(root, 'T1.txt')));
@@ -112,12 +382,20 @@ test('run.plan streams real task events, handles cancellation, and resumes from 
       const first = await client.call('run.plan', job);
       for (let i = 0; !attempts && i < 100; i++) await new Promise(r => setTimeout(r, 50));
       assert.equal(attempts, 1);
+      await assert.rejects(client.call('run.plan', {...job, resumeRunId: first.runId, retryTaskId: 'a'}), /仍在运行/);
       const stop = await client.call('run.cancel', {runId:first.runId, taskId:'a'});
       assert.ok(stop.ok);
       const events = [];
       await client.subscribeRunEvents(first.runId, {onEvent: e => events.push(e)});
       assert.ok(events.some(e => e.type === 'plan:progress' && e.payload.queue.tasks[0].status === 'running'));
       assert.equal(events.at(-1).payload.data.queue.tasks[0].status, 'canceled');
+      // Simulate a lost daemon by persisting its last running snapshot without
+      // a terminal event. The original cancellation history stays untouched.
+      const lost = events.find(e => e.type === 'plan:progress' && e.payload.queue.tasks[0].status === 'running');
+      const orphan = runtime.store.saveRun({ stage: 'implement', status: 'running' });
+      runtime.store.appendRunEvent(orphan.id, { type: lost.type, payload: {
+        queue: { ...lost.payload.queue, runId: orphan.id },
+      } });
       await runtime.shutdown();
       runtime = await startDaemon(options);
       client = connect(runtime);
@@ -128,7 +406,48 @@ test('run.plan streams real task events, handles cancellation, and resumes from 
       assert.equal(end.tasks[0].attempt, 2);
       assert.equal(git('show', end.workspace.head + ':src/test.txt'), 'fixed');
       assert.equal(existsSync(path.join(cwd, 'test.txt')), false);
+      assert.equal(runtime.store.getRun(orphan.id).status, 'failed');
+      const recoveredEvents = runtime.store.getRunEvents(orphan.id);
+      assert.deepEqual(recoveredEvents.map(e => e.type), ['plan:progress', 'run:failed']);
+      assert.equal(recoveredEvents.at(-1).payload.code, 'DAEMON_RESTARTED');
+      assert.equal(runtime.store.getRun(orphan.id).error, recoveredEvents.at(-1).payload.error);
+      assert.equal(runtime.store.recoverOrphanedRuns().count, 0);
+      const recovered = await client.call('run.plan', {...job, resumeRunId: orphan.id, retryTaskId: 'a'});
+      await client.subscribeRunEvents(recovered.runId, {onEvent:e => events.push(e)});
+      const task = events.at(-1).payload.data.queue.tasks[0];
+      assert.equal(task.status, 'done', task.error);
+      assert.equal(task.attempt, 2);
+      assert.notEqual(task.runId, lost.payload.queue.tasks[0].runId);
     } finally { await runtime.shutdown(); }
+  });
+});
+
+test('review uses immutable Git trees and supports modified, deleted, binary and new Unicode paths', async () => {
+  await withTempDir('review-', async root => {
+    initTempGitRepo(root);
+    const runId = 'review-test';
+    const info = await createWorktreeManager().createWorktree({ repoRoot:root, runId });
+    const cwd = info.worktreePath;
+    writeFileSync(path.join(cwd, 'src/allowed.js'), 'const a = 42;\n');
+    rmSync(path.join(cwd, 'src/other.js'));
+    writeFileSync(path.join(cwd, 'a.bin'), Buffer.from([0,1,2]));
+    writeFileSync(path.join(cwd, '新增 [1].txt'), 'line');
+    const review = await snapshotTask(info, ['src/allowed.js']);
+    const session = {projectRoot:root, stages:{implement:{data:{queue:{tasks:[
+      {runId, result:{review,worktreePath:cwd}},
+    ]}}}}};
+    const load = name => readTaskDiff(session, {runId, fileIndex:review.files.findIndex(f => f.key === name)});
+    writeFileSync(path.join(cwd, 'src/allowed.js'), 'later edit');
+    const modified = parseTaskDiff((await load('src/allowed.js')).patch);
+    assert.equal(modified.added, 1);
+    assert.equal(modified.removed, 1);
+    assert.equal(modified.split[1].right.text, 'const a = 42;');
+    assert.equal(parseTaskDiff((await load('src/other.js')).patch).removed, 1);
+    assert.ok((await load('a.bin')).binary);
+    assert.equal(parseTaskDiff((await load('新增 [1].txt')).patch).inline[1].noNewline, true);
+    assert.equal(review.files.filter(f => f.outside).length, 3);
+    await assert.rejects(load('not-recorded'));
+    await assert.rejects(readTaskDiff(session, {runId:'../other', fileIndex:0}));
   });
 });
 

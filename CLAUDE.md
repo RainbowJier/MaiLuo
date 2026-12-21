@@ -6,11 +6,11 @@ Development guidance for contributors working in this repository.
 
 **MaiLuo** (脉络) is an Electron desktop workbench driven by the local Pi CLI. Its v2 daemon handles Pi JSON events, artifact validation and repair, DAG lineage, SQLite WAL persistence and workspace indexing.
 
-**Two stages are enabled in the v1.30 UI (`ENABLED_STAGES = ['discuss', 'dbDesign']`)**:
+**Two stages are enabled in the v1.3.0 UI (`ENABLED_STAGES = ['discuss', 'dbDesign']`)**:
 - **需求讨论 (`discuss`)** — A two-column workbench: free discussion and a single key decision on the left; a versioned, editable Markdown requirement document on the right. Decisions retain confirmed, deferred, excluded, open and suggested states. Document confirmation unlocks database design. A collapsible requirement sidebar and resizable bottom terminal drawer remain available.
 - **数据库表设计 (`dbDesign`)** — A second tab that generates a table-design contract (tables / fields / indexes / relations, **no physical foreign keys** by project convention) with an interactive SVG ER canvas, table list/detail editing with undo/redo & revision rollback, natural-language 调整设计 with a change summary, an 8-rule static linter, full + incremental migration DDL preview (MySQL 8.0 / PostgreSQL 16, Flyway naming) + export, upstream staleness detection, and a confirmation gate.
 
-The remaining workflow stages (`bizFlow`, `apiFlow`, `tasks`, `implement`) and existing artifacts stay in the engine/data model but must not be re-enabled in the UI without an explicit request. Spec + static demo: `release/v1.30/`.
+The remaining workflow stages (`bizFlow`, `apiFlow`, `tasks`, `implement`) and existing artifacts stay in the engine/data model but must not be re-enabled in the UI without an explicit request. Spec + static demo: `release/v1.3.0/`.
 
 The full retained workflow is:
 
@@ -136,7 +136,7 @@ src/
     undo-stack.js      Pure command-pattern undo/redo stack (`createUndoStack`, used by dbDesign edits)
     stage-plugins.js   Pure stage plugin registry (`STAGE_PLUGINS`, dependency metadata, `canEnter` gates & stepper badges)
   session-key.js       Requirement model, `WORKFLOW_STAGES` / `ENABLED_STAGES` gate, guide steps (`GUIDE_STEPS`), profile, `canonicalizeSessions`
-  discussion.js        v1.30 discussion data, legacy migration, decision memory, version snapshots, prompt and reply handling
+  discussion.js        v1.3.0 discussion data, legacy migration, decision memory, version snapshots, prompt and reply handling
   draft.js             Legacy requirement-draft helpers retained for migration and compatibility
   chain.js             Pure graph data builders (`buildBizFlowGraph`, `buildAllGraph`, `buildFnGraph`) & tooltip text escaping (no ECharts dependency)
   graph-layout.js      Zero-dep layered DAG / swimlane layout (`layoutLayeredGraph`), Bezier/loop edge router (`routeEdgePath`) & task DAG builder (`buildTaskDagGraph`)

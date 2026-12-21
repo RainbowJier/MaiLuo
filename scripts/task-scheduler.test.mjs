@@ -1,6 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTaskScheduler } from '../daemon/task-scheduler.mjs';
+import { taskFailureMessage } from '../daemon/implementation-queue.mjs';
+import { createTaskMonitor } from '../daemon/task-monitor.mjs';
+
+test('task activity is bounded, safe to persist, and sums each Pi turn exactly once', () => {
+  const snapshots = [];
+  const observe = createTaskMonitor(process.cwd(), value => snapshots.push(value));
+  observe({ type:'agent:thinking', text:'private' });
+  observe({ type:'agent:tool_start', toolName:'write', toolUseId:'a', input:{path:'src/file.txt', content:'private'} });
+  observe({ type:'agent:tool_end', toolUseId:'a', output:'private', isError:true });
+  observe({ type:'agent:tool_start', toolName:'read', toolUseId:'b', input:{path:'../private'} });
+  assert.equal(snapshots[0].events[0].end, undefined);
+  assert.equal(snapshots[1].events[0].failed, true);
+  assert.equal(snapshots[2].events[1].file, '项目目录外');
+  assert.doesNotMatch(JSON.stringify(snapshots), /private/);
+  const usage = { inputTokens:100, outputTokens:5, cacheReadTokens:20, contextTokens:120, costUsd:0.01 };
+  observe({ type:'agent:usage', usage });
+  observe({ type:'agent:usage', usage });
+  observe({ type:'result', usage });
+  assert.deepEqual(snapshots.at(-1).usage, { inputTokens:200, outputTokens:10, cacheReadTokens:40, costUsd:0.02 });
+  for (let i = 0; i < 45; i++) observe({type:'agent:tool_start', toolUseId:i, toolName:'read', input:{path:'src/' + i}});
+  assert.equal(snapshots.at(-1).events.length, 40);
+  assert.equal(snapshots.at(-1).events[0].file, 'src/5');
+});
+
+test('regional provider rejection is actionable without masking unrelated errors', () => {
+  const error = JSON.stringify({error: {status: 400, message: 'User location is not supported for the API use.'}});
+  assert.match(taskFailureMessage(error), /^当前地区.*Pi.*重试。$/);
+  assert.equal(taskFailureMessage('400: invalid input'), '400: invalid input');
+});
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const makePlan = () => ({ tasks: [

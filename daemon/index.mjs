@@ -191,8 +191,13 @@ export async function startDaemon(options = {}) {
   // 重启即恢复：把上一进程遗留的 queued/running run 收敛为 failed，
   // 否则僵尸 run 会钉死 SSE 订阅并让空闲退出永不触发。
   let orphanRecovery = null;
-  if (options.recoverOrphans !== false && typeof store.recoverOrphanedRuns === 'function') {
-    orphanRecovery = store.recoverOrphanedRuns();
+  try {
+    if (options.recoverOrphans !== false && typeof store.recoverOrphanedRuns === 'function') {
+      orphanRecovery = store.recoverOrphanedRuns();
+    }
+  } catch (err) {
+    if (ownsStore) store.close();
+    throw err;
   }
 
   const provider = options.provider || createPiCliProvider();

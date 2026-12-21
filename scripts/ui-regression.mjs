@@ -2695,20 +2695,72 @@ async function testTasksTab() {
   const send = (runId, seq, type, extra) => rpc.call('queue-event', { event: { stage:'implement', taskQueue:true, runId, seq, type, ...extra } });
   const queue = { runId: job.runId, workspace: { branch: 'mailuo/plan-test' },
     tasks: ['running','queued','queued','queued','running'].map((status,i) => ({taskId:'T'+(i+1),status})) };
+  const startedAt = Date.now() - 9000;
+  Object.assign(queue.tasks[0], {runId:'child-1', startedAt, attempt:1});
+  Object.assign(queue.tasks[4], {runId:'child-5', startedAt, attempt:2,
+    history:[{attempt:1,status:'failed',runId:'old-5',startedAt:startedAt-8000,finishedAt:startedAt-1000,error:'上次执行中断'}]});
   await send(job.runId, 2, 'plan:progress', { queue });
   await waitFor(() => evalJs("document.querySelectorAll('.im-status.running').length === 2"), 'two tasks running');
+  const activity = {events:[{action:'读取',file:'backend/sql/schema.sql',at:startedAt,end:startedAt+1100},
+    {action:'写入',file:'backend/sql/V2__add_dept.sql',at:startedAt+2000}],
+    reports:1,priced:1,usage:{inputTokens:1120,outputTokens:113,costUsd:0.0024}};
+  await send(job.runId, 3, 'plan:activity', {taskId:'T1',childId:'child-1',activity});
+  await waitFor(async () => (await readText('metrics-T1')).includes('1,233'), 'usage for active attempt');
+  assert((await readText('metrics-T5')).includes('费用未上报'), 'other task keeps missing usage');
+  await click(byId('log-T1') + ' summary');
+  await click(byId('log-T5') + ' summary');
+  assert((await readText('log-T5')).includes('上次执行中断'), 'retry history visible');
+  assert((await readText('log-T1')).includes('schema.sql'), 'tool event visible');
+  await shot('18-implement-live');
+  activity.events[1].end = Date.now();
+  Object.assign(queue.tasks[0], {activity, finishedAt:Date.now()});
+  queue.tasks[0].result = { status:'done', review:{ files:[
+    {key:'backend/sql/schema.sql',name:'backend/sql/schema.sql',kind:'modified'},
+  ] } };
+  Object.assign(queue.tasks[1], {runId:'child-2',result:{status:'partial',worktreePath:'test-worktree',review:{ files:[
+    {key:'src/DeptService.java',name:'src/DeptService.java',kind:'modified'},
+    {key:'notes.html',name:'notes.html',kind:'added',outside:true},
+  ] }}});
   await click(byId('cancel-T5'));
   const stop = await latest('run:cancel');
   assert(stop.runId === job.runId && stop.taskId === 'T5', 'cancel targets one child', stop);
   queue.tasks.forEach((t,i) => t.status = ['done','partial','blocked','blocked','canceled'][i]);
-  await send(job.runId, 3, 'run:completed', { data: { queue, summary:'已完成 1 / 5 项任务', results:[], nextSteps:['检查部门接口'] } });
+  await send(job.runId, 4, 'run:completed', { data: { queue, summary:'已完成 1 / 5 项任务', results:[], nextSteps:['检查部门接口'] } });
   await waitVisible('retry-T2');
+  await click(byId('recover-T2'));
+  assert(await evalJs("document.querySelector('.im-recovery').innerText.includes('验证并采纳')"),'manual recovery actions');
+  await evalJs("document.querySelector('.im-recovery').scrollIntoView({block:'center'})");
+  await shot('18-recovery');
+  await click(byId('recover-T2'));
+  await click(byId('im-files-T2'));
+  await waitVisible('review-T2-1');
+  assert(!await visible('review-T1-0'),'shortcut limits files to selected task');
+  await fill('im-search','schema.sql');
+  await waitVisible('review-T1-0');
+  assert(!await visible('review-T2-1'),'filter by path');
+  await fill('im-search','');
+  await waitVisible('review-T2-1');
+  await shot('18-review-files');
+  await click(byId('review-T2-1'));
+  await waitVisible('task-diff');
+  await waitFor(() => evalJs("document.querySelector('.review .patch')?.textContent.includes('<script>review</script>')"), 'source displayed as text');
+  assert(await evalJs("!!document.querySelector('.review .warning') && !document.querySelector('.review script')"), 'scope warning and no rendered HTML');
+  assert(!await visible('review-start'), 'outside files cannot be sent for review');
+  await click(byId('diff-file-0'));
+  await click('.review .tk-switch button', { text:'左右对比' });
+  await waitFor(() => evalJs("document.querySelectorAll('.review .paired .add').length === 5"), 'paired lines');
+  await click(byId('diff-inline'));
+  assert(await evalJs("!document.querySelector('.review .paired') && document.querySelectorAll('.review .del').length === 1"), 'inline diff');
+  await key('Escape');
+  await waitFor(async () => !await visible('task-diff'), 'escape closes review');
   assert(await evalJs("document.querySelector('.im-meter').value === 1 && document.querySelectorAll('.im-status.blocked').length === 2"), 'progress and blocked tasks');
+  await click(byId('im-tab-work'));
   await click(byId('retry-T2'));
   await waitVisible('implement-cancel-btn');
   const retry = await latest('run:start');
   assert(retry.resumeRunId === job.runId && retry.retryTaskId === 'T2' && retry.runId !== job.runId, 'retry resumes plan', retry);
   queue.runId = retry.runId;
+  delete queue.tasks[1].result;
   for (const task of queue.tasks.slice(0,4)) task.status = 'done';
   await send(retry.runId, 2, 'run:completed', { data: { queue, summary:'已完成 4 / 5 项任务', results:[], nextSteps:[] } });
   await waitVisible('retry-T5');
@@ -2716,10 +2768,123 @@ async function testTasksTab() {
   await reloadRenderer();
   await waitVisible('retry-T5');
   assert(await evalJs("document.querySelector('.im-meter').value === 4"), 'progress restored');
+  assert((await readText('metrics-T1')).includes('$0.0024'), 'reported costs survive reload');
   await shot('18-implement-results');
+  await click(byId('im-tab-verify'));
+  await waitVisible('verify-one-build');
+  await click(byId('verify-run'));
+  await waitVisible('verify-stop');
+  await click(byId('verify-stop'));
+  await waitFor(async ()=>(await readText('verify-status-build')).includes('已取消'),'cancel verification');
+  await click(byId('verify-run'));
+  await click(byId('im-tab-work'));
+  assert(await evalJs("document.querySelector('[data-testid=implement-start-btn]').disabled"),'block restart during checks');
+  await click(byId('im-tab-verify'));
+  await waitVisible('verify-analyze');
+  await click(byId('verify-analyze'));
+  await waitVisible('verify-advice');
+  await evalJs("document.querySelector('.verify').scrollIntoView({block:'start'})");
+  await sleep(320);
+  await shot('18-verify-overview');
+  await click(byId('verify-criteria'));
+  await click('.verify input:not(:disabled)');
+  await waitPersisted(d=>d.sessions[0].stages.implement.data.queue.verification?.accepted.length===1,'save acceptance');
+  await shot('18-verify-center');
+  await reloadRenderer();
+  await waitVisible('im-tab-verify');
+  await click(byId('im-tab-verify'));
+  await waitVisible('verify-advice');
+  assert((await readText('verify-status-build')).includes('通过'),'restored build');
+  assert(await evalJs("!!document.querySelector('.verify input:checked')"),'restored acceptance');
+  await click(byId('im-tab-delivery'));
+  await waitVisible('delivery-blocked');
+  assert(await evalJs("document.querySelector('[data-testid=delivery-merge]').disabled"),'incomplete queue cannot merge');
+  await click(byId('delivery-file-0'));
+  await waitVisible('delivery-patch');
+  assert((await readText('delivery-patch')).includes('dept_id'),'merged diff');
+  await click(byId('delivery-ai'));
+  await waitFor(()=>evalJs("document.querySelector('#delivery-message').value.includes('新增部门表')"),'commit message');
+  await evalJs("document.querySelector('.delivery').scrollIntoView({block:'start'})");
+  await sleep(320);
+  await shot('18-delivery');
+  await click(byId('im-tab-review'));
+  await click(byId('review-T1-0'));
+  await click('.review .tk-switch button', { text:'左右对比' });
+  await waitFor(() => evalJs("!!document.querySelector('.review .paired .del')"), 'reopen review after reload');
+  await shot('18-task-diff');
+  await click(byId('review-start'));
+  await waitVisible('review-cancel');
+  await click(byId('review-cancel'));
+  await sleep(650);
+  assert(!await visible('review-report'), 'ignore late result after cancel');
+  await click(byId('review-start'));
+  await waitVisible('review-report');
+  await click(byId('review-locate'));
+  assert(await evalJs("document.querySelector('.review .marked code')?.textContent.includes('dept_id')"), 'anchor new line');
+  await shot('18-ai-review');
+  await click(byId('fix-start'));
+  await waitVisible('fix-apply');
+  assert((await readText('fix-panel')).includes('DEFAULT NULL'), 'preview replacement');
+  await shot('18-fix-preview');
+  await click(byId('fix-discard'));
+  await click(byId('fix-start'));
+  await waitVisible('fix-apply');
+  await click(byId('fix-apply'));
+  await waitVisible('fix-undo');
+  await click(byId('diff-close'));
+  await reloadRenderer();
+  await waitVisible('im-tab-review');
+  await click(byId('im-tab-review'));
+  await waitVisible('review-T1-0');
+  await click(byId('review-T1-0'));
+  await waitVisible('fix-undo');
+  await click(byId('fix-undo'));
+  await waitVisible('review-ignore');
+  await click(byId('review-ignore'));
+  await waitVisible('review-ignored');
+  await click(byId('diff-close'));
+  await reloadRenderer();
+  await waitVisible('im-tab-review');
+  await click(byId('im-tab-review'));
+  await waitVisible('review-T1-0');
+  await click(byId('review-T1-0'));
+  await waitVisible('review-ignored');
+  await click(byId('review-ignored'));
+  await click(byId('review-ignore'));
+  await click(byId('review-locate'));
+  const { bounds } = await getState();
+  try {
+    await rpc.call('resize-window', {width:1000, height:720});
+    await evalJs("document.documentElement.dataset.theme = 'dark'");
+    await click(byId('diff-inline'));
+    assert(await evalJs("document.querySelector('.review .marked code')?.textContent.includes('dept_id')"), 'inline anchor');
+    assert(await evalJs("['.review','.review .tools','.review .patch'].every(s => {const el=document.querySelector(s); return el.scrollWidth <= el.clientWidth+1})"), 'diff fits narrow window');
+    await shot('18-task-diff-dark');
+  } finally {
+    await evalJs("document.documentElement.dataset.theme = 'light'");
+    await rpc.call('resize-window', {width:bounds.width,height:bounds.height});
+  }
+  await click(byId('diff-close'));
+  const tabBounds = (await getState()).bounds;
+  try {
+    await rpc.call('resize-window', {width:1000, height:720});
+    await evalJs("document.documentElement.dataset.theme = 'dark'");
+    await click(byId('im-tab-work'));
+    await key('Right');
+    assert(await evalJs("document.querySelector('[data-testid=im-tab-review]').getAttribute('aria-selected') === 'true'"), 'keyboard moves to review');
+    assert(await evalJs("['.tab-implement','#im-view-review'].every(s=>{const el=document.querySelector(s);return el.scrollWidth<=el.clientWidth+1})"), 'tabs and review fit narrow window');
+    await shot('18-tabs-dark-narrow');
+    await key('End');
+    assert(await evalJs("document.querySelector('[data-testid=im-tab-delivery]').getAttribute('aria-selected') === 'true'"), 'keyboard reaches delivery');
+    await key('Home');
+    assert(await evalJs("document.querySelector('[data-testid=im-tab-work]').getAttribute('aria-selected') === 'true'"), 'keyboard returns to work');
+  } finally {
+    await evalJs("document.documentElement.dataset.theme = 'light'");
+    await rpc.call('resize-window', {width:tabBounds.width,height:tabBounds.height});
+  }
 }
 
-async function testWideBoard() {
+function departmentSession() {
   const session = makeSession(1, '部门管理与用户归属', { stage: 'tasks', guide: LEGACY_GUIDE });
   session.stages.dbDesign = { confirmed: true, data: dbFixtureContract() };
   const titles = ['数据库脚本：新增 sys_department 表与 sys_user.dept_id',
@@ -2733,6 +2898,30 @@ async function testWideBoard() {
     apiIds: i === 1 ? ['dept_tree', 'dept_update', 'dept_create', 'dept_detail', 'dept_options'] : [],
     accept: ['覆盖正常操作与异常场景', '现有用户功能通过回归测试']
   })) } };
+  return session;
+}
+
+async function testImplementRestore() {
+  const session = departmentSession();
+  session.stage = 'implement';
+  session.stages.tasks.confirmed = true;
+  const tasks = session.stages.tasks.data.tasks.map(({id:taskId}, i) => ({
+    taskId, status:i===3 ? 'partial' : i===6 ? 'blocked' : 'done',
+  }));
+  session.stages.implement = {data:{pending:false,results:[],queue:{
+    runId:'historical', workspace:{branch:'mailuo/plan-historical'}, tasks,
+  }}};
+  await resetScenario([session]);
+  for (const reload of [false,true]) {
+    if (reload) await reloadRenderer();
+    await waitVisible('retry-T4');
+    assert(await evalJs("document.querySelectorAll('.im-task-card').length===7 && document.querySelectorAll('.im-tabs button').length===4 && document.querySelector('.im-meter').value===5 && document.querySelectorAll('.im-status.blocked').length===1"), 'seven-task implementation renders on startup and reload');
+  }
+  await shot('20-implement-restore');
+}
+
+async function testWideBoard() {
+  const session = departmentSession();
   await resetScenario([session]);
   await waitVisible('wave-next');
   const { bounds } = await getState();
@@ -2804,6 +2993,7 @@ const tests = [
   ['17-db-design-tab', testDbDesignTab],
   ['18-tasks-tab', testTasksTab],
   ['19-wide-board', testWideBoard],
+  ['20-implement-restore', testImplementRestore],
 ];
 
 async function main() {

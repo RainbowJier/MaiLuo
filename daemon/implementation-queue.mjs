@@ -6,8 +6,18 @@ import { hashArtifact } from '../shared/artifact-dag.mjs';
 import { buildStagePrompt } from '../electron/main/analyzer.mjs';
 import { createTaskRunnerPool } from './task-runner.mjs';
 import { createTaskScheduler } from './task-scheduler.mjs';
+import { createTaskMonitor } from './task-monitor.mjs';
+import { priorPlan, recoverFiles, verifyRecovery } from './task-recovery.mjs';
+import { snapshotTask } from './task-diff.mjs';
 
 const exec = promisify(execFile);
+export function taskFailureMessage(error) {
+  const raw = String(error || '任务执行失败');
+  return /user location is not supported for the API use/i.test(raw)
+    ? '当前地区不支持此模型服务，请在 Pi 中选择可用的模型后重试。'
+    : raw;
+}
+
 async function git(cwd, ...args) {
   const { stdout } = await exec('git', ['--literal-pathspecs', ...args], {
     cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
@@ -26,14 +36,12 @@ function cleanFile(file) {
 
 // A child sees the latest integrated tree at dispatch time. Serialize publication
 // only, so siblings never overwrite one another's index or working files.
-async function publish(workspace, child, task, beginPublish) {
-  const cwd = child.worktreePath;
+async function publish(workspace, child, task, beginPublish, review) {
   const target = workspace.worktreePath;
   const files = new Set(task.files.map(cleanFile));
   if (!child.audit?.ok) throw new Error('修改超出负责文件范围 ' + child.audit?.unauthorizedFiles.join('、'));
-  await git(cwd, 'add', '-A');
-  const tree = await git(cwd, 'write-tree');
-  const changed = (await git(cwd, 'diff', '--name-only', '-z', '--no-renames', child.baseCommit, tree)).split('\0').filter(Boolean);
+  const tree = review.tree;
+  const changed = review.files.map(file => file.key);
   for (const file of changed) {
     if (!files.has(file)) throw new Error('未授权文件 ' + file);
   }
@@ -74,11 +82,32 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
     };
     const signature = hashArtifact({ requirementId, cwd: path.resolve(cwd), plan, context });
     const retry = params.retryTaskId || '';
+    const recovery = params.recovery;
+    if (recovery && (!retry || !params.resumeRunId)) throw new Error('恢复需要指定历史任务');
+    const priorSignature = recovery ? hashArtifact({requirementId,cwd:path.resolve(cwd),
+      plan:priorPlan(plan,retry,recovery),context}) : signature;
     let previous = null;
     if (params.resumeRunId) {
+      const previousStatus = previousRun?.status ?? store?.getRun?.(params.resumeRunId)?.status;
+      if (!['completed', 'failed', 'canceled'].includes(previousStatus)) {
+        throw new Error('历史队列仍在运行或记录不可用，无法重试');
+      }
       const events = store?.getRunEvents?.(params.resumeRunId) || [];
-      previous = previousRun?.result?.queue || events.findLast(e => e.type === 'plan:progress')?.payload?.queue;
-      if (!previous || previous.signature !== signature) throw new Error('历史队列不可用或蓝图已变更，请重新运行');
+      const last = events.findLastIndex(e => e.type === 'plan:progress');
+      previous = previousRun?.result?.queue || events[last]?.payload?.queue;
+      if (!previous || previous.signature !== priorSignature) throw new Error('历史队列不可用或蓝图已变更，请重新运行');
+      // SQLite closes orphaned parent runs on restart. Their last task snapshot
+      // can still say running, but no worker owns those attempts anymore.
+      const latest = new Map();
+      for (const event of events.slice(last + 1)) {
+        if (event.type === 'plan:activity') latest.set(event.payload.childId, event.payload.activity);
+      }
+      previous = {
+        ...previous,
+        tasks: previous.tasks.map(t => t.status === 'running'
+          ? { ...t, activity: latest.get(t.runId) || t.activity, status: 'canceled', error: '上次执行中断，等待重试' }
+          : t),
+      };
       if (retry && !previous.tasks.some(t => t.taskId === retry && ['canceled', 'failed', 'partial'].includes(t.status))) {
         throw new Error('当前任务无需重试');
       }
@@ -88,7 +117,7 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
       const prefix = await git(cwd, 'rev-parse', '--show-prefix');
       // Project roots can be subdirectories of a monorepo. Keep Pi in the
       // corresponding subdirectory but audit every change from the Git root.
-      const scopedProvider = {
+      const scopedProvider = (report,taskId,files) => ({
         id: provider.id,
         async *execute(spec, abort) {
           const root = await realpath(spec.cwd);
@@ -96,26 +125,50 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
           if (path.relative(root, project).startsWith('..') || path.isAbsolute(path.relative(root, project))) {
             throw new Error('项目子目录超出独立工作目录');
           }
-          yield* provider.execute({ ...spec, cwd: project }, abort);
+          const observe = createTaskMonitor(project, report);
+          const recovering = recovery && taskId===retry;
+          if (recovering) {
+            const record = previous.tasks.find(t=>t.taskId===retry);
+            const snapshot = await recoverFiles({record,repoRoot,root,files});
+            if (recovery.mode==='adopt') {
+              const check = await verifyRecovery(project,context,recovery.check,abort,cwd);
+              const ok = check.status==='passed';
+              const summary = check.log.match(/Tests run: [^\r\n]+/g)?.at(-1);
+              const detail = ok ? summary || '命令执行成功' : check.log.slice(-1600);
+              const notes = '接续 '+snapshot.files.length+' 个文件，'+check.command+' · '+check.status+'\n'+detail;
+              yield {type:'result',structuredOutput:{results:[{taskId,status:ok?'done':'partial',notes}]}};
+              return;
+            }
+            spec = {...spec,userPrompt:spec.userPrompt+'\n已恢复上一轮改动。上次失败摘要和用户补充：'+
+              JSON.stringify({reason:String(record.error||'').slice(-2000),notes:recovery.notes})};
+          }
+          for await (const event of provider.execute({ ...spec, cwd: project }, abort)) {
+            if (event) observe(event);
+            yield event;
+          }
         },
-      };
+      });
       let workspace;
       let publication = Promise.resolve();
       let queue;
       const scheduler = createTaskScheduler({
         plan, concurrency: maxConcurrency, previous: previous?.tasks, retryTaskId: retry,
         onEvent(event) {
+          if (event.type === 'task:activity') {
+            emit({ type: 'plan:activity', taskId: event.taskId, childId: event.runId, activity: event.activity });
+            return;
+          }
           queue = { ...event.snapshot, signature, runId, workspace: { ...workspace } };
           emit({ type: 'plan:progress', queue, taskId: event.taskId });
         },
-        async execute(task, { runId: childId, signal: stop, beginPublish }) {
+        async execute(task, { runId: childId, signal: stop, beginPublish, report }) {
           const prompt = buildStagePrompt('implement', { ...context, requirementName: params.requirementName, tasks: { tasks: [task] } })
             + '\n本次只处理任务 ' + JSON.stringify(task.id)
             + '，前置改动已在当前工作目录。只使用当前工作目录的相对路径，禁止更改其他任务或创建 Git 提交。'
             + '仅返回一条与本次任务编号匹配的 results。无法执行的验证写入 nextSteps，不得声称通过。';
           const jobFiles = task.files.map(f => prefix + cleanFile(f));
           const job = workers.submit({
-            provider: scopedProvider, runId: childId, requirementId: childId, stage: 'implement',
+            provider: scopedProvider(report,task.id,jobFiles), runId: childId, requirementId: childId, stage: 'implement',
             repoRoot, baseRef: workspace.head, allowedFiles: jobFiles,
             slug: task.id, userPrompt: prompt, session: { mode: 'ephemeral' },
             toolPolicy: { mode: task.files.length ? 'scoped-write' : 'read-only' }, timeoutMs: 3600000, maxRepairs: 0,
@@ -133,13 +186,22 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
           const child = await job.done;
           stop.removeEventListener('abort', abort);
           const location = { worktreePath: child.worktree?.worktreePath, branch: child.worktree?.branch };
-          if (child.status !== 'completed') return { ...location, status: 'failed', notes: child.error };
+          if (!child.worktree || stop.aborted) return { ...location, status: 'failed', notes: taskFailureMessage(child.error) };
+          const review = await snapshotTask(child.worktree, jobFiles, prefix);
+          location.review = review;
+          location.filesChanged = review.files.map(f => f.name);
+          if (child.status !== 'completed' && retry===task.id && recovery && !review.files.length) {
+            // Keep the editable source reachable when restoration failed before copying any file.
+            const original = previous.tasks.find(t=>t.taskId===retry);
+            return {...original.result,status:'failed',notes:taskFailureMessage(child.error),recoverySource:original.result.recoverySource || original.runId};
+          }
+          if (child.status !== 'completed') return { ...location, status: 'failed', notes: taskFailureMessage(child.error) };
           const item = child.result.results[0];
-          const result = { ...item, ...location, nextSteps: child.result.nextSteps, filesChanged: child.worktree.audit.changedFiles };
+          const result = { ...item, ...location, nextSteps: child.result.nextSteps };
           if (item.status === 'done') {
             const saving = publication.then(() => {
               stop.throwIfAborted();
-              return publish(workspace, child.worktree, { ...task, files: jobFiles }, beginPublish);
+              return publish(workspace, child.worktree, { ...task, files: jobFiles }, beginPublish, review);
             });
             publication = saving.catch(() => {});
             try { result.filesChanged = (await saving).map(file => file.slice(prefix.length)); }

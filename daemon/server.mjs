@@ -675,13 +675,15 @@ export function createDaemonServer({
         const evt = p.event && typeof p.event === 'object' ? p.event : p;
         return publishRunEvent(runId, evt, { persist: p.persist !== false });
       }
+      case 'run.plan.recover':
       case 'run.plan':
       case 'run.start': {
         const r = requireRunner();
         const fn = r.startRun || r.start;
         if (typeof fn !== 'function') throw makeRpcError(-32601, 'runner.startRun is not implemented');
         const job = sanitizeRpcRunParams(p);
-        if (method === 'run.plan') {
+        if (method === 'run.plan.recover' && !job.recovery) throw makeRpcError(-32602, '缺少恢复参数');
+        if (method === 'run.plan' || method === 'run.plan.recover') {
           job.stage = 'implement';
           job.taskQueue = true;
         }
@@ -902,6 +904,7 @@ export function createDaemonServer({
           ok: true,
           pid: process.pid,
           version,
+          taskRecovery: true,
           activeRuns: getActiveRunCount(),
         }, corsHeaders);
         return;

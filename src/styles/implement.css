@@ -59,6 +59,18 @@
 .tab-implement .im-error { color: var(--red); overflow-wrap: anywhere; }
 .im-task-card summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; }
 .im-task-card details > :not(summary) { margin-top: 6px; }
+.im-monitor { display: grid; gap: 8px; min-width: 0; padding: 10px 0; border-block: 1px solid var(--border-soft); font-size: 12px; }
+.im-metrics, .im-current { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.im-metrics b { font-weight: 600; color: var(--text-primary); }
+.im-current { font-size: 11.5px; }
+.im-current.live { color: var(--blue); }
+.im-current code { flex: 1 1 120px; min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.im-monitor summary:hover { color: var(--accent-dark); }
+.im-timeline { list-style: none; max-height: 220px; overflow-y: auto; padding: 0; }
+.im-timeline li { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 12px; padding-block: 5px; line-height: 1.5; overflow-wrap: anywhere; }
+.im-timeline time { font: 11px/1.6 Consolas, monospace; color: var(--text-secondary); }
+.im-history { padding: 9px 11px; background: var(--bg-card-2); border-radius: 8px; }
+.im-history p { margin-top: 4px; }
 .im-task-card > button { align-self: flex-start; margin-top: auto; }
 .im-task-card[data-status="running"] { box-shadow: 0 0 0 2px var(--blue-soft); border-color: var(--blue); }
 .im-status.canceled { background: var(--bg-hover); color: var(--text-secondary); }

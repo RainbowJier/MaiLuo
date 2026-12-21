@@ -1144,6 +1144,59 @@ test('queue owns its run across session switches, ignores stale events and canno
   assert.equal(a.stages.implement.data, null);
 });
 
+test('manual recovery rolls back rejected scope extension and keeps accepted task history', async ()=>{
+  const s=fillGuide(fresh());
+  s.stages.dbDesign={confirmed:true,data:structuredClone(DB)};
+  s.stages.tasks={confirmed:true,data:{tasks:[{id:'A',title:'修复',files:['test.js'],deps:[]}]}};
+  s.stages.implement={data:{queue:{runId:'old',tasks:[{taskId:'A',status:'partial'}]}}};
+  api.supportsTaskRecovery=true;
+  const opts={retryTaskId:'A',recovery:{mode:'adopt',check:'test',notes:'',extraFiles:['base.js']}};
+  try {
+    runStartReply=async()=>({ok:false,error:'rejected'});
+    assert.equal(await runStage('implement',opts),false);
+    assert.deepEqual(s.stages.tasks.data.tasks[0].files,['test.js']);
+    runStartReply=async p=>({ok:true,runId:p.runId});
+    assert.equal(await runStage('implement',opts),true);
+    assert.deepEqual(last('runStart').stages.tasks.data.tasks[0].files,['test.js','base.js']);
+    assert.deepEqual(s.stages.tasks.history[0].data.tasks[0].files,['test.js']);
+  } finally {delete api.supportsTaskRecovery;}
+});
+
+test('reloading an interrupted implementation retains done tasks and retries only the interrupted task', async () => {
+  const s = fillGuide(fresh());
+  s.stages.dbDesign = { confirmed: true, data: structuredClone(DB) };
+  s.stages.tasks = { confirmed: true, data: { tasks: [
+    {id:'A',title:'迁移',files:['schema.sql']}, {id:'B',title:'查询',files:['query.js'],deps:['A']},
+  ] } };
+  s.stage = 'implement';
+  const runId = 'lost-plan';
+  const queue = { runId, active: 1, tasks: [{taskId:'A',status:'done'}, {taskId:'B',status:'running'}] };
+  s.stages.implement.data = { pending: true, executionId: runId, lastSeq: 4, queue };
+  const load = api.loadSessions;
+  api.loadSessions = async () => JSON.parse(json({sessions:[s], activeId:s.id}));
+  api.runEvents = async p => {
+    assert.deepEqual(p, {runId, sinceSeq:4});
+    return [{seq:5, type:'run:failed', payload:{code:'DAEMON_RESTARTED'}}];
+  };
+  try {
+    await initApp();
+    await sleep(0);
+    const data = activeSession().stages.implement.data;
+    assert.equal(data.pending, false);
+    assert.match(data.error, /重启/);
+    assert.equal(data.queue.active, 0);
+    assert.deepEqual(data.queue.tasks.map(t => t.status), ['done','canceled']);
+    assert.equal(count('runStart'), 0);
+    runStartReply = async p => ({ok:true,runId:p.runId});
+    assert.equal(await runStage('implement', {retryTaskId:'B'}), true);
+    assert.equal(last('runStart').resumeRunId, runId);
+    assert.equal(last('runStart').retryTaskId, 'B');
+  } finally {
+    api.loadSessions = load;
+    delete api.runEvents;
+  }
+});
+
 test('confirming the table design advances to the tasks tab without auto-starting generation', async () => {
   const s = fresh();
   s.stage = 'dbDesign';

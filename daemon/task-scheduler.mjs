@@ -19,14 +19,28 @@ export function createTaskScheduler({ plan, execute, previous = [], retryTaskId 
   const tasks = parsed.data.tasks;
   const states = new Map(tasks.map(task => [task.id, {
     taskId: task.id, status: 'queued', attempt: 0, runId: null,
-    result: null, error: '', startedAt: null, finishedAt: null,
+    result: null, error: '', startedAt: null, finishedAt: null, history: [],
   }]));
   for (const saved of previous) {
     const target = states.get(saved.taskId);
     if (!target) throw new Error('任务计划已变更');
     target.attempt = saved.attempt;
+    target.history = structuredClone(saved.history || []);
     if (saved.status === 'done' || (retryTaskId && retryTaskId !== saved.taskId &&
-        ['failed', 'partial', 'canceled'].includes(saved.status))) Object.assign(target, structuredClone(saved));
+        ['failed', 'partial', 'canceled'].includes(saved.status))) {
+      Object.assign(target, structuredClone(saved));
+    } else {
+      archiveAttempt(target, saved);
+    }
+  }
+  function archiveAttempt(target, saved) {
+    if (!saved.runId) return;
+    const { runId, attempt, status, startedAt, finishedAt, error, activity } = saved;
+    target.history = [...target.history, {
+      runId, attempt, status, startedAt, finishedAt,
+      error: String(error || '').slice(0, 300), usage: activity?.usage,
+      reports: activity?.reports, priced: activity?.priced,
+    }].slice(-10);
   }
   // Once a verified patch starts publishing, finish it before acknowledging cancellation.
   const publishing = new Set();
@@ -87,6 +101,13 @@ export function createTaskScheduler({ plan, execute, previous = [], retryTaskId 
       controller.signal.throwIfAborted();
       return execute(structuredClone(task), {
         runId, attempt: state.attempt, signal: controller.signal,
+        report(activity) {
+          if (controller.signal.aborted || controllers.get(task.id) !== controller) return;
+          state.activity = activity;
+          try {
+            onEvent({ type: 'task:activity', sequence: ++sequence, taskId: task.id, runId, activity });
+          } catch { /* Observers must not affect the executor. */ }
+        },
         beginPublish() {
           controller.signal.throwIfAborted();
           publishing.add(task.id);
@@ -171,6 +192,10 @@ export function createTaskScheduler({ plan, execute, previous = [], retryTaskId 
   function retry(taskId) {
     const state = states.get(String(taskId));
     if (!state || !['failed', 'partial', 'canceled'].includes(state.status) || controllers.size || canceled) return false;
+    archiveAttempt(state, state);
+    state.activity = null;
+    state.runId = null;
+    state.startedAt = null;
     state.status = 'queued';
     state.error = '';
     state.result = null;

@@ -2,7 +2,7 @@
 
 由本机 Pi CLI 驱动的需求设计与研发工作台（Electron + Vue 3 + 本地 Daemon 架构）。
 
-## 当前能力（v1.30）
+## 当前能力（v1.3.0）
 
 当前界面开放两个阶段（`ENABLED_STAGES = ['discuss', 'dbDesign']`）：
 
@@ -23,7 +23,7 @@
   - 零外部图表库依赖的统一交互式 SVG 图画布（`UnifiedGraphCanvas.vue` + `graph-layout.js`）
   - 内置面向 `vue-spring-demo` 的自动化黄金评测集（`evals/`）
 
-> 多阶段引擎（`bizFlow` / `apiFlow` / `tasks` / `implement`）保留在契约层与数据模型中，当前 UI 聚焦需求讨论与数据库表设计两个阶段。v1.30 需求规格与静态演示稿见 `release/v1.30/`（历史版本见 `release/v1.0/` ~ `release/v1.2/`）。
+> 多阶段引擎（`bizFlow` / `apiFlow` / `tasks` / `implement`）保留在契约层与数据模型中，当前 UI 聚焦需求讨论与数据库表设计两个阶段。v1.3.0 需求规格与静态演示稿见 `release/v1.3.0/`（历史版本见 `release/v1.0/` ~ `release/v1.2/`）。
 
 ## 快速开始
 
@@ -59,7 +59,7 @@ npm run rebuild:pty  # 如需重编译 node-pty 原生模块（适配 Electron 3
 ## 测试与评测
 
 ```bash
-npm test             # 单元测试（含 v1.30 讨论与迁移）
+npm test             # 单元测试（含 v1.3.0 讨论与迁移）
 npm run smoke        # 六阶段提示词与契约冒烟检查（无真实模型调用）
 npm run eval         # 离线黄金评测集（库表 F1 / 零物理外键 / 历史草稿去重与否决遵守）
 npm run test:ui      # 隔离 Electron UI 回归测试（Mock 终端，不触碰真实 userData）
@@ -94,7 +94,7 @@ src/
     db/              DbDesignPanel / DbErGraph / DbTableList / DbTableDetail / DbDdlPanel
 evals/               自动化评测执行器（runner.mjs）与 vue-spring-demo 黄金评测集
 scripts/             启动包装、单元测试、契约冒烟、UI 回归与夹具
-release/             各版本需求规格与静态演示稿（当前为 release/v1.30/）
+release/             各版本需求规格与静态演示稿（当前为 release/v1.3.0/）
 ```
 
 ## 数据存放

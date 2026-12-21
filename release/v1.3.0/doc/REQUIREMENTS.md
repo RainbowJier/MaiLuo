@@ -1,8 +1,8 @@
-# MaiLuo（脉络）需求文档 · v1.30
+# MaiLuo（脉络）需求文档 · v1.3.0
 
-> 版本：v1.30（`package.json`: `1.3.0`）｜ 状态：已实现待归档 ｜ 范围：需求讨论重做为「自由讨论 + 版本化 Markdown 文档」双栏工作台；数据库表设计增强（8 项静态 Linter、撤销/重做、历史快照回滚、增量迁移 ALTER DDL 与 Flyway 命名、上游变更过期提醒）；底层升级为 Pi CLI + 本地 v2 SQLite/JSON-RPC/SSE Daemon + 实时运行进度条
+> 版本：v1.3.0（`package.json`: `1.3.0`）｜ 状态：已实现待归档 ｜ 范围：需求讨论重做为「自由讨论 + 版本化 Markdown 文档」双栏工作台；数据库表设计增强（8 项静态 Linter、撤销/重做、历史快照回滚、增量迁移 ALTER DDL 与 Flyway 命名、上游变更过期提醒）；底层升级为 Pi CLI + 本地 v2 SQLite/JSON-RPC/SSE Daemon + 实时运行进度条
 >
-> 配套静态设计稿：`release/v1.30/ui/ui-demo.html`（+ `ui-demo.css` / `ui-demo.js`，纯前端，可直接双击在浏览器打开）
+> 配套静态设计稿：`release/v1.3.0/ui/ui-demo.html`（+ `ui-demo.css` / `ui-demo.js`，纯前端，可直接双击在浏览器打开）
 >
 > 历史版本规格与演示稿：`release/v1.0/`、`release/v1.1/`、`release/v1.2/`
 
@@ -15,11 +15,11 @@ v1.2 完成了第二个开放阶段「数据库表设计（`dbDesign`）」并�
 3. **运行过程可观测性与多任务并发不足**：长耗时分析缺少结构化的阶段状态与工具调用进度反馈，难以判断当前处于分析、契约校验还是自动修正阶段；Electron 渲染进程也需要更严格的沙箱隔离、CSP 与诊断日志能力。
 4. **CLI 与持久化架构升级需求**：从旧 CLI 切换至本机 **Pi CLI（`@earendil-works/pi-coding-agent`）**，并引入独立的本地 v2 Daemon（`node:sqlite` WAL + JSON-RPC 2.0 / SSE + 只读工具白名单 + Layer-3 契约校验/修复循环），为后续阶段与自动化评测打下稳定底座。
 
-v1.30 在保持开放阶段聚焦 **`ENABLED_STAGES = ['discuss', 'dbDesign']`** 的前提下，完成上述产品交互升级与底层工程底座重构。
+v1.3.0 在保持开放阶段聚焦 **`ENABLED_STAGES = ['discuss', 'dbDesign']`** 的前提下，完成上述产品交互升级与底层工程底座重构。
 
 ## 2. 目标与非目标
 
-### 2.1 目标（v1.30 开放范围）
+### 2.1 目标（v1.3.0 开放范围）
 
 1. **需求讨论双栏工作台（`discuss` 重构）**：
    - 左栏为「自由讨论」：支持自然语言对话、从需求名称一键起草、场景推演、单张聚焦的「关键决策卡」（推荐项 / 备选项 / 自填方案 / 暂缓决定 / 排除本项）以及可切换的「决策记录」清单。
@@ -82,7 +82,7 @@ v1.30 在保持开放阶段聚焦 **`ENABLED_STAGES = ['discuss', 'dbDesign']`**
 - FR-8：**自动迁移**：加载旧版 `sessions.json` 时，若会话尚无新 `discussion` 内容但存在历史 `guide` / `draft` / `profile` / `notes` / `decisions` / `objections`，自动合成为初始 Markdown 文档与结构化决策记录；旧字段保持原样不删除。
 - FR-9：**旧会话门禁兼容**：历史已完成四步讨论的会话，在升级后仍保持数据库表设计 Tab 的可进入与可生成权限。
 
-### 4.3 数据库表设计（`dbDesign`）v1.30 增强
+### 4.3 数据库表设计（`dbDesign`）v1.3.0 增强
 
 - FR-10：**上游需求变更过期提醒（Artifact DAG）**：
   - 每次生成表设计时记录上游 `discuss` 的版本与内容哈希；当需求文档后续发生修改导致哈希变化时，表设计页顶部展示琥珀色过期提醒条（`.stale-banner`），提供「忽略并标记最新」与「按变更重新生成」两项操作。
@@ -227,7 +227,7 @@ v1.30 在保持开放阶段聚焦 **`ENABLED_STAGES = ['discuss', 'dbDesign']`**
 
 ## 8. 与 v1.2 差异对照
 
-| 维度 | v1.2 | v1.30 |
+| 维度 | v1.2 | v1.3.0 |
 | --- | --- | --- |
 | 需求讨论交互 | 四步需求草稿（目标 / 主流程 / 异常 / 非功能） | 双栏自由讨论 + 单张关键决策卡 + 版本化 Markdown 文档 + 划词讨论 + 历史还原 |
 | 表设计 DDL | 仅全量建表 DDL | 全量 DDL + 增量迁移 `ALTER TABLE` + Flyway 命名 + 显式写入 `.mailuo/` |

@@ -328,6 +328,56 @@ ipcMain.handle('run:list', async (_e, payload = {}) => {
   record('run:list', payload);
   return [];
 });
+ipcMain.handle('task:delivery',(_e,p)=>{
+  if (p.action==='diff') return {patch:'@@ -1 +1,2 @@\n id BIGINT,\n+dept_id BIGINT NULL'};
+  if (p.action==='describe') return {message:'feat: 新增部门表和用户部门关联'};
+  if (p.action==='merge') throw new Error('blocked merge');
+  return {summary:'部门管理与权限归属',target:'main',head:'12ab34cdef',branch:'mailuo/plan-test',token:'preview',
+    stats:{total:5,done:4,checks:2,passed:1,accepted:1,criteria:5,pending:0},
+    issues:['请确认任务蓝图并完成全部任务。','请在验证中心完成剩余人工验收。','请在验证中心运行并通过全部已识别的检查。'],
+    files:[{kind:'M',key:'backend/sql/schema.sql'},{kind:'A',key:'backend/src/DeptService.java'}],conflicts:[]};
+});
+ipcMain.handle('task:verify-cancel',()=>{});
+ipcMain.handle('task:verify',async (_e,p)=>{
+  if (p.action==='list') return {items:[
+    {id:'build',dir:'frontend',label:'前端构建',command:'npm run build'},
+    {id:'maven',dir:'backend',label:'后端测试',command:'mvn -B test'},
+  ]};
+  if (p.action==='analyze') return {analysis:'检查部门筛选条件，补充子部门的查询范围后重新运行测试。'};
+  await sleep(450);
+  return p.id==='build' ? {status:'passed',code:0,log:'Build complete',ms:2200}
+    : {status:'failed',code:1,log:'DepartmentTest.includesChildren: expected 3 users, got 1',ms:4320};
+});
+ipcMain.handle('task:fix', (_e,p) => ({fix:p.action === 'undo' ? null : mockFix}));
+const mockFix = {line:15,before:'  dept_id BIGINT NULL',after:'  dept_id BIGINT DEFAULT NULL',title:'明确未分配部门的默认值'};
+ipcMain.handle('task:review-cancel', (_e, id) => record('task:review-cancel', id));
+ipcMain.handle('task:review', async (_e, payload) => {
+  record('task:review', payload);
+  await sleep(550);
+  if (payload.fixIndex === 0) return {preview:mockFix,token:'preview'};
+  return { at: Date.now(), findings:[{
+    side:'new', line:15, kind:'check', title:'确认未分配部门的用户如何处理',
+    quote:'用户归属部门', docLine:3, reason:'dept_id 允许为空，当前差异未展示历史用户的归属规则。',
+    suggestion:'核对迁移脚本，验证未分配部门的用户仍可登录。', ignored:false,
+  }] };
+});
+ipcMain.handle('task:diff', async (_e, { fileIndex }) => {
+  if (fileIndex === 1) return { patch:'@@ -0,0 +1 @@\n+<script>review</script>\n' };
+  return { patch: [
+    '@@ -12,6 +12,10 @@ CREATE TABLE sys_user (',
+    '   id BIGINT PRIMARY KEY,',
+    '   username VARCHAR(64) NOT NULL,',
+    '-  nickname VARCHAR(64)',
+    '+  nickname VARCHAR(64),',
+    '+  dept_id BIGINT NULL',
+    ' );',
+    ' ',
+    '+CREATE INDEX idx_user_dept',
+    '+  ON sys_user (dept_id);',
+    '+',
+    ' -- Seed data', '',
+  ].join('\n') };
+});
 ipcMain.handle('run:events', async (_e, payload = {}) => {
   record('run:events', payload);
   return [];

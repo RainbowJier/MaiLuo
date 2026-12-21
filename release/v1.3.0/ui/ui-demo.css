@@ -1,5 +1,5 @@
 /* ============================================================
-   MaiLuo v1.30 · 自由讨论与需求文档 + 库表设计 v2 增强 —— 静态演示样式表
+   MaiLuo v1.3.0 · 自由讨论与需求文档 + 库表设计 v2 增强 —— 静态演示样式表
    纯前端，复用 src/styles/global.css / discussion.css / db-design.css 设计令牌
    ============================================================ */
 :root,
@@ -353,7 +353,7 @@ html[data-theme="dark"] .dc-send { color: #1A1917; }
 }
 .dc-confirmed { color: var(--green); font-weight: 600; }
 
-/* ============ Tab 2：数据库表设计（v1.30 增强） ============ */
+/* ============ Tab 2：数据库表设计（v1.3.0 增强） ============ */
 .tab-db { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 22px 26px; display: flex; flex-direction: column; gap: 12px; }
 .db-empty {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;

@@ -608,7 +608,11 @@ export function createDaemonBridge({
     }
 
     const liveVersion = probe.health.version || lock.version || '';
-    if (expectedVersion && liveVersion && liveVersion !== expectedVersion) {
+    // Development builds may share a version while the detached daemon still speaks the old protocol.
+    const outdatedQueue = expectedVersion === '1.4.1' && liveVersion === expectedVersion
+      && probe.health.taskRecovery !== true && probe.health.activeRuns === 0
+      && probe.health.pid === lock.pid && Number.isInteger(lock.pid) && lock.pid > 1 && lock.pid !== process.pid;
+    if (outdatedQueue || (expectedVersion && liveVersion && liveVersion !== expectedVersion)) {
       const activeRuns = Number(probe.health.activeRuns) || 0;
       logWarn('daemon version mismatch', { expected: expectedVersion, actual: liveVersion, activeRuns });
       if (activeRuns === 0 && (probe.health.pid || lock.pid)) {
@@ -874,7 +878,7 @@ export function createDaemonBridge({
   async function runStart(payload = {}) {
     const p = isPlainObject(payload) ? payload : {};
     // Older daemons must reject the new operation instead of executing a full stage in the source directory.
-    const res = await dispatch(p.taskQueue ? 'run.plan' : 'run.start', p, async () => {
+    const res = await dispatch(p.recovery ? 'run.plan.recover' : p.taskQueue ? 'run.plan' : 'run.start', p, async () => {
       if (p.requirementId && memoryStore) {
         memoryStore.ensureRequirement({
           id: p.requirementId,

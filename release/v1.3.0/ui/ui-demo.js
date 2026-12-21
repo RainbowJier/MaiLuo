@@ -1,6 +1,6 @@
 /**
- * MaiLuo v1.30 · 静态交互演示脚本（纯前端，零外部依赖）
- * 对照 release/v1.30/doc/REQUIREMENTS.md
+ * MaiLuo v1.3.0 · 静态交互演示脚本（纯前端，零外部依赖）
+ * 对照 release/v1.3.0/doc/REQUIREMENTS.md
  */
 (function () {
   'use strict';
@@ -224,7 +224,7 @@
   }
   function buildFullDdl(db, dialect) {
     const lines = [
-      `-- MaiLuo v1.30 · 全量建表 DDL（${dialect === 'mysql' ? 'MySQL 8.0' : 'PostgreSQL 16'}）`,
+      `-- MaiLuo v1.3.0 · 全量建表 DDL（${dialect === 'mysql' ? 'MySQL 8.0' : 'PostgreSQL 16'}）`,
       '-- 项目规范：表之间不建物理外键，关联一致性由应用层保证',
       '',
     ];
@@ -247,7 +247,7 @@
   }
   function buildMigrationDdl(prev, next, dialect) {
     const lines = [
-      `-- MaiLuo v1.30 · 增量迁移脚本（${dialect === 'mysql' ? 'MySQL 8.0' : 'PostgreSQL 16'}）`,
+      `-- MaiLuo v1.3.0 · 增量迁移脚本（${dialect === 'mysql' ? 'MySQL 8.0' : 'PostgreSQL 16'}）`,
       '-- 对比上一快照自动生成 · Flyway 命名兼容 · 零物理外键',
       '',
     ];

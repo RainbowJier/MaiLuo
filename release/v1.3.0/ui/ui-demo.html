@@ -1,8 +1,8 @@
 <!--
-  MaiLuo v1.30 · 自由讨论与需求文档 + 数据库表设计 v2 增强（静态交互演示稿）
+  MaiLuo v1.3.0 · 自由讨论与需求文档 + 数据库表设计 v2 增强（静态交互演示稿）
   ==========================================================================
   纯前端 HTML + CSS + 原生 JS，无需构建工具，可直接双击在浏览器打开。
-  对照规格：release/v1.30/doc/REQUIREMENTS.md
+  对照规格：release/v1.3.0/doc/REQUIREMENTS.md
 
   核心演示能力：
     1. 顶部演示控制条：亮/暗主题切换、讨论态切换、实时运行进度条（RunProgressBar）状态模拟、
@@ -24,16 +24,16 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MaiLuo v1.30 · 需求讨论与库表设计交互演示稿</title>
+<title>MaiLuo v1.3.0 · 需求讨论与库表设计交互演示稿</title>
 <link rel="stylesheet" href="ui-demo.css">
 </head>
 <body>
 <div id="app">
-  <!-- 演示控制条（非真实产品 UI，用于集中预览 v1.30 各项交互状态） -->
+  <!-- 演示控制条（非真实产品 UI，用于集中预览 v1.3.0 各项交互状态） -->
   <header class="demo-bar">
     <div class="demo-bar-title">
       <span class="demo-dot"></span>
-      MaiLuo v1.30 · 交互演示控制条
+      MaiLuo v1.3.0 · 交互演示控制条
     </div>
     <div class="demo-bar-controls">
       <div class="theme-toggle" id="themeToggle" role="button" tabindex="0" title="切换浅色 / 深色主题">
@@ -79,7 +79,7 @@
           <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/>
         </svg>
         <span class="logo-name">MaiLuo</span>
-        <span class="logo-badge">v1.30</span>
+        <span class="logo-badge">v1.3.0</span>
       </div>
 
       <div class="project-card">
@@ -226,7 +226,7 @@
             </div>
           </section>
 
-          <!-- ============ Tab 2：数据库表设计（v1.30 增强） ============ -->
+          <!-- ============ Tab 2：数据库表设计（v1.3.0 增强） ============ -->
           <section class="tab-pane hidden" id="tabDb">
             <div class="stale-banner hidden" id="staleBanner" role="status">
               <span class="stale-dot"></span>
@@ -383,7 +383,7 @@
         </header>
         <div class="td-body mono" id="terminalBody">
 $ pi --session-id req_coupon_refund_01
-[daemon] connected to sqlite WAL store (v1.30) · tools whitelist: read,find,grep
+[daemon] connected to sqlite WAL store (v1.3.0) · tools whitelist: read,find,grep
 [pi] read vue-spring-demo/backend/src/main/resources/schema.sql
 [pi] agent_settled · schema valid · lint: 0 errors, 1 warning, 1 info
         </div>

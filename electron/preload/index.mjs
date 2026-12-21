@@ -42,10 +42,18 @@ const api = {
   },
 
   /* v2 架构前向兼容 IPC（后台任务、修订回滚、工作区索引、外部终端、诊断导出与守护状态） */
+  supportsTaskRecovery: true,
   runStart: (p) => ipcRenderer.invoke('run:start', p),
   runCancel: (p) => ipcRenderer.invoke('run:cancel', p),
   runList: (p) => ipcRenderer.invoke('run:list', p),
   runEvents: (p) => ipcRenderer.invoke('run:events', p),
+  taskDiff: (p) => ipcRenderer.invoke('task:diff', p),
+  deliverTask: p => ipcRenderer.invoke('task:delivery', p),
+  verifyTask: p => ipcRenderer.invoke('task:verify', p),
+  cancelVerify: id => ipcRenderer.invoke('task:verify-cancel', id),
+  changeFix: p => ipcRenderer.invoke('task:fix', p),
+  reviewTask: p => ipcRenderer.invoke('task:review', p),
+  cancelReview: id => ipcRenderer.invoke('task:review-cancel', id),
   onRunEvent: (cb) => {
     const fn = (_e, d) => cb(d);
     ipcRenderer.on('run:event', fn);

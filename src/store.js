@@ -670,7 +670,7 @@ function adaptRunEvent(event, sessionKey) {
 const TERMINAL_RUN_STATE_SET = new Set(TERMINAL_RUN_STATES);
 
 function handleRunEvent(event) {
-  if (event?.stage === 'implement' || event?.type === 'plan:progress') {
+  if (event?.stage === 'implement' || event?.type === 'plan:progress' || event?.type === 'plan:activity') {
     const owner = S.sessions.find(s => s.stages?.implement?.data?.executionId === event.runId && !!event.runId);
     if (owner) return receiveQueueEvent(owner, event);
     if (event.taskQueue || event.queue || event.data?.queue) return;
@@ -1287,6 +1287,14 @@ function receiveQueueEvent(s, event) {
   const key = runSlotKey(s.id, 'implement');
   const run = S.runs[key];
   if (!run || run.requestId !== event.runId || (event.seq && event.seq <= (data.lastSeq || 0))) return;
+  if (event.type === 'plan:activity') {
+    const task = data.queue?.tasks?.find(t => t.taskId === event.taskId);
+    if (!task || task.runId !== event.childId || task.status !== 'running') return;
+    task.activity = event.activity;
+    if (event.seq) data.lastSeq = event.seq;
+    persistSessions();
+    return;
+  }
   if (event.seq) data.lastSeq = event.seq;
   if (event.type === 'plan:progress') {
     data.queue = event.queue;
@@ -1304,6 +1312,15 @@ function receiveQueueEvent(s, event) {
   if (next.status === 'completed' && next.result?.queue) {
     Object.assign(data, next.result);
     slot.confirmed = data.queue.tasks.every(t => t.status === 'done');
+  } else if (event.code === 'DAEMON_RESTARTED') {
+    data.error = '后台服务已重启，上次执行中断。请检查工作目录后继续未完成任务。';
+    for (const task of data.queue?.tasks || []) {
+      if (task.status === 'running') {
+        task.status = 'canceled';
+        task.error = '上次执行中断，等待重试';
+      }
+    }
+    if (data.queue) data.queue.active = 0;
   } else {
     data.error = next.status === 'canceled' ? '队列已取消，已汇总的改动仍保留在独立工作目录。' : next.error || '队列运行失败';
   }
@@ -1334,16 +1351,32 @@ async function recoverImplementation(s) {
   }
 }
 
-export async function startImplementation({ retryTaskId = '', resume = false } = {}) {
+export async function startImplementation({ retryTaskId = '', resume = false, recovery = null } = {}) {
   const s = activeSession();
   if (!s || implementing(s)) return false;
   const reason = implementationBlockReason(s);
   if (reason) { showToast(reason); return false; }
   const old = s.stages.implement;
   const previous = resume || retryTaskId ? old.data?.queue : null;
+  const blueprint = s.stages.tasks;
   if ((resume || retryTaskId) && (!previous || stageStaleness('implement', s).status === 'stale')) {
     showToast('任务已变更，请重新运行');
     return false;
+  }
+  if (recovery) {
+    if (!api.supportsTaskRecovery) { showToast('请先重启桌面端和后台服务以加载任务恢复功能',5000); return false; }
+    const next = plain(blueprint.data);
+    const task = next.tasks.find(t=>t.id===retryTaskId);
+    if (!task || !previous) return false;
+    const extraFiles = [...new Set(recovery.extraFiles)].filter(f=>!task.files.includes(f));
+    recovery = {...recovery,extraFiles};
+    if (extraFiles.length) {
+      task.files.push(...extraFiles);
+      if (analyzeTaskPlan(next).stats.conflictCount) { showToast('新增文件与并行任务冲突'); return false; }
+      const history = blueprint.history || [];
+      s.stages.tasks = {...blueprint,data:next,manual:true,updatedAt:new Date().toISOString(),
+        history:[{version:history.length+1,at:blueprint.updatedAt,source:'scope-extension',data:blueprint.data,lineage:blueprint.lineage},...history]};
+    }
   }
   const id = crypto.randomUUID();
   const payload = plain({
@@ -1353,6 +1386,7 @@ export async function startImplementation({ retryTaskId = '', resume = false } =
     notes: composeRequirementNotes(s),
     stages: { tasks: { data: s.stages.tasks.data }, dbDesign: { data: s.stages.dbDesign.data } },
     ...(previous ? { resumeRunId: previous.runId, retryTaskId } : {}),
+    ...(recovery ? {recovery} : {}),
   });
   const key = runSlotKey(s.id, 'implement');
   S.runs[key] = createRunState({ status: 'queued', requestId: id, stage: 'implement', sessionId: s.id, startedAt: Date.now() });
@@ -1369,6 +1403,7 @@ export async function startImplementation({ retryTaskId = '', resume = false } =
   } catch (err) {
     if (s.stages.implement.data?.executionId === id && !s.stages.implement.data.lastSeq) {
       s.stages.implement = old;
+      if (recovery) s.stages.tasks = blueprint;
       delete S.runs[key];
       persistSessions(true);
       showToast(err.message, 5000);

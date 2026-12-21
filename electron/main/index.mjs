@@ -13,6 +13,12 @@ import { createLogger } from './logger.mjs';
 import { createTerminalHost } from './terminal-host.mjs';
 import { buildPiTerminalArgs, findPiSessionFile, resolvePiRuntime } from './agent-runtime.mjs';
 import { createDaemonBridge } from './daemon-bridge.mjs';
+import { inspectDelivery, deliveryDiff, mergeDelivery, describeDelivery } from './task-delivery.mjs';
+import { verificationPlan, runCheck, analyzeFailure } from './task-verify.mjs';
+import { proposeFix, changeFix } from './task-fix.mjs';
+import { createDeliveryGate } from './delivery-gate.mjs';
+import { readTaskDiff } from '../../daemon/task-diff.mjs';
+import { reviewInput, reviewTaskFile } from './task-review.mjs';
 import { createPiCliProvider } from '../../daemon/agent-provider.mjs';
 import { indexWorkspace } from '../../daemon/workspace-indexer.mjs';
 
@@ -613,6 +619,166 @@ if (gotSingleInstanceLock) {
     }
   });
 
+  const deliveryGate = createDeliveryGate();
+  handleTrusted('task:delivery',async ({sender},p)=>{
+    if (!UUID_RE.test(p?.runId)) return {error:'计划编号无效。'};
+    async function load() {
+      const saved = await readJson('sessions.json',{sessions:[]});
+      const session = saved.sessions.find(s=>s.id===p.sessionId);
+      if (!session?.projectRoot || !(await isAuthorizedRepoRoot(session.projectRoot))) throw new Error('项目不可用');
+      return session;
+    }
+    try {
+      const info = await inspectDelivery(await load(),p.runId);
+      const v = info.view;
+      if (p.action==='inspect') return v;
+      if (p.token!==v.token) return {error:'计划或目标已变化，请刷新预检。'};
+      if (p.action==='diff') return await deliveryDiff(info,p.index);
+      if (p.action==='describe') return {message:await describeDelivery(createPiCliProvider(),v,AbortSignal.timeout(120000))};
+      if (p.action!=='merge' || v.issues.length || typeof p.message!=='string' || !p.message.trim())
+        return {error:'暂时无法合并，请检查预检结果。'};
+      const release = deliveryGate.acquire('merge');
+      if (!release) return {error:'验证或修复正在进行，请完成后重新预检。'};
+      try {
+        const confirm = await dialog.showMessageBox(BrowserWindow.fromWebContents(sender),{
+          type:'warning',buttons:['取消','确认合并'],defaultId:0,cancelId:0,
+          message:'将 '+v.files.length+' 个文件的变更合并到本地 '+v.target+'？',
+          detail:[info.root,v.branch+' → '+v.target+' @ '+v.head.slice(0,10),p.message,'将创建本地合并提交，不推送远端。'].join('\n'),
+        });
+        if (confirm.response!==1 || sender.isDestroyed()) return {canceled:true};
+        return await mergeDelivery(await load(),p.runId,v.token,p.message);
+      } finally { release(); }
+    } catch {
+      return {error:p.action==='describe' ? '提交说明生成失败，可直接手写。' : '操作未完成，请检查工作目录、Git 版本和分支状态，再刷新预检。'};
+    }
+  });
+  const checks = new Map();
+  handleTrusted('task:verify-cancel',(e,id)=>{
+    const job = checks.get(e.sender);
+    if (job?.id === id) job.controller.abort();
+  });
+  handleTrusted('task:verify',async ({sender},p)=>{
+    if (!UUID_RE.test(p?.runId) || !UUID_RE.test(p.requestId)) return {error:'验证参数无效。'};
+    if (checks.has(sender)) return {error:'上次验证尚未结束。'};
+    const release = deliveryGate.acquire('mutation');
+    if (!release) return {error:'验证、修复或合并正在进行，请稍后重试。'};
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    checks.set(sender,{id:p.requestId,controller});
+    sender.once('destroyed',abort);
+    sender.once('did-start-navigation',abort);
+    let timer;
+    try {
+      const saved = await readJson('sessions.json',{sessions:[]});
+      const session = saved.sessions.find(s=>s.id===p.sessionId);
+      if (!session?.projectRoot || !(await isAuthorizedRepoRoot(session.projectRoot))) return {error:'项目不可用。'};
+      const plan = await verificationPlan(session,p.runId);
+      controller.signal.throwIfAborted();
+      if (p.action === 'list') return {items:plan.map(({cwd,...item})=>item)};
+      const check = plan.find(c=>c.id===p.id && c.dir===p.dir && c.command===p.command);
+      if (!check) return {error:'检查项已变化，请刷新验证中心。'};
+      if (p.action === 'run') return await runCheck(check,controller.signal);
+      if (p.action === 'analyze') {
+        const result = session.stages.implement.data.queue.verification?.results?.[check.id];
+        if (!result?.log || !['failed','timeout'].includes(result.status)) return {error:'没有失败日志。'};
+        timer = setTimeout(abort,120000);
+        const analysis = await analyzeFailure(createPiCliProvider(),result.log,controller.signal);
+        controller.signal.throwIfAborted();
+        return {analysis};
+      }
+      return {error:'未知操作。'};
+    } catch {
+      if (controller.signal.aborted) return {status:'canceled',error:'操作已取消或超时。'};
+      return {error:p.action==='analyze' ? '日志分析失败，请检查 Pi 配置。' : '请检查计划目录、分支版本与项目配置。'};
+    } finally {
+      clearTimeout(timer);
+      sender.off('destroyed',abort);
+      sender.off('did-start-navigation',abort);
+      checks.delete(sender);
+      release();
+    }
+  });
+  const proposals = new WeakMap();
+  handleTrusted('task:fix', async (e,p) => {
+    const release = deliveryGate.acquire('mutation');
+    if (!release) return {error:'验证、修复或合并正在进行，请稍后重试。'};
+    try {
+      const proposal = proposals.get(e.sender);
+      if (!UUID_RE.test(p?.runId) || !['apply','undo'].includes(p.action)
+          || (p.action === 'apply' && (!proposal || proposal.token !== p.token ||
+            proposal.runId !== p.runId || proposal.sessionId !== p.sessionId || proposal.fileIndex !== p.fileIndex)))
+        return {error:'预览已失效，请重新生成。'};
+      proposals.delete(e.sender);
+      const saved = await readJson('sessions.json',{sessions:[]});
+      const session = saved.sessions.find(s => s.id === p.sessionId);
+      if (!session?.projectRoot || !(await isAuthorizedRepoRoot(session.projectRoot))) return {error:'项目不可用。'};
+      return await changeFix(session,p,proposal);
+    } catch {
+      return {error:'无法写入，请检查文件是否已修改或计划目录已变更。'};
+    } finally {
+      release();
+    }
+  });
+  const reviews = new Map();
+  handleTrusted('task:review-cancel', (e, id) => {
+    const job = reviews.get(e.sender.id);
+    if (job?.id === id) job.controller.abort();
+  });
+  handleTrusted('task:review', async (e, p) => {
+    const sender = e.sender;
+    const key = sender.id;
+    if (!UUID_RE.test(p?.requestId) || !UUID_RE.test(p?.runId) || !Number.isInteger(p?.fileIndex))
+      return { error: '审查参数无效。' };
+    if (reviews.has(key)) return { error:'上次审查仍在结束，请稍后重试。' };
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, 120000);
+    reviews.set(key, {id:p.requestId,controller});
+    sender.once('destroyed', abort);
+    sender.once('did-start-navigation', abort);
+    try {
+      const saved = await readJson('sessions.json', {sessions:[]});
+      const session = saved.sessions.find(s => s.id === p.sessionId);
+      if (!session?.projectRoot || !(await isAuthorizedRepoRoot(session.projectRoot))) return { error:'项目不可用。' };
+      proposals.delete(sender);
+      if (Number.isInteger(p.fixIndex)) {
+        const proposal = await proposeFix(session,p,createPiCliProvider(),controller.signal);
+        controller.signal.throwIfAborted();
+        const token = randomUUID();
+        proposals.set(sender,{...p,...proposal,token});
+        return {preview:proposal.preview,token};
+      }
+      const { patch } = await readTaskDiff(session, p);
+      if (!patch) return { error:'没有可审查的文本差异。' };
+      let input;
+      try { input = reviewInput(session, p, patch); }
+      catch (err) { return {error:err.message}; }
+      controller.signal.throwIfAborted();
+      return await reviewTaskFile(createPiCliProvider(), input, controller.signal);
+    } catch (err) {
+      if (controller.signal.aborted) return {error:'审查已取消或超时。'};
+      return {error: /^(修复条件|模型未返回|审查意见|审查结果)/.test(err.message) ? err.message : '无法完成审查，请检查任务快照和 Pi 配置。'};
+    } finally {
+      clearTimeout(timer);
+      sender.off('destroyed', abort);
+      sender.off('did-start-navigation', abort);
+      reviews.delete(key);
+    }
+  });
+  handleTrusted('task:diff', async (_e, p) => {
+    try {
+      const saved = await readJson('sessions.json', { sessions: [] });
+      const session = saved.sessions.find(s => s.id === p?.sessionId);
+      if (!session?.projectRoot || !UUID_RE.test(p.runId) || !(await isAuthorizedRepoRoot(session.projectRoot))) {
+        return { error: '无法访问该任务的项目目录' };
+      }
+      return await readTaskDiff(session, p);
+    } catch (err) {
+      if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return { large: true };
+      return { error: '无法读取该任务快照，请检查 Git 工作目录是否仍存在。' };
+    }
+  });
+
   /* Daemon IPC 在桥接初始化前返回待就绪状态。 */
   const DAEMON_BRIDGE_ROUTES = [
     ['run:start', 'runStart'],
@@ -627,6 +793,8 @@ if (gotSingleInstanceLock) {
   ];
   for (const [channel, method] of DAEMON_BRIDGE_ROUTES) {
     handleTrusted(channel, async (_event, payload) => {
+      if (channel === 'run:start' && payload?.recovery && !payload.taskQueue)
+        return {ok:false,error:'请从任务队列发起恢复。'};
       if (channel === 'run:start' && payload?.taskQueue) {
         if (payload.stage !== 'implement' || typeof payload.cwd !== 'string' ||
             !path.isAbsolute(payload.cwd) || !(await isAuthorizedRepoRoot(payload.cwd))) {
