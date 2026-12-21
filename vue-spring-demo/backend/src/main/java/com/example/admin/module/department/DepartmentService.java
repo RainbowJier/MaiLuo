@@ -184,7 +184,7 @@ public class DepartmentService {
         // 没有物理外键，引用关系由应用层保证
         Long inUse = userMapper.selectCount(new QueryWrapper<User>().eq("dept_id", id));
         if (inUse != null && inUse > 0) {
-            throw BusinessException.conflict("该部门下仍有 " + inUse + " 个用户，无法删除");
+            throw BusinessException.conflict("该部门下仍有用户，无法删除");
         }
         Long children = departmentMapper.selectCount(
                 Wrappers.<Department>lambdaQuery().eq(Department::getParentId, id));

@@ -239,7 +239,7 @@ class DepartmentApiTest extends BaseApiTest {
         deleteJson("/api/departments/" + withUserId, adminToken())
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value(409))
-                .andExpect(jsonPath("$.message").value("该部门下仍有 1 个用户，无法删除"));
+                .andExpect(jsonPath("$.message").value("该部门下仍有用户，无法删除"));
 
         // 释放用户后可删除
         deleteJson("/api/users/" + userId, adminToken()).andExpect(status().isOk());
