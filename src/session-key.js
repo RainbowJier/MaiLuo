@@ -288,7 +288,7 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
   for (const raw of Array.isArray(list) ? list : []) {
     if (!raw || typeof raw !== 'object') continue;
     const isReq = !!(raw.isRequirement || raw.stages || WORKFLOW_STAGES.includes(raw.stage));
-    if (!isReq) continue;
+    if (!isReq && raw.freeChat !== true) continue;
     const projectRoot = raw.projectRoot || root || '';
     // 未开放的阶段一律收敛回需求讨论（历史数据保留在 stages 槽位里，不删）
     const stage = ENABLED_STAGES.includes(raw.stage) ? raw.stage : 'discuss';
@@ -300,7 +300,8 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
     for (const { key: stepKey } of GUIDE_STEPS) guide[stepKey] = draftText(draft[stepKey]);
     const session = {
       id: raw.id,
-      isRequirement: true,
+      isRequirement: raw.freeChat !== true,
+      freeChat: raw.freeChat === true,
       name: String(raw.name || '未命名需求').trim() || '未命名需求',
       notes: migratedDiscussion.notes,
       projectRoot,
@@ -322,6 +323,7 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
       runningDraft: null,
       draftFailure: null,
     };
+    if (!session.freeChat && typeof raw.groupId === 'string' && raw.groupId) session.groupId = raw.groupId;
     session.discussion = loadDiscussion(raw, session, GUIDE_STEPS);
     if (typeof raw.daemonRequirementId === 'string' && raw.daemonRequirementId.trim()) {
       session.daemonRequirementId = raw.daemonRequirementId.trim();

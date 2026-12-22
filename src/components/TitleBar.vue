@@ -1,18 +1,16 @@
 <template>
-  <header class="title-bar" aria-label="MaiLuo">
-    <div class="logo">
-      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M3.5 17V8.1a2.1 2.1 0 0 1 3.8-1.25L12 13.7l4.7-6.85a2.1 2.1 0 0 1 3.8 1.25V17"/>
-        <path d="M3.5 17h4.2M16.3 17h3.2"/>
-        <circle cx="3.5" cy="17" r="1.35" fill="var(--brand)" stroke="none"/>
-        <circle cx="12" cy="13.7" r="1.35" fill="var(--brand)" stroke="none"/>
-        <circle cx="20.5" cy="17" r="1.35" fill="var(--brand)" stroke="none"/>
-      </svg>
-      <span class="logo-name serif">MaiLuo</span>
-    </div>
+  <header class="detail-header" aria-label="详情工具栏">
+    <slot />
     <div class="title-bar-right">
-      <button type="button" class="title-bar-dev" aria-label="开发者工具" title="开发者工具（F12）" @click="toggleDevTools">
-        <svg viewBox="0 0 14 14" aria-hidden="true"><path d="m3 3.5 3.5 3.5L3 10.5M7.5 10.5H11"/></svg>
+      <button v-if="activeSession() && !activeSession().freeChat" type="button" class="title-tool terminal-toggle"
+              aria-controls="agent-terminal" :aria-expanded="S.terminalOpen" :title="S.terminalOpen ? '隐藏终端' : '显示终端'"
+              aria-label="终端" @click="S.terminalOpen = !S.terminalOpen">
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="2" y="3" width="16" height="14" rx="2.5"/><path d="m5.5 7 3 3-3 3m5 0h4"/>
+        </svg>
+      </button>
+      <button type="button" class="title-tool title-bar-dev" aria-label="开发者工具" title="开发者工具（F12）" @click="toggleDevTools">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 5.5 1.5 10 6 14.5M14 5.5l4.5 4.5-4.5 4.5M12 3 8 17"/></svg>
       </button>
       <div class="window-controls" role="group" aria-label="窗口控制">
         <button type="button" class="window-control" aria-label="最小化" title="最小化" @click="minimize">
@@ -32,6 +30,7 @@
 
 <script setup>
 import { onMounted, onBeforeUnmount, ref } from 'vue';
+import { S, activeSession } from '../store.js';
 
 const maximized = ref(false);
 let unsubscribe;

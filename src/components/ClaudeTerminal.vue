@@ -24,7 +24,13 @@ const ended = ref(false);      // 终端起来过之后又退出了，才显示�
 const error = ref('');
 let term = null, fit = null, unsubscribe = null, observer = null, fitTimer = null, refitTimer = null, startSeq = 0, activeSessionKey = '';
 
-const session = () => activeSession();
+const props = defineProps({ chat: { type: Object, default: null } });
+const session = () => props.chat || (activeSession()?.freeChat ? null : activeSession());
+const visible = () => !!session() && session().id === S.activeId;
+let boundId = '';
+function publishState(state) {
+  if (visible()) setTerminalState(state);
+}
 
 async function start(s = session()) {
   if (!term || !s || !s.projectRoot) return;
@@ -33,6 +39,7 @@ async function start(s = session()) {
   // 之后的提问会注入到别的需求的对话里。
   const seq = ++startSeq;
   const sessionId = ensureSessionUuid(s);
+  boundId = sessionId;
   const nextKey = `${s.projectRoot}|${sessionId}`;
   // 切换到不同的会话时清掉旧缓冲，避免上一个需求的屏幕输出留在新需求的终端里。
   if (activeSessionKey && activeSessionKey !== nextKey) {
@@ -45,34 +52,38 @@ async function start(s = session()) {
   error.value = '';
   // 上一个终端的 alive / error 不能带进新会话：请求必须等「这个会话的终端有了输出」才注入，
   // 否则刚切需求就点「AI 提问」会把整段提示词粘进一个还没就绪的 TUI。
-  setTerminalState({ alive: false, error: '' });
+  publishState({ alive: false, error: '' });
   try {
     const result = await window.api.terminalStart({
-      root: s.projectRoot, sessionId, cols: term.cols, rows: term.rows
+      root: s.projectRoot, sessionId, freeChat: !!props.chat, cols: term.cols, rows: term.rows
     });
     if (seq !== startSeq || !term) return;   // 期间又切了会话或已卸载：以最新一次为准
     if (!result?.ok) {
       error.value = result?.error || '无法启动原生 pi 终端';
-      setTerminalState({ alive: false, error: error.value });
+      publishState({ alive: false, error: error.value });
       return;
     }
     await recoverTerminalRequest(s.claudeId, result.busy);
     if (seq !== startSeq || !term) return;
     alive.value = true;
+    if (props.chat && visible()) focusTerminal();
     // 复用 PTY 时的用量回填由宿主通过 terminal:usage 事件发来。
     // 复用的 PTY 不一定再输出启动消息，不能依赖下一次 data 才恢复可发送状态。
-    if (result.restarted === false) setTerminalState({ alive: true, error: '' });
+    if (result.restarted === false) publishState({ alive: true, error: '' });
   } catch (e) {
     if (seq !== startSeq || !term) return;
     error.value = e?.message || '无法重新连接原生 pi 终端';
-    setTerminalState({ alive: false, error: error.value });
+    publishState({ alive: false, error: error.value });
   } finally {
     if (seq === startSeq) starting.value = false;
   }
 }
 
 function restart() {
-  void window.api.terminalStop().finally(() => start());
+  const id = boundId;
+  void window.api.terminalStop(id).finally(() => {
+    if (id === session()?.claudeId) void start();
+  });
 }
 
 function focusTerminal() { try { term?.focus(); } catch { /* disposed */ } }
@@ -91,15 +102,15 @@ function refit() {
 function handleEvent(event) {
   if (!event) return;
   // IPC 队列里可能残留上一个需求的尾包 data / exit：按 sessionId 过滤，避免污染新会话状态或输出。
-  if (event.sessionId && event.sessionId !== session()?.claudeId) return;
+  if (event.sessionId ? event.sessionId !== boundId : !visible()) return;
   if (event.type === 'data' && term) {
     alive.value = true;
-    setTerminalState({ alive: true, error: '' });
+    publishState({ alive: true, error: '' });
     term.write(event.chunk);
   } else if (event.type === 'exit') {
     alive.value = false;
     ended.value = true;
-    setTerminalState({ alive: false, error: '' });
+    publishState({ alive: false, error: '' });
   }
 }
 
@@ -108,18 +119,18 @@ onMounted(() => {
     convertEol: false, cursorBlink: true, scrollback: 5000, fontSize: 12, lineHeight: 1.15,
     fontFamily: "'Cascadia Code', Consolas, 'Courier New', monospace",
     theme: {
-      background: '#11100f', foreground: '#e8e4db', cursor: '#d98a6d', cursorAccent: '#11100f',
-      selectionBackground: '#d98a6d55', black: '#11100f', red: '#cf756d', green: '#8ea992',
-      yellow: '#d8ae61', blue: '#99a9be', magenta: '#b19bb0', cyan: '#7da5a4', white: '#e8e4db',
-      scrollbarSliderBackground: '#4b443dcc', scrollbarSliderHoverBackground: '#5b5149cc',
-      scrollbarSliderActiveBackground: '#6a5d53dd'
+      background: '#28252f', foreground: '#f6efe6', cursor: '#f1ab84', cursorAccent: '#28252f',
+      selectionBackground: '#f1ab8455', black: '#28252f', red: '#cf756d', green: '#8ea992',
+      yellow: '#d8ae61', blue: '#99a9be', magenta: '#b19bb0', cyan: '#7da5a4', white: '#f6efe6',
+      scrollbarSliderBackground: '#786e82cc', scrollbarSliderHoverBackground: '#897f93cc',
+      scrollbarSliderActiveBackground: '#9d93a7dd'
     }
   });
   fit = new FitAddon();
   term.loadAddon(fit);
   term.open(hostEl.value);
-  term.onData(data => { void window.api.terminalWrite(data); });
-  term.onResize(({ cols, rows }) => { void window.api.terminalResize(cols, rows); });
+  term.onData(data => { if (boundId) void window.api.terminalWrite(data, boundId); });
+  term.onResize(({ cols, rows }) => { if (boundId) void window.api.terminalResize(cols, rows, boundId); });
   unsubscribe = window.api.onTerminalEvent(handleEvent);
   observer = new ResizeObserver(refit);
   observer.observe(hostEl.value);
@@ -128,28 +139,35 @@ onMounted(() => {
   // IME 组合等场景容器尺寸会经历异常变化且结束后不再触发任何事件，
   // 画布可能停在旧列数；每 2s 校对一次期望行列数，不一致就重排
   fitTimer = setInterval(() => {
-    if (!term || !alive.value) return;
+    if (!term || !alive.value || !visible()) return;
     const dims = fit.proposeDimensions();
     if (dims && (dims.cols !== term.cols || dims.rows !== term.rows)) refit();
   }, 2000);
-  setTerminalState({ alive: false, error: '' });
+  publishState({ alive: false, error: '' });
   void start();
 });
 
-watch(() => [S.activeId, session()?.claudeId, session()?.projectRoot], () => {
+watch([() => session()?.claudeId, () => session()?.projectRoot], () => {
   if (!session()?.projectRoot) {
     startSeq += 1;
     alive.value = false;
-    setTerminalState({ alive: false, error: '' });
+    publishState({ alive: false, error: '' });
     return;
   }
   void start();
 });
-watch(() => S.terminalFocusNonce, () => { if (S.terminalOpen) focusTerminal(); });
+watch(visible, active => {
+  if (!props.chat || !active) return;
+  publishState({ alive: alive.value, error: error.value });
+  refit();
+  focusTerminal();
+}, { flush: 'post' });
+watch(() => S.terminalFocusNonce, () => { if (visible() && S.terminalOpen) focusTerminal(); });
 watch(alive, v => { if (v) refit(); });
 
 onBeforeUnmount(() => {
   startSeq += 1;
+  if (!props.chat && boundId && activeSession()?.freeChat) void window.api.terminalStop(boundId);
   unsubscribe?.();
   observer?.disconnect();
   clearInterval(fitTimer);
@@ -161,13 +179,13 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.ct-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; background: #11100f; }
+.ct-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; background: #28252f; }
 .ct-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 /* xterm.css 给视口硬编码了纯黑底色；主题内联色未生效时四周就会露黑边，这里按终端主题钉死 */
-.ct-wrap :deep(.xterm) { padding: 0; background: #11100f; }
-.ct-wrap :deep(.xterm-viewport) { background-color: #11100f !important; scrollbar-color: #4b443dcc transparent; }
+.ct-wrap :deep(.xterm) { padding: 0; background: #28252f; }
+.ct-wrap :deep(.xterm-viewport) { background-color: #28252f !important; scrollbar-color: #786e82cc transparent; }
 .ct-banner { position: absolute; inset: auto 10px 10px 10px; padding: 8px 10px; color: #f0a184; background: #352522; border: 1px solid #67463d; border-radius: 7px; font-size: 12px; }
-.ct-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; background: rgba(17, 16, 15, 0.86); color: #aaa095; font-size: 12px; }
+.ct-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; background: rgba(40, 37, 47, 0.86); color: #bfb6c1; font-size: 12px; }
 .ct-overlay button { padding: 6px 14px; border: 1px solid #75665c; border-radius: 6px; background: #332d28; color: #f1ece5; cursor: pointer; }
-.ct-overlay button:hover { background: #d98a6d; border-color: #d98a6d; color: #fff; }
+.ct-overlay button:hover { background: #f1ab84; border-color: #f1ab84; color: #fff; }
 </style>

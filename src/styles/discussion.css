@@ -22,18 +22,14 @@
   flex: 1;
   min-width: 0;
   min-height: 248px;
-  margin: 4px var(--rail-x, 18px) 16px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-panel);
+  background: var(--bg-main);
   overflow: hidden;
   font-size: 13.5px;
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
 .dc-chat, .dc-doc { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.dc-chat { container: chat / size; background: var(--dc-warm); border-right: 1px solid var(--border); }
+.dc-chat { container: chat / size; background: var(--bg-main); border-right: 1px solid var(--border-soft); }
 .dc-doc { container: document / inline-size; }
 .discussion svg:not(.dc-sheet, .dc-flow-edges) {
   width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
@@ -48,12 +44,12 @@
 html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
 .dc-bar, .dc-row, .dc-doc-foot, .dc-revisions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dc-bar {
-  justify-content: flex-start; flex: none; height: 52px; padding: 0 var(--dc-pad);
+  justify-content: flex-start; flex: none; height: 48px; padding: 0 var(--dc-pad);
   border-bottom: 1px solid var(--border-soft); user-select: none;
 }
 .dc-bar h2, .dc-author, .dc-kicker, .dc-busy { display: flex; align-items: center; gap: 7px; }
 .dc-bar h2 { font-size: 14px; font-weight: 650; white-space: nowrap; }
-.dc-bar h2 svg { color: var(--accent-dark); }
+.dc-bar h2 svg { color: var(--text-secondary); }
 .dc-actions, .dc-chat .dc-bar > button { margin-left: auto; margin-right: -7px; }
 .dc-actions { display: flex; align-items: center; gap: 3px; }
 .dc-tool, .dc-seed, .dc-send, .dc-option {
@@ -68,22 +64,24 @@ html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
 /* 讨论、决策记录分别滚动。输入区固定在栏尾。 */
 .dc-thread, .dc-records { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 20px var(--dc-pad) 16px; }
 .dc-thread > * + * { margin-top: 18px; }
-.dc-welcome { max-width: 32em; margin: 5cqh auto 0; }
+.dc-welcome { max-width: 32em; margin: 12cqh auto 0; }
 .dc-author { font-size: 12.5px; font-weight: 650; margin-bottom: 6px; color: var(--dc-ink); }
 .dc-author svg { color: var(--accent); stroke-width: 2.4 !important; }
-.dc-welcome .dc-author { margin-bottom: 14px; }
+.dc-thread .dc-welcome h3 { font-size: clamp(19px, 5cqw, 24px); margin-bottom: 10px; }
 .dc-welcome h3, .dc-empty-doc h3 { font-size: 17px; line-height: 1.5; margin-bottom: 6px; }
 .dc-welcome p { line-height: 1.8; }
 .dc-seed {
-  margin-top: 18px; background: var(--bg-card); border-color: var(--dc-line); color: var(--accent-dark);
+  margin-top: 16px; margin-left: -9px; background: transparent; color: var(--accent-dark);
   padding: 9px 13px; gap: 8px; font-size: 13px; font-weight: 600; border-radius: var(--radius-control);
 }
-.dc-seed svg:last-child { margin-left: 10px; }
-.dc-seed:hover:not(:disabled), .dc-option:hover:not(:disabled) { border-color: var(--accent); background: var(--dc-tint); }
+.dc-seed svg:last-child { margin-left: 6px; transition: transform var(--dur-base) var(--ease-out); }
+.dc-seed:hover:not(:disabled) { background: var(--bg-hover); }
+.dc-seed:hover:not(:disabled) svg:last-child { transform: translateX(3px); }
+.dc-option:hover:not(:disabled) { border-color: var(--accent); background: var(--dc-tint); }
 .dc-message.is-user { display: flex; justify-content: flex-end; }
 .dc-message.is-user p {
   max-width: 91%; white-space: pre-wrap; padding: 9px 13px; border-radius: 13px 13px 3px 13px;
-  background: var(--accent-soft); color: var(--text-primary); line-height: 1.7;
+  background: var(--bg-card-2); color: var(--text-primary); line-height: 1.7;
 }
 .dc-busy { font-size: 12.5px; color: var(--accent-dark); padding-left: 4px; gap: 10px; }
 .dc-error { padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--red) 35%, var(--border)); border-radius: 10px; background: var(--red-soft); color: var(--red); font-size: 13px; }
@@ -101,18 +99,17 @@ html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
 .dc-status.is-deferred { color: var(--amber); }
 .dc-status.is-excluded { color: var(--dc-muted); }
 .dc-decision {
-  padding: 16px; border: 1px solid var(--dc-line); background: var(--bg-card);
-  border-radius: var(--radius-panel); box-shadow: var(--shadow-soft);
+  padding-block: 14px 4px; border-top: 1px solid var(--border-soft);
 }
 .dc-decision .dc-muted, .dc-option-desc { font-size: 12px; }
 .dc-impact { margin: 3px 0 10px; line-height: 1.6; }
 .dc-decision h3 { font-size: 16px; margin-block: 7px 4px; }
 .dc-option {
   display: grid; width: 100%; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px;
-  margin-top: 7px; padding: 8px 10px; border-color: var(--border); border-radius: 8px;
+  margin-top: 7px; padding: 8px 10px; border-color: transparent; background: var(--bg-card-2); border-radius: 8px;
   text-align: left; white-space: normal; color: var(--text-primary); line-height: 1.5; font-size: 13px;
 }
-.dc-option[aria-pressed="true"] { border-color: var(--accent); background: var(--dc-tint); box-shadow: inset 0 0 0 .5px var(--accent); }
+.dc-option[aria-pressed="true"] { border-color: var(--accent); background: var(--dc-tint); }
 .dc-letter, .dc-radio, .dc-step-no { display: grid; place-items: center; flex: none; font: 600 12px/1 system-ui; }
 .dc-letter { width: 26px; height: 26px; border-radius: 7px; background: var(--bg-sidebar); color: var(--dc-muted); }
 .dc-option[aria-pressed="true"] .dc-letter { background: var(--accent-soft); color: var(--accent-dark); }
@@ -186,13 +183,15 @@ html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
 .dc-decide-later .btn-primary { font-size: 12.5px; margin-left: auto; padding: 8px 12px; }
 
 /* 需求文档和流程图使用同一版本，切换视图不会写入文档。 */
-.dc-switch { display: flex; gap: 2px; background: var(--dc-warm); border: 1px solid var(--border-soft); border-radius: 9px; padding: 3px; }
+.dc-switch { display: flex; gap: 14px; align-self: stretch; }
 .dc-switch button, .dc-flow-decision, .dc-flow-link {
   cursor: pointer; border: 0; font: inherit; text-align: left; background: transparent; color: inherit;
 }
 .dc-switch button, .dc-flow-link { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550; color: var(--dc-muted); }
-.dc-switch button { border-radius: 6px; padding: 4px 10px; white-space: nowrap; }
-.dc-switch button[aria-pressed=true] { color: var(--accent-dark); background: var(--bg-card); box-shadow: 0 1px 4px #48391a24; }
+.dc-switch button { position: relative; padding: 0 2px; white-space: nowrap; transition: color var(--dur-fast); }
+.dc-switch button::after { content: ""; position: absolute; inset: auto 0 0; height: 2px; background: currentColor; transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
+.dc-switch button[aria-pressed=true]::after { transform: scaleX(1); }
+.dc-switch button[aria-pressed=true] { color: var(--text-primary); font-weight: 650; }
 .dc-switch button:hover, .dc-flow-link:hover { color: var(--accent-dark); }
 .dc-flow-link { border-top: 1px solid var(--border-soft); padding: 9px var(--dc-pad); color: var(--accent-dark); background: var(--dc-tint); }
 .dc-flow-link svg:last-child, .dc-flow-decision svg { margin-left: auto; }
@@ -272,7 +271,7 @@ html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
 .dc-flow-help pre { margin: 16px 0; padding: 12px; background: var(--dc-warm); border-radius: 8px; font-size: 13px; white-space: pre-wrap; }
 @container document (max-width: 565px) {
   .dc-actions .dc-tool:has(svg) span, .dc-version { display: none; }
-  .dc-switch button { padding-inline: 7px; }
+  .dc-switch { gap: 8px; }
 }
 @container document (max-width: 410px) {
   .dc-switch button svg { display: none !important; }
@@ -285,12 +284,12 @@ html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
 .dc-compose-wrap { position: relative; flex: none; padding: 10px var(--dc-pad) 16px; }
 .dc-compose {
   cursor: text;
-  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-panel);
-  box-shadow: var(--shadow-soft); padding: 12px 11px 10px; transition: border-color var(--dur-base), box-shadow var(--dur-base);
+  background: var(--bg-card-2); border: 1px solid var(--border-soft); border-radius: 16px;
+  padding: 14px 12px 11px; transition: border-color var(--dur-base), background var(--dur-base);
 }
 .dc-compose:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 72%, var(--border));
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-color: color-mix(in srgb, var(--text-secondary) 55%, var(--border));
+  background: var(--bg-card);
 }
 /* 焦点由圆角容器显示，内层文本控件不再叠加全局直角轮廓。 */
 .dc-compose textarea:focus-visible, .dc-custom input:focus-visible { outline: none; }
@@ -302,12 +301,12 @@ html[data-theme="dark"] .discussion .btn-primary { color: var(--bg-main); }
   padding: 0 3px; resize: none; background: transparent; border: none;
 }
 .dc-compose .dc-row { margin-top: 7px; justify-content: flex-start; }
-.dc-scenario { padding-inline: 6px; border-color: var(--border); font-size: 12px; }
+.dc-scenario { padding-inline: 6px; border-color: transparent; font-size: 12px; }
 .dc-block, .dc-shortcut { font-size: 11.5px; color: var(--dc-muted); line-height: 1.45; }
 .dc-shortcut { margin-left: auto; }
 .dc-send {
-  width: 31px; height: 31px; padding: 0; flex: none; margin-left: auto; border-radius: 9px;
-  background: var(--accent); color: white;
+  width: 31px; height: 31px; padding: 0; flex: none; margin-left: auto; border-radius: 50%;
+  background: var(--text-primary); color: var(--bg-main);
 }
 .dc-shortcut + .dc-send { margin-left: 2px; }
 .discussion .dc-send svg { width: 19px; height: 19px; stroke-width: 2.1; }
@@ -332,7 +331,7 @@ html[data-theme="dark"] .dc-send { color: var(--bg-main); }
 .discussion .dc-save { font-size: 12.5px; padding: 7px 14px; margin: 0 7px 0 4px; }
 .dc-empty-doc { flex: 1; min-height: 0; overflow-y: auto; text-align: center; padding: 18px 14px; display: flex; flex-direction: column; align-items: center; }
 .dc-empty-doc > * { flex: none; }
-.dc-empty-doc .dc-sheet { width: 108px; margin: auto 0 15px; }
+.dc-empty-doc .dc-sheet { width: 78px; margin: auto 0 15px; }
 /* The pen rotates about its nib at (70, 66). Lift on the return stroke. */
 .dc-sheet .dc-ink { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
@@ -368,7 +367,7 @@ html[data-theme="dark"] .dc-send { color: var(--bg-main); }
   74%, 81% { stroke-dashoffset: 0; opacity: 1; }
   95%, 100% { stroke-dashoffset: 0; opacity: 0; }
 }
-.dc-empty-doc .btn-secondary { margin-top: 18px; background: var(--bg-card); }
+.dc-empty-doc .btn-secondary { margin-top: 18px; background: var(--bg-card-2); border-color: transparent; }
 .dc-empty-doc > :last-child { margin-bottom: auto; }
 .dc-doc-foot, .dc-revisions { flex: none; flex-wrap: wrap; color: var(--dc-muted); font-size: 12.5px; padding: 12px var(--dc-pad); }
 .dc-doc-foot { border-top: 1px solid var(--border-soft); font-variant-numeric: tabular-nums; }
@@ -431,7 +430,7 @@ html[data-theme="dark"] .dc-send { color: var(--bg-main); }
   .dc-revisions span { display: none; }
 }
 @container discuss-body (max-width: 720px) {
-  .discussion { margin-inline: 8px; grid-template-columns: minmax(250px, 2fr) minmax(0, 3fr); }
+  .discussion { grid-template-columns: minmax(250px, 2fr) minmax(0, 3fr); }
   .dc-bar { height: 44px; padding-inline: 12px; }
 }
 @container discuss-body (max-width: 590px) {

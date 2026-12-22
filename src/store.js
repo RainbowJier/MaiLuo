@@ -54,6 +54,7 @@ export const S = reactive({
   config: { root: '', frontend: '', backend: '' },
   configOpen: false,
   createOpen: false,        // 新建需求命名弹窗（侧栏 + 按钮与空状态主按钮共用）
+  requirementGroups: [],
   sessions: [],             // 需求工作流列表：{ id, isRequirement, name, notes, projectRoot, claudeId, stage, stages, status, runningStage, claudeError }
   activeId: null,
   sessionSeq: 0,
@@ -369,6 +370,12 @@ export async function initApp() {
   S.config = { ...S.config, ...cfg };
   S.layouts = layouts || {};
 
+  const groups = new Map();
+  for (const group of Array.isArray(ses?.requirementGroups) ? ses.requirementGroups : []) {
+    if (typeof group?.id !== 'string' || !group.id || !normalizeReqName(group.name)) continue;
+    groups.set(group.id, { id: group.id, name: normalizeReqName(group.name), collapsed: group.collapsed === true });
+  }
+  S.requirementGroups = [...groups.values()];
   if (ses?.sessions?.length) {
     S.sessions = ses.sessions;
     S.sessionSeq = Math.max(0, ...S.sessions.map(s => Number(s.id) || 0));
@@ -383,6 +390,9 @@ export async function initApp() {
   for (const s of canonical.sessions) {
     if (s.stages?.dbDesign?.manual) S.dbManual[s.id] = true;
     if (s.stages?.dbDesign?.changes) S.dbChanges[s.id] = plain(s.stages.dbDesign.changes);
+  }
+  for (const session of canonical.sessions) {
+    if (!groups.has(session.groupId)) delete session.groupId;
   }
   S.sessions = canonical.sessions;
   S.activeId = canonical.activeId;
@@ -859,7 +869,9 @@ export function persistSessions(immediate = false) {
 function saveSessionsSnapshot(sync = false) {
   const sessions = S.sessions.map(s => ({
     id: s.id,
-    isRequirement: true,
+    isRequirement: !s.freeChat,
+    freeChat: s.freeChat || undefined,
+    groupId: s.freeChat ? undefined : s.groupId,
     name: s.name,
     notes: s.notes || '',
     projectRoot: s.projectRoot || S.config.root,
@@ -880,7 +892,7 @@ function saveSessionsSnapshot(sync = false) {
     claudeError: s.claudeError || '',
     status: s.status === 'running' ? 'idle' : (s.status || 'idle')
   }));
-  const payload = plain({ sessions, activeId: S.activeId });
+  const payload = plain({ sessions, activeId: S.activeId, requirementGroups: S.requirementGroups });
   if (sync && typeof api.saveSessionsSync === 'function') {
     try { api.saveSessionsSync(payload); } catch { /* ignore */ }
     return Promise.resolve();
@@ -1005,14 +1017,58 @@ export function ensureSessionUuid(s) {
   return s.claudeId;
 }
 
-export function createRequirement(name = '', notes = '') {
+export function saveRequirementGroup(name, id = '') {
+  const title = normalizeReqName(name);
+  if (!title) return '请输入分组名称';
+  if (S.requirementGroups.some(g => g.id !== id && g.name === title)) return '已存在同名分组';
+  if (id) {
+    const group = S.requirementGroups.find(g => g.id === id);
+    if (!group) return '分组已不存在';
+    group.name = title;
+  } else {
+    S.requirementGroups.unshift({ id: crypto.randomUUID(), name: title, collapsed: false });
+  }
+  persistSessions();
+  return '';
+}
+
+export function removeRequirementGroup(id) {
+  S.requirementGroups = S.requirementGroups.filter(g => g.id !== id);
+  for (const session of S.sessions) {
+    if (session.groupId === id) delete session.groupId;
+  }
+  persistSessions();
+}
+
+export function moveRequirement(id, groupId) {
+  const session = S.sessions.find(s => s.id === id && !s.freeChat);
+  const group = S.requirementGroups.find(g => g.id === groupId);
+  if (!session || (groupId && !group)) return;
+  session.groupId = group?.id;
+  if (group) group.collapsed = false;
+  persistSessions();
+}
+
+export function createRequirement(name = '', notes = '', groupId = '') {
+  const group = S.requirementGroups.find(g => g.id === groupId);
+  if (group) group.collapsed = false;
+  return createSession(name, notes, false, group?.id);
+}
+
+export function createFreeChat() {
+  return createSession('', '', true);
+}
+
+function createSession(name, notes, freeChat, groupId) {
   if (!S.config.root) { S.configOpen = true; return null; }
   abortSessionRequest(activeSession());
   S.sessionSeq += 1;
-  const title = normalizeReqName(name) || `需求 ${S.sessionSeq}`;
+  const title = normalizeReqName(name) || `${freeChat ? '自由会话' : '需求'} ${S.sessionSeq}`;
   const s = {
     id: S.sessionSeq,
-    isRequirement: true,
+    isRequirement: !freeChat,
+    freeChat,
+    groupId,
     name: title,
     notes: String(notes || ''),
     projectRoot: S.config.root,
@@ -1065,6 +1121,7 @@ export function deleteRequirement(id) {
     if (isRunActive(run)) void cancelRun(run.requestId).then(() => {}, () => {});
     else delete S.runs[key];
   }
+  if (target.claudeId) void api.terminalStop(target.claudeId);
   S.sessions.splice(idx, 1);
   delete S.dbChanges[id];
   delete S.dbManual[id];
@@ -1081,7 +1138,7 @@ export function deleteRequirement(id) {
     if (!next) {
       S.terminalOpen = false;
       setTerminalState({ alive: false, error: '' });
-      void api.terminalStop();
+      if (!target.claudeId) void api.terminalStop();
     }
   }
   persistSessions();

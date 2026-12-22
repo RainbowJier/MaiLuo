@@ -12,9 +12,9 @@
 .code-design-status.done { color: var(--green); background: var(--green-soft); }
 .code-design-notice { justify-content: space-between; padding: 10px 14px; border-radius: var(--radius-control); background: var(--amber-soft); font-size: 13px; }
 .code-design-error { color: var(--red); font-size: 13px; }
-.code-design-panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; flex: 1; min-height: 300px; }
-.code-design-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-radius: var(--radius-card); border: 1px solid var(--border-soft); background: var(--bg-card); overflow: hidden; }
-.code-design-pane:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.code-design-panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--border-soft); border-block: 1px solid var(--border-soft); flex: 1; min-height: 300px; }
+.code-design-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-main); overflow: hidden; }
+.code-design-pane:focus-within > header { color: var(--accent-dark); }
 .code-design-pane > header { justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border-soft); font-size: 13px; font-weight: 600; }
 .code-design-pane small { font-weight: 400; color: var(--text-secondary); }
 .code-design-pane textarea, .code-design-preview { flex: 1; min-height: 0; padding: 18px 20px; overflow: auto; }

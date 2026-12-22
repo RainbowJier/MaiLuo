@@ -1,6 +1,6 @@
 <template>
-  <section class="terminal-drawer" :class="{ collapsed: !S.terminalOpen, resizing: resizing }"
-           :style="{ height: S.terminalOpen ? S.terminalHeight + 'px' : '40px', '--terminal-content-height': Math.max(1, S.terminalHeight - 41) + 'px' }">
+  <section id="agent-terminal" class="terminal-drawer" :inert="!S.terminalOpen" :class="{ collapsed: !S.terminalOpen, resizing: resizing }"
+           :style="{ height: S.terminalOpen ? S.terminalHeight + 'px' : '0px', '--terminal-content-height': Math.max(1, S.terminalHeight - 41) + 'px' }">
     <div v-if="S.terminalOpen" class="td-resize" title="拖动调整高度" @mousedown="startResize"></div>
     <header class="td-head" @click="toggle">
       <span class="td-chevron" :class="{ open: S.terminalOpen }">

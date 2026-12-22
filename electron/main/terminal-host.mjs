@@ -66,7 +66,49 @@ function latestUsage(file, size) {
 }
 
 /** 同时保留一个 Pi PTY 和一个 MaiLuo 请求，通过会话 JSONL 读取回复。 */
-export function createTerminalHost({ notify, spawnPty, env = process.env, home = os.homedir(), now = Date.now, startupGraceMs = 500, debug = () => {} }) {
+// 需求工作流仍共用一个终端。自由会话按 ID 独立运行，直到退出或被删除。
+export function createTerminalHost(options) {
+  const workflow = createSingleTerminal(options);
+  const chats = new Map();
+
+  function start(payload) {
+    const { sessionId, freeChat } = payload;
+    if (!freeChat) return workflow.start(payload);
+    let host = chats.get(sessionId);
+    if (!host) {
+      host = createSingleTerminal({ ...options, notify(event) {
+        if (event.type === 'exit' && chats.get(sessionId) === host) chats.delete(sessionId);
+        options.notify(event);
+      } });
+      chats.set(sessionId, host);
+    }
+    const result = host.start(payload);
+    if (!result.ok && !host.snapshot()) chats.delete(sessionId);
+    return result;
+  }
+
+  function route(action, payload = {}) {
+    const host = chats.get(payload.sessionId) || workflow;
+    if (payload.sessionId && host.snapshot()?.sessionId !== payload.sessionId) {
+      return { ok: false, error: '终端会话已切换或关闭' };
+    }
+    return host[action](payload);
+  }
+
+  return {
+    ...workflow, start,
+    write: payload => route('write', payload),
+    resize: payload => route('resize', payload),
+    stop: payload => route('stop', payload),
+    dispose() {
+      for (const chat of chats.values()) chat.dispose();
+      chats.clear();
+      workflow.dispose();
+    }
+  };
+}
+
+function createSingleTerminal({ notify, spawnPty, env = process.env, home = os.homedir(), now = Date.now, startupGraceMs = 500, debug = () => {} }) {
   let term = null;
 
   function emitUsage(current) {

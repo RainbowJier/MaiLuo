@@ -428,7 +428,7 @@ async function resetScenario(sessions, config = {}) {
   if (sessions.length) {
     const name = sessions[0].name;
     await waitFor(async () => {
-      const title = String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).trim();
+      const title = String(await evalJs(`(document.querySelector('.req-card.active .req-name') || {}).textContent || ''`)).trim();
       return title === name;
     }, `reset to session ${name}`);
     if (sessions[0].stage === 'discuss') await waitVisible('discussion');
@@ -579,7 +579,7 @@ async function openEmptyDbDesign() {
 }
 async function switchTo(session) {
   await click('.req-card', { text: session.name });
-  await waitFor(() => evalJs(`${textOf('.detail-title h1')} === ${json(session.name)}`), `switch to ${session.name}`);
+  await waitFor(() => evalJs(`${textOf('.req-card.active .req-name')} === ${json(session.name)}`), `switch to ${session.name}`);
   await waitTerminalReady();
   assert((await getState()).terminal?.sessionId === session.claudeId, 'terminal did not follow the active requirement');
 }
@@ -676,15 +676,15 @@ async function testBootTerminalAndLayout(record) {
   assert(isUuid(startCalls[0].payload.sessionId), 'terminal:start did not carry the requirement claudeId', startCalls[0]);
   await waitTerminalReady();
 
-  // 终端默认折叠：只露标题栏，不会自动展开抢占讨论区。
+  // 终端默认折叠：不占用底部空间，不会自动展开抢占讨论区。
   const boot = await evalJs(`(() => {
     const el = document.querySelector('.terminal-drawer');
     const r = el.getBoundingClientRect();
     return { collapsed: el.classList.contains('collapsed'), height: Math.round(r.height) };
   })()`);
-  assert(boot.collapsed && boot.height <= 45, 'terminal drawer must start collapsed', boot);
+  assert(boot.collapsed && boot.height === 0, 'terminal drawer must start collapsed', boot);
   await shot('01a-terminal-collapsed');
-  await click('.td-head');
+  await click('.terminal-toggle');
   // 终端抽屉展开动画 420ms：等高度稳定在 300px 再量布局。
   await waitFor(async () => evalJs(`(() => {
     const el = document.querySelector('.terminal-drawer');
@@ -729,6 +729,65 @@ async function testBootTerminalAndLayout(record) {
   await shot('02-terminal-restarted');
 }
 
+async function testFreeChatContinuity() {
+  const first = { ...makeSession(2, '会话一'), freeChat: true, isRequirement: false };
+  const second = { ...makeSession(3, '会话二'), freeChat: true, isRequirement: false };
+  await resetScenario([makeSession(1, '需求'), first, second]);
+  const toggle = 'section[aria-label="自由会话"] .groups-title';
+  if (await evalJs(`document.querySelector('${toggle}').ariaExpanded === 'false'`)) {
+    await click(toggle);
+    await waitFor(() => evalJs(`getComputedStyle(document.querySelector('section[aria-label="自由会话"] .sidebar-fold')).opacity === '1'`), 'show free chats');
+  }
+  const select = async chat => {
+    await click('.req-card', { text: chat.name });
+    await waitFor(() => evalJs(`!!document.querySelector('[data-chat-id="${chat.id}"]')?.offsetWidth`), `show ${chat.name}`);
+  };
+  const send = (chat, chunk) => rpc.call('event', { event: { type: 'data', sessionId: chat.claudeId, chunk } });
+  const screen = chat => evalJs(`${textOf(`[data-chat-id="${chat.id}"] .xterm-rows`)}`);
+  await select(first);
+  await send(first, 'FIRST-START');
+  await waitFor(async () => (await screen(first)).includes('FIRST-START'), 'first chat running');
+  await select(second);
+  await send(first, 'FIRST-FINISH');
+  await send(second, 'SECOND-ONLY');
+  await waitFor(async () => (await screen(second)).includes('SECOND-ONLY'), 'second chat running');
+  assert(!(await screen(second)).includes('FIRST-'), 'background output leaked to second chat');
+  await select(first);
+  await waitFor(async () => (await screen(first)).includes('FIRST-FINISH'), 'background output retained');
+  const text = await screen(first);
+  assert(text.includes('FIRST-START') && !text.includes('SECOND-ONLY'), 'first terminal history preserved');
+  const starts = (await getState()).calls.filter(c => c.channel === 'terminal:start' && c.payload.freeChat);
+  assert(starts.length === 2 && starts[0].payload.sessionId === first.claudeId && starts[1].payload.sessionId === second.claudeId, 'returning to a chat must reuse its terminal', starts);
+}
+
+async function testRequirementGroups() {
+  await resetScenario([makeSession(1, '用户管理')]);
+  await click('.add-folder');
+  await waitFor(() => evalJs(`!!document.querySelector('.modal-create input')`), 'group dialog');
+  await typeText('系统管理');
+  await key('Enter');
+  const saved = await waitPersisted(data => data.requirementGroups?.length === 1, 'save empty folder');
+  const id = saved.requirementGroups[0].id;
+  await reloadRenderer();
+  await click('.folder-toggle');
+  await click('.folder-add');
+  await waitFor(() => evalJs(`document.querySelector('#req-folder-select')?.value === ${json(id)}`), 'preselect folder');
+  await typeText('部门管理');
+  await key('Enter');
+  await waitPersisted(data => data.sessions.some(s => s.name === '部门管理' && s.groupId === id), 'create in folder');
+  await click('.folder-toggle');
+  await waitPersisted(data => data.requirementGroups[0].collapsed, 'remember collapse');
+  await reloadRenderer();
+  assert(await evalJs(`document.querySelector('.folder-toggle').ariaExpanded === 'false'`), 'folder stays collapsed');
+  await click('.folder-toggle');
+  await waitFor(() => evalJs(`${textOf('.req-folder .req-card.active .req-name')} === '部门管理'`), 'grouped requirement remains active');
+  await waitFor(() => evalJs(`document.querySelector('.req-folder .sidebar-fold').clientHeight >= document.querySelector('.req-folder .req-card').offsetHeight`), 'folder expansion settles');
+  await shot('requirement-groups');
+  await click('.folder-edit');
+  await click('.remove-folder');
+  await waitPersisted(data => !data.requirementGroups.length && data.sessions.length === 2 && data.sessions.every(s => !s.groupId), 'remove folder without deleting requirements');
+}
+
 async function testRequirementCrud(record) {
   await resetScenario([]);
   const names = () => evalJs(`[...document.querySelectorAll('.req-name')].map((e) => e.textContent.trim())`);
@@ -756,14 +815,58 @@ async function testRequirementCrud(record) {
   await waitFor(async () => (await names()).includes('回归-需求B-改'), 'renamed requirement B');
 
   await click('.req-card', { text: '回归-需求A' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('回归-需求A'), 'select requirement A');
+  await waitFor(async () => String(await evalJs(`(document.querySelector('.req-card.active .req-name') || {}).textContent || ''`)).includes('回归-需求A'), 'select requirement A');
   await click('.req-card', { text: '回归-需求B-改' });
-  await waitFor(async () => String(await evalJs(`(document.querySelector('.detail-title h1') || {}).textContent || ''`)).includes('回归-需求B-改'), 'select requirement B');
+  await waitFor(async () => String(await evalJs(`(document.querySelector('.req-card.active .req-name') || {}).textContent || ''`)).includes('回归-需求B-改'), 'select requirement B');
   await click('.req-card.active button[title="删除需求"]');
   await waitFor(async () => (await names()).length === 1, 'delete requirement B');
   const persisted = await waitPersisted((data) => data.sessions?.length === 1, 'persisted single requirement');
   assert(persisted.sessions[0].name === '回归-需求A', 'unexpected persisted requirement name', persisted.sessions[0]);
   record.notes.push(`persisted rows: ${persisted.sessions.map((s) => s.name).join(', ')}`);
+  await click('button[title="新建自由会话"]');
+  const chat = await waitPersisted(data => data.sessions?.find(s => s.freeChat && s.id === data.activeId), 'persisted free chat');
+  const chatId = chat.sessions.find(s => s.freeChat).claudeId;
+  await rpc.call('reload');
+  await waitRenderer();
+  await waitFor(() => evalJs(`!!document.querySelector('[aria-label="自由会话"] .req-card.active') && !!document.querySelector('.detail-panel > .ct-wrap') && !document.querySelector('.workflow-stepper')`), 'restore free chat');
+  await waitFor(async () => (await getState()).terminal?.sessionId === chatId, 'independent Pi session');
+  await switchTo(persisted.sessions[0]);
+  await waitVisible('discussion');
+  const chats = 'section[aria-label="自由会话"]';
+  async function checkFoldMotion(opening) {
+    await evalJs(`(() => {
+      const fold = document.querySelector('${chats} .sidebar-fold');
+      const frames = window.__foldFrames = [];
+      const start = performance.now();
+      function sample(now) {
+        frames.push({ time: now - start, height: fold.clientHeight });
+        if (now - start < 1050) requestAnimationFrame(sample);
+      }
+      requestAnimationFrame(sample);
+    })()`);
+    await click(`${chats} .groups-title`);
+    await waitFor(() => evalJs(`window.__foldFrames.at(-1)?.time >= 1000`), 'capture sidebar motion');
+    const frames = await evalJs(`window.__foldFrames`);
+    const max = Math.max(...frames.map(f => f.height));
+    const mid = frames.filter(f => f.height > 0 && f.height < max);
+    const elapsed = mid.length ? mid.at(-1).time - mid[0].time : 0;
+    record.notes.push(`sidebar ${opening ? 'expand' : 'collapse'}: ${Math.round(elapsed)}ms of intermediate heights`);
+    // 隐藏窗口可能被 Chromium 限帧，时长以实际 CSS 设置为准，另验中间帧及最终高度。
+    const duration = await evalJs(`getComputedStyle(document.querySelector('${chats} .sidebar-fold')).transitionDuration.split(',')[0]`);
+    assert(duration === '0.4s' && new Set(mid.map(f => f.height)).size >= 6 && frames.at(-1).height === (opening ? max : 0), 'sidebar should animate through intermediate heights', frames);
+  }
+  await checkFoldMotion(false);
+  await reloadRenderer();
+  await waitFor(() => evalJs(`document.querySelector('${chats} .groups-title')?.ariaExpanded === 'false'
+    && document.querySelector('${chats} .sidebar-fold')?.clientHeight === 0
+    && document.querySelector('.req-card.active')?.getClientRects().length`), 'chat collapse survives reload independently');
+  await rpc.call('motion-preference', { value: 'reduce' });
+  try { await checkFoldMotion(true); }
+  finally { await rpc.call('motion-preference', { value: null }); }
+  await waitFor(() => evalJs(`(() => {
+    const fold = document.querySelector('${chats} .sidebar-fold');
+    return fold.clientHeight > 0 && fold.clientHeight === fold.firstElementChild.scrollHeight && getComputedStyle(fold).opacity === '1';
+  })()`), 'expand chats');
   await shot('03-requirements-crud');
 }
 
@@ -1735,7 +1838,7 @@ async function testThemeGradient(record) {
           const el = document.querySelector('.window-controls');
           return el ? { color: getComputedStyle(el).color,
             buttons: el.querySelectorAll('button').length,
-            background: getComputedStyle(el.closest('.title-bar')).backgroundColor } : null;
+            background: getComputedStyle(el.closest('.detail-header')).backgroundColor } : null;
         })()`);
         writeJson(path.join(TEST_DIR, `theme-${preference}-${mode}.json`), { ...probe, state, controls });
         const moving = probe.frames.filter(f => f.progress > 0.02 && f.progress < 0.98);
@@ -1744,8 +1847,8 @@ async function testThemeGradient(record) {
           `${preference}-${mode}: theme must reveal gradually, not flash`,
           { frames: probe.frames, ticks: probe.ticks, gaps: probe.gaps });
         assert(controls?.buttons === 3 && (mode === 'dark'
-          ? controls.background === 'rgb(30, 28, 26)' && controls.color === 'rgb(241, 236, 229)'
-          : controls.background === 'rgb(247, 247, 245)' && controls.color === 'rgb(41, 38, 33)'),
+          ? controls.background === 'rgb(40, 37, 47)' && controls.color === 'rgb(246, 239, 230)'
+          : controls.background === 'rgb(255, 255, 255)' && controls.color === 'rgb(48, 45, 41)'),
           `${preference}-${mode}: window control buttons must follow the theme color`, controls);
         const first = probe.frames[0].maskPosition.split(' ').map(parseFloat);
         const last = probe.frames.at(-1).maskPosition.split(' ').map(parseFloat);
@@ -1754,8 +1857,8 @@ async function testThemeGradient(record) {
         assert(state.mode === mode && state.saved === mode && !state.transitioning,
           'theme must finish, persist, and release its transition state', state);
         if (mode === 'dark') {
-          assert((state.background.includes('135deg') || state.background.includes('to right top')) && state.sidebar === 'rgba(0, 0, 0, 0)'
-            && state.panel === 'rgba(0, 0, 0, 0)', 'dark gradient must show through the whole workspace', state);
+          assert(state.background === 'none' && state.sidebar === 'rgb(49, 45, 57)'
+            && state.panel === controls.background, 'dark sidebar and workspace use distinct solid surfaces', state);
           await shot(`theme-${preference}-dark`);
         }
         record.notes.push(`${preference}-${mode}: ${positions.size} intermediate mask positions`);
@@ -1774,8 +1877,8 @@ async function testThemeGradient(record) {
 async function testTitlebarThemeMotion(record) {
   await evalJs(`localStorage.setItem('mailuo.theme', 'light')`);
   await resetScenario([makeSession(1, '标题栏主题动画')]);
-  const light = [250, 249, 245];
-  const dark = [26, 25, 23];
+  const light = [255, 255, 255];
+  const dark = [40, 37, 47];
   const distance = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
   try {
     for (const preference of ['no-preference', 'reduce']) {
@@ -1828,15 +1931,15 @@ async function testTitlebarThemeMotion(record) {
 async function testWindowControls(record) {
   await resetScenario([makeSession(1, '窗口按钮')]);
   const layout = await evalJs(`(() => {
-    const title = document.querySelector('.title-bar');
+    const title = document.querySelector('.detail-panel > .detail-header');
     const buttons = [...title.querySelectorAll('.window-control')];
-    return { title: title.innerText, drag: getComputedStyle(title).webkitAppRegion,
+    return { top: title.getBoundingClientRect().top, sidebarTop: document.querySelector('.sidebar').getBoundingClientRect().top, drag: getComputedStyle(title).webkitAppRegion,
       controls: buttons.map(el => ({ label: el.getAttribute('aria-label'),
         drag: getComputedStyle(el).webkitAppRegion, height: el.getBoundingClientRect().height })) };
   })()`);
-  assert(layout.title.includes('MaiLuo') && layout.drag === 'drag' && layout.controls.length === 3
+  assert(layout.top === 0 && layout.sidebarTop === 0 && layout.drag === 'drag' && layout.controls.length === 3
     && layout.controls.every(b => b.drag === 'no-drag' && b.height === 32),
-    'title stays visible and draggable; controls stay clickable', layout);
+    'detail header and sidebar start at the top; header drags and controls stay clickable', layout);
   try {
     await click('.window-control[aria-label="最大化"]');
     await waitFor(async () => (await rpc.call('window-state')).maximized
@@ -1892,8 +1995,8 @@ async function testTerminalDrawerMotion(record) {
           requestAnimationFrame(sample);
           return true;
         })()`);
-        // 抽屉标题栏点一下开合切换：展开与折叠都走它。
-        await click('.td-head');
+        // 右上角按钮控制抽屉开合。
+        await click('.terminal-toggle');
         const probe = await waitFor(() => evalJs(`window.__terminalMotionProbe?.done ? window.__terminalMotionProbe : null`),
           `${label} terminal frame capture`, 5000);
         writeJson(path.join(TEST_DIR, `${slugify(currentTest.name)}-${label}-motion.json`), probe);
@@ -1915,9 +2018,9 @@ async function testTerminalDrawerMotion(record) {
   for (const { details, frames, opening } of captures) {
     assert(details.intermediateHeights >= 6 && details.middleDuration >= 150,
       `${details.label}: terminal must slide through multiple heights, not flash`, details);
-    assert(Math.abs(details.finalHeight - (opening ? 300 : 40)) < 2,
+    assert(Math.abs(details.finalHeight - (opening ? 300 : 0)) < 2,
       `${details.label}: terminal must reach its intended height`, details);
-    assert(details.minHeight >= 39 && details.maxHeight <= 301,
+    assert(details.minHeight >= 0 && details.maxHeight <= 301,
       `${details.label}: height motion must not overshoot`, details);
     assert(frames.every(f => f.terminalSame && f.screenHeight > 80),
       `${details.label}: terminal must remain mounted and usable throughout motion`, details);
@@ -1934,7 +2037,7 @@ async function testDrawerDragCollapseResize(record) {
   assert(initialCollapsed, 'drawer should default to collapsed');
 
   // 等待实际高度就位，再验证拖动与手动折叠。
-  await click('.td-head');
+  await click('.terminal-toggle');
   await waitFor(() => evalJs(`Math.abs(document.querySelector('.terminal-drawer').getBoundingClientRect().height - 300) < 1`),
     'terminal expansion settles');
   const before = await evalJs(`(() => {
@@ -1948,8 +2051,8 @@ async function testDrawerDragCollapseResize(record) {
   const dragged = await evalJs(`(() => { const r = document.querySelector('.terminal-drawer').getBoundingClientRect(); return { height: Math.round(r.height) }; })()`);
   assert(dragged.height > before.drawer.height + 40, 'dragging the resize bar up should increase the drawer height', { before, dragged });
 
-  await click('.td-head');
-  await waitFor(() => evalJs(`Math.abs(document.querySelector('.terminal-drawer').getBoundingClientRect().height - 40) < 1`),
+  await click('.terminal-toggle');
+  await waitFor(() => evalJs(`Math.abs(document.querySelector('.terminal-drawer').getBoundingClientRect().height) < 1`),
     'terminal collapse settles');
   const collapsed = await evalJs(`(() => {
     const drawer = document.querySelector('.terminal-drawer');
@@ -1966,7 +2069,7 @@ async function testDrawerDragCollapseResize(record) {
     };
   })()`);
   assert(collapsed.collapsed, 'drawer did not enter the collapsed state', collapsed);
-  assert(collapsed.drawerHeight <= 45, 'collapsed drawer should be ~40px tall', collapsed);
+  assert(collapsed.drawerHeight === 0, 'hidden terminal must take no space', collapsed);
   assert(collapsed.bodyHeight >= 200, 'collapsed drawer must keep the terminal body laid out at its target height', collapsed);
   assert(collapsed.xterm && collapsed.xterm.width > 200 && collapsed.xterm.height > 80, 'xterm must keep a real size while collapsed', collapsed);
   const resizeState1 = await getState();
@@ -1991,7 +2094,7 @@ async function testDrawerDragCollapseResize(record) {
   const last2 = resizes2[resizes2.length - 1].payload;
   assert(last2.cols > 10 && last2.rows > 5, 'xterm resize while collapsed must keep usable cols/rows', last2);
 
-  await click('.td-head');
+  await click('.terminal-toggle');
   await sleep(450);
   const expanded = await evalJs(`(() => {
     const drawer = document.querySelector('.terminal-drawer');
@@ -2667,7 +2770,7 @@ async function testCodeDesign() {
   await waitVisible('doc-move-design');
   assert(!await enabled('doc-confirm'), 'technical sections require separation');
   await click(byId('doc-move-design'));
-  const d = await waitDiscussion(d => !d.document.includes('GET /api'), 'API design moved out of requirement');
+  const d = await waitDiscussion(d => d.version >= 2 && !d.document.includes('GET /api'), 'API design moved out of requirement');
   assert(d.document.includes('查看部门树') && d.document.includes('历史归属') && d.history[0].document === mixed, 'requirements and history preserved');
   await confirmDocument();
   await openEmptyDbDesign();
@@ -3133,6 +3236,8 @@ async function testWideBoard(record) {
 const tests = [
   ['01-boot-terminal-and-layout', testBootTerminalAndLayout],
   ['02-requirement-crud', testRequirementCrud],
+  ['02-requirement-groups', testRequirementGroups],
+  ['02-free-chat-continuity', testFreeChatContinuity],
   ['03-discussion-progress-label', testDiscussionProgress],
   ['04-discussion-context', testDiscussionContext],
   ['05-discussion-blocked', testDiscussionBlocked],

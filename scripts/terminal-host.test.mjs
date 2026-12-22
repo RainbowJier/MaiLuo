@@ -819,3 +819,32 @@ test('Pi context edits keep the same request open after a failed attempt is omit
     assert.equal(replies[0].text, '重试成功');
   });
 });
+
+test('free chats keep running independently across switches and stop only their own PTY', async () => {
+  const stopped = [];
+  const terminals = [];
+  await withRig({ spawn() {
+    const pty = fakePty();
+    pty.onExit(() => stopped.push(pty));
+    terminals.push(pty);
+    return pty;
+  } }, ({ f, host, events }) => {
+    const open = sessionId => host.start({ root: f.root, freeChat: true, sessionId });
+    assert.equal(open(UUID).restarted, true);
+    host.write({ sessionId: UUID, data: 'start' });
+    assert.equal(open(OTHER).restarted, true);
+    terminals[0].emit('background result');
+    assert.equal(events.at(-1).sessionId, UUID);
+    assert.equal(events.at(-1).chunk, 'background result');
+    host.write({ sessionId: OTHER, data: 'second' });
+    assert.equal(open(UUID).restarted, false);
+    assert.equal(terminals.length, 2);
+    assert.deepEqual(stopped, []);
+    assert.deepEqual(terminals.map(t => t.written), [['start'], ['second']]);
+    host.stop({ sessionId: OTHER });
+    assert.deepEqual(stopped, [terminals[1]]);
+    assert.equal(host.write({ sessionId: OTHER, data: 'late' }).ok, false);
+    assert.equal(host.write({ sessionId: UUID, data: 'continue' }).ok, true);
+  });
+  assert.deepEqual(stopped, [terminals[1], terminals[0]]);
+});

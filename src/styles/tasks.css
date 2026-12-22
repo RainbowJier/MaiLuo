@@ -31,10 +31,6 @@
   justify-content: center;
   gap: 12px;
   padding: 48px 24px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-soft);
   text-align: center;
   margin: 6px 0 0;
 }
@@ -93,11 +89,8 @@
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  background: var(--bg-card);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-card);
-  padding: 13px 17px;
-  box-shadow: var(--shadow-soft);
+  border-bottom: 1px solid var(--border-soft);
+  padding: 0 0 14px;
   animation: cardIn var(--dur-base) var(--ease-out) backwards;
 }
 .tab-tasks .gate-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
@@ -330,7 +323,7 @@ details[open] > :is(.tk-readiness-head, summary)::after { transform: rotate(225d
   min-width: 0;
   transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
 }
-.tk-card:hover { box-shadow: var(--shadow-panel); }
+.tk-card:hover { border-color: var(--border); }
 .tk-card.is-critical { border-left: 3px solid var(--accent); }
 .tk-card.has-conflict { border-color: rgba(179, 76, 69, 0.45); }
 .tk-card.is-editing { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }

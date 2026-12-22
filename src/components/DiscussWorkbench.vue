@@ -225,7 +225,6 @@ function updateFlow(next) {
 
       <div v-show="!records" ref="thread" class="dc-thread" tabindex="0" aria-label="讨论消息" @scroll="trackScroll">
         <div v-if="empty" class="dc-welcome">
-          <div class="dc-author"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg>MaiLuo</div>
           <h3>{{ hasDocument ? '想先聊聊文档的哪一部分？' : '想解决什么问题？' }}</h3>
           <p>{{ hasDocument ? '选中文档中的一段，或直接告诉我你的想法。' : '说说谁会用、在什么场景下用。我会提出具体方案，和你一起敲定关键选择。' }}</p>
           <button v-if="!hasDocument" type="button" class="dc-seed" data-testid="discuss-seed" :disabled="running || !!shortcutBlock" :title="shortcutBlock" @click="seed">

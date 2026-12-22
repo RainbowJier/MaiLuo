@@ -18,9 +18,9 @@ const api = {
 
   /* 原生 pi 终端（PTY 宿主在主进程）；claude:check 等通道名是历史命名 */
   terminalStart: (p) => ipcRenderer.invoke('terminal:start', p),
-  terminalWrite: (data) => ipcRenderer.invoke('terminal:write', { data }),
-  terminalResize: (cols, rows) => ipcRenderer.invoke('terminal:resize', { cols, rows }),
-  terminalStop: () => ipcRenderer.invoke('terminal:stop'),
+  terminalWrite: (data, sessionId) => ipcRenderer.invoke('terminal:write', { data, sessionId }),
+  terminalResize: (cols, rows, sessionId) => ipcRenderer.invoke('terminal:resize', { cols, rows, sessionId }),
+  terminalStop: sessionId => ipcRenderer.invoke('terminal:stop', { sessionId }),
   terminalAnalyze: (p) => ipcRenderer.invoke('terminal:analyze', p),
   terminalCancel: (p) => ipcRenderer.invoke('terminal:cancel', p),
   terminalInject: (p) => ipcRenderer.invoke('terminal:inject', p),

@@ -19,7 +19,7 @@
 .tab-db { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow-y: auto; padding: 22px var(--rail-x, 28px) 30px; gap: 16px; }
 .db-result { display: flex; flex-direction: column; gap: 14px; }
 /* ---------- 空状态（FR-3） ---------- */
-.db-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 48px 24px; background: var(--bg-card); border: 1px solid var(--border-soft); border-radius: var(--radius-card); box-shadow: var(--shadow-soft); text-align: center; margin: 6px 0 0; }
+.db-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 48px 24px; text-align: center; margin: 6px 0 0; }
 .db-empty-ill { width: 170px; height: 118px; color: var(--accent); }
 .db-empty-ill svg { width: 100%; height: 100%; }
 .db-empty-ill .ill-card { stroke: var(--accent); fill: var(--accent-soft); }
@@ -35,7 +35,7 @@
 .db-skeleton .sk-list { min-height: 300px; }
 .db-skeleton .sk-canvas { min-height: 460px; border: 1px solid var(--border-soft); border-radius: var(--radius-panel); }
 /* ---------- 门禁栏（FR-26 / FR-27） ---------- */
-.tab-db .gate-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; background: var(--bg-card); border: 1px solid var(--border-soft); border-radius: var(--radius-card); padding: 13px 17px; box-shadow: var(--shadow-soft); animation: cardIn var(--dur-base) var(--ease-out) backwards; }
+.tab-db .gate-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--border-soft); padding: 0 0 14px; animation: cardIn var(--dur-base) var(--ease-out) backwards; }
 .tab-db .gate-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .tab-db .gate-badge { font-size: 11.5px; font-weight: 700; padding: 5px 11px; border-radius: 999px; white-space: nowrap; }
 .tab-db .gate-badge.pending { background: var(--amber-soft); color: var(--amber); }

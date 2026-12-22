@@ -103,7 +103,7 @@ export function createRollbackService({storageDir, readJson, writeJson, authoriz
       const result = await restoreRequirementCheckpoint({...args,beforeApply:async ({session:target,oldHead,newHead,branch}) => {
         await verify();
         const restored = {...target, id:session.id, projectRoot:session.projectRoot, claudeId:session.claudeId,
-          historyId:session.historyId || session.claudeId, restoreEpoch:randomUUID()};
+          groupId:session.groupId, historyId:session.historyId || session.claudeId, restoreEpoch:randomUUID()};
         const q = restored.stages?.implement?.data?.queue;
         if (oldHead !== newHead && q && !q.delivery) q.revertedDelivery = {commit:oldHead,restoredAt:newHead};
         journal = {id:session.id, original:fingerprint(session), restored,oldHead,newHead,branch};

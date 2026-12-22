@@ -1,11 +1,10 @@
 <template>
   <div class="app-shell">
-    <TitleBar />
     <Sidebar />
-    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen && S.activeId != null }"
-         :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 40) + 'px' }">
+    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
+         :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 0) + 'px' }">
       <DetailPanel />
-      <AgentTerminal v-if="S.activeId != null" />
+      <AgentTerminal v-if="hasDrawer" />
     </div>
   </div>
   <ConfigModal />
@@ -13,14 +12,15 @@
 </template>
 
 <script setup>
-import { onMounted } from 'vue';
-import TitleBar from './components/TitleBar.vue';
+import { computed, onMounted } from 'vue';
 import Sidebar from './components/Sidebar.vue';
 import DetailPanel from './components/DetailPanel.vue';
 import AgentTerminal from './components/AgentTerminal.vue';
 import ConfigModal from './components/ConfigModal.vue';
 import ToastStack from './components/ToastStack.vue';
-import { S, initApp } from './store.js';
+import { S, activeSession, initApp } from './store.js';
+
+const hasDrawer = computed(() => S.activeId != null && !activeSession()?.freeChat);
 
 onMounted(() => initApp());
 </script>

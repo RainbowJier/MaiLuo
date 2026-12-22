@@ -110,7 +110,7 @@ function scheduleAutoData(sessionId) {
   autoDataTimer = setTimeout(() => {
     if (!terminal || terminal.sessionId !== sessionId) return;
     record('mock:auto-data', { sessionId });
-    emitTerminal({ type: 'data', chunk: '\x1b[32mMaiLuo UI mock pi ready\x1b[0m\r\n> ' });
+    emitTerminal({ type: 'data', sessionId, chunk: '\x1b[32mMaiLuo UI mock pi ready\x1b[0m\r\n> ' });
   }, 120);
 }
 

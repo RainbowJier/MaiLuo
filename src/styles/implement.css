@@ -16,10 +16,6 @@
   align-items: center;
   justify-content: center;
   gap: 10px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-card);
-  background: var(--bg-card);
-  box-shadow: var(--shadow-soft);
   text-align: center;
 }
 .im-empty-icon {
@@ -75,7 +71,7 @@
 .im-task-card[data-status="running"] { box-shadow: 0 0 0 2px var(--blue-soft); border-color: var(--blue); }
 .im-status.canceled { background: var(--bg-hover); color: var(--text-secondary); }
 .im-queue { display: flex; flex-direction: column; gap: 14px; }
-.im-wave { padding: 13px; border: 1px solid var(--border-soft); border-radius: var(--radius-card); background: color-mix(in srgb, var(--bg-card-2) 42%, var(--bg-card)); }
+.im-wave { padding: 12px 0; border-top: 1px solid var(--border-soft); }
 .im-wave-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .im-wave-head > div { display: flex; align-items: center; gap: 8px; }
 .im-wave-no { display: inline-flex; width: 23px; height: 23px; align-items: center; justify-content: center; border-radius: 50%; background: var(--accent-soft); color: var(--accent-dark); font-size: 11px; font-weight: 800; }

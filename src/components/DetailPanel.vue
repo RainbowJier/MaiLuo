@@ -1,16 +1,36 @@
 <template>
   <main class="detail-panel">
-    <div class="detail-header" :inert="history.open">
-      <button class="btn-icon menu-btn" :class="{ active: S.sidebarOpen }" title="需求列表" @click="S.sidebarOpen = !S.sidebarOpen">
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13"/>
+    <TitleBar>
+      <button class="btn-icon menu-btn" :inert="history.open" :class="{ active: S.sidebarOpen }" :aria-expanded="S.sidebarOpen" title="需求列表" @click="S.sidebarOpen = !S.sidebarOpen">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <rect x="2" y="3" width="16" height="14" rx="2.5"/><path d="M7.5 3v14"/>
         </svg>
       </button>
-      <div class="detail-title">
-        <h1 :key="title" class="title-fade">{{ title }}</h1>
-        <span class="detail-path">{{ subtitlePath }}</span>
+      <!-- 阶段流程条（仅当开放多个阶段时展示） -->
+      <div v-if="session && !session.freeChat && STEPS.length > 1" class="workflow-stepper" aria-label="需求阶段" role="navigation" :inert="history.open">
+        <template v-for="(st, i) in STEPS" :key="st.key">
+          <button class="wf-step" :aria-current="stage === st.key ? 'step' : undefined"
+                  :class="{
+                    active: stage === st.key,
+                    done: isStepDone(st.key),
+                    running: isStepRunning(st.key),
+                    locked: isStepLocked(st.key)
+                  }"
+                  :title="stepLockTitle(st.key)"
+                  :disabled="isStepLocked(st.key)"
+                  @click="setStage(st.key)">
+            <!-- 等待 AI 回复时徽标换成 …（与 release/v1.2/ui 的 running 态一致），其余时候显示序号 / ✓ -->
+            <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : i + 1) }}</span>
+            <span class="wf-label">{{ st.label }}</span>
+            <span v-if="st.key === 'discuss'" class="wf-count">{{ discussionBadge.text }}</span>
+            <span v-else-if="st.key === 'tasks' && tasksBadge.text" class="wf-count">{{ tasksBadge.text }}</span>
+          </button>
+          <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 4l4 4-4 4"/></svg>
+          </span>
+        </template>
       </div>
-      <div class="detail-actions">
+      <div v-if="!session?.freeChat" class="detail-actions" :inert="history.open">
         <button v-if="session" type="button" class="btn-ghost btn-sm" data-testid="rollback-open"
                 :disabled="rollbackBlocked(session)" title="选择历史版本，一起回滚当前需求的文档与代码" @click="openHistory">
           <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -30,34 +50,12 @@
           {{ primaryLabel }}
         </button>
       </div>
-    </div>
+      <span v-else style="flex: 1"></span>
+    </TitleBar>
 
-    <!-- 阶段流程条（仅当开放多个阶段时展示） -->
-    <div v-if="session && STEPS.length > 1" class="workflow-stepper" :inert="history.open">
-      <template v-for="(st, i) in STEPS" :key="st.key">
-        <button class="wf-step"
-                :class="{
-                  active: stage === st.key,
-                  done: isStepDone(st.key),
-                  running: isStepRunning(st.key),
-                  locked: isStepLocked(st.key)
-                }"
-                :title="stepLockTitle(st.key)"
-                :disabled="isStepLocked(st.key)"
-                @click="setStage(st.key)">
-          <!-- 等待 AI 回复时徽标换成 …（与 release/v1.2/ui 的 running 态一致），其余时候显示序号 / ✓ -->
-          <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : i + 1) }}</span>
-          <span class="wf-label">{{ st.label }}</span>
-          <span v-if="st.key === 'discuss'" class="wf-count">{{ discussionBadge.text }}</span>
-          <span v-else-if="st.key === 'tasks' && tasksBadge.text" class="wf-count">{{ tasksBadge.text }}</span>
-        </button>
-        <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
-        </span>
-      </template>
-    </div>
-
-    <div class="detail-body" :inert="history.open" :key="session?.restoreEpoch"
+    <ClaudeTerminal v-for="chat in openChats" :key="chat.id" :chat="chat"
+                    v-show="chat.id === S.activeId" :data-chat-id="chat.id" />
+    <div v-if="!session?.freeChat" class="detail-body" :inert="history.open" :key="session?.restoreEpoch"
          :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign', 'code-design-body': session && stage === 'codeDesign', 'tasks-body': session && stage === 'tasks', 'implement-body': session && stage === 'implement' }">
       <RunProgressBar />
 
@@ -243,6 +241,8 @@ import {
 } from '../store.js';
 import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, isDiscussionComplete } from '../session-key.js';
 import { getStagePlugin } from '../stores/stage-plugins.js';
+import ClaudeTerminal from './ClaudeTerminal.vue';
+import TitleBar from './TitleBar.vue';
 import DiscussWorkbench from './DiscussWorkbench.vue';
 import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
@@ -261,6 +261,12 @@ const STEPS = WORKFLOW_STAGES.filter(key => ENABLED_STAGES.includes(key))
   .map(key => ({ key, label: STAGE_LABELS[key] }));
 
 const session = computed(() => activeSession());
+// 只挂载访问过的会话，保留后台终端的屏幕和滚动记录，删除时一起卸载。
+const visitedChats = reactive(new Set());
+watch(session, current => {
+  if (current?.freeChat) visitedChats.add(current.id);
+}, { immediate: true });
+const openChats = computed(() => S.sessions.filter(s => s.freeChat && visitedChats.has(s.id)));
 const history = reactive({open:false, busy:false, nodes:[], preview:null, error:''});
 let historyRequest = 0;
 function closeHistory() {
@@ -331,12 +337,6 @@ function onRegenerateStaleTasks() {
   }
   return runStage('tasks');
 }
-
-const title = computed(() => session.value?.name || '需求工作流');
-const subtitlePath = computed(() => {
-  if (!session.value) return S.config.root || '未配置项目';
-  return `${session.value.projectRoot || S.config.root} · ${STAGE_LABELS[stage.value] || ''}`;
-});
 
 const canRun = computed(() =>
   !S.analyzing && !!session.value && !!S.config.root &&
