@@ -134,7 +134,7 @@ const changeCols = computed(() => {
 const gateSummary = computed(() => {
   if (!stats.value) return '';
   const n = changes.value ? ` · 本次 ${diffCount(changes.value.summary)} 处变更` : '';
-  return `共 ${stats.value.tables} 张表 · ${stats.value.fields} 个字段 · ${stats.value.relations} 条关联${n}${confirmed.value ? '；可进入拆分任务' : '；确认后进入拆分任务'}`;
+  return `共 ${stats.value.tables} 张表 · ${stats.value.fields} 个字段 · ${stats.value.relations} 条关联${n}${confirmed.value ? '；可进入功能代码设计' : '；确认后进入功能代码设计'}`;
 });
 function generate() { runStage('dbDesign'); }
 function regenerate() {

@@ -1,6 +1,6 @@
 <template>
   <main class="detail-panel">
-    <div class="detail-header">
+    <div class="detail-header" :inert="history.open">
       <button class="btn-icon menu-btn" :class="{ active: S.sidebarOpen }" title="需求列表" @click="S.sidebarOpen = !S.sidebarOpen">
         <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
           <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13"/>
@@ -11,12 +11,18 @@
         <span class="detail-path">{{ subtitlePath }}</span>
       </div>
       <div class="detail-actions">
+        <button v-if="session" type="button" class="btn-ghost btn-sm" data-testid="rollback-open"
+                :disabled="rollbackBlocked(session)" title="选择历史版本，一起回滚当前需求的文档与代码" @click="openHistory">
+          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 8a7 7 0 1 1 1 6M3 3v5h5M10 6v4l3 2" />
+          </svg>全部回滚
+        </button>
         <button type="button" class="btn-icon" title="清空当前需求全部内容" aria-label="清空当前需求全部内容" :disabled="S.analyzing || !session" @click="onReset">
           <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M16.5 8A6.5 6.5 0 1 0 17 12"/><path d="M17 4v4h-4"/>
           </svg>
         </button>
-        <button v-if="session && stage !== 'implement' && STEPS.length > 1 && (stage !== 'discuss' || S.analyzing)" type="button" class="btn-primary" :disabled="(!S.analyzing && !canRun) || (stage === 'dbDesign' && !discussionComplete) || (stage === 'tasks' && !dbDesignConfirmed)" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
+        <button v-if="session && stage !== 'implement' && STEPS.length > 1 && ((stage !== 'discuss' && stage !== 'codeDesign') || S.analyzing)" type="button" class="btn-primary" :disabled="!S.analyzing && (!canRun || (stage === 'dbDesign' && !discussionComplete) || (stage === 'tasks' && (!dbDesignConfirmed || !codeDesignConfirmed || !session.stages.codeDesign?.data)))" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <path v-if="S.analyzing" d="M4 4l8 8M12 4l-8 8"/>
             <path v-else d="M4 3l9 5-9 5z"/>
@@ -27,7 +33,7 @@
     </div>
 
     <!-- 阶段流程条（仅当开放多个阶段时展示） -->
-    <div v-if="session && STEPS.length > 1" class="workflow-stepper">
+    <div v-if="session && STEPS.length > 1" class="workflow-stepper" :inert="history.open">
       <template v-for="(st, i) in STEPS" :key="st.key">
         <button class="wf-step"
                 :class="{
@@ -51,8 +57,8 @@
       </template>
     </div>
 
-    <div class="detail-body"
-         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign', 'tasks-body': session && stage === 'tasks', 'implement-body': session && stage === 'implement' }">
+    <div class="detail-body" :inert="history.open" :key="session?.restoreEpoch"
+         :class="{ 'discuss-body': session && stage === 'discuss', 'db-body': session && stage === 'dbDesign', 'code-design-body': session && stage === 'codeDesign', 'tasks-body': session && stage === 'tasks', 'implement-body': session && stage === 'implement' }">
       <RunProgressBar />
 
       <!-- 未配置项目 / 未选中需求 -->
@@ -91,8 +97,13 @@
         <DbDesignPanel ref="dbPanel" :key="`${session.id}:${session.claudeId}`" />
       </template>
 
-      <!-- 阶段 3：业务流程（暂未开放，不渲染） -->
-      <!-- 阶段 3：接口节点流程图 -->
+      <!-- 阶段 3：功能代码设计 -->
+      <template v-else-if="stage === 'codeDesign'">
+        <CodeDesignPanel :key="`${session.id}:${session.claudeId}`" />
+      </template>
+
+      <!-- 业务流程（暂未开放，不渲染） -->
+      <!-- 接口节点流程图 -->
       <template v-else-if="stage === 'apiFlow'">
         <div v-if="!apiFlow" class="pending-hero">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
@@ -193,11 +204,11 @@
         </template>
       </template>
 
-      <!-- 阶段 3：拆分任务（v1.4，第三个 Tab） -->
+      <!-- 阶段 4：拆分任务 -->
       <template v-else-if="stage === 'tasks'">
         <div v-if="tasksStale.status === 'stale'" class="stale-banner" role="status">
           <span class="stale-dot" aria-hidden="true"></span>
-          <span class="stale-text">上游需求或表设计已更新，当前任务拆分可能过时</span>
+          <span class="stale-text">上游需求、表设计或功能代码设计已更新，当前任务拆分可能过时</span>
           <div class="stale-actions">
             <button type="button" class="btn-ghost btn-sm" @click="markStageFresh('tasks')">忽略并标记最新</button>
             <button type="button" class="btn-primary btn-sm" :disabled="S.analyzing" @click="onRegenerateStaleTasks">按变更重新拆分</button>
@@ -206,23 +217,28 @@
         <TasksPanel ref="tasksPanel" :key="`${session.id}:${session.claudeId}`" />
       </template>
 
-      <!-- 阶段 4：功能实现（v1.4.1） -->
+      <!-- 阶段 5：功能实现 -->
       <template v-else-if="stage === 'implement'">
         <ImplementPanel :key="`${session.id}:${session.claudeId}`" />
       </template>
     </div>
     <PreflightDialog />
+    <Teleport to="body">
+      <RequirementRollback v-if="session && history.open" :key="session.id" :session="session" v-bind="history"
+        @close="closeHistory" @create="loadHistory('create')" @preview="id => loadHistory('preview', {id})"
+        @restore="p => loadHistory('restore',p)" />
+    </Teleport>
   </main>
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, ref } from 'vue';
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
 import {
   S, activeSession, currentStage, currentBizFlow, currentApiFlow, currentFunctions,
   currentTasks, currentImplement, currentDbDesign, stats, graphSubtitle,
-  isDbDesignConfirmed, isTasksConfirmed, implementing, adjustTasks,
+  isDbDesignConfirmed, isCodeDesignConfirmed, isTasksConfirmed, implementing, adjustTasks,
   setStage, backToDiscussion, confirmAndAdvance,
-  runStage, cancelAnalysis, resetWorkflow, selectFn,
+  runStage, cancelAnalysis, resetWorkflow, selectFn, requirementHistory, rollbackBlocked, showToast,
   adjustDbDesign, stageStaleness, markStageFresh
 } from '../store.js';
 import { WORKFLOW_STAGES, STAGE_LABELS, ENABLED_STAGES, isDiscussionComplete } from '../session-key.js';
@@ -230,9 +246,11 @@ import { getStagePlugin } from '../stores/stage-plugins.js';
 import DiscussWorkbench from './DiscussWorkbench.vue';
 import ChainCard from './ChainCard.vue';
 import DbDesignPanel from './db/DbDesignPanel.vue';
+import CodeDesignPanel from './CodeDesignPanel.vue';
 import TasksPanel from './tasks/TasksPanel.vue';
 import ImplementPanel from './tasks/ImplementPanel.vue';
 import PreflightDialog from './tasks/PreflightDialog.vue';
+import RequirementRollback from './RequirementRollback.vue';
 import RunProgressBar from './RunProgressBar.vue';
 
 // 阶段图谱按需懒加载（任务 DAG / 接口 / 业务流程），避免启动首屏解析整包渲染引擎
@@ -243,6 +261,44 @@ const STEPS = WORKFLOW_STAGES.filter(key => ENABLED_STAGES.includes(key))
   .map(key => ({ key, label: STAGE_LABELS[key] }));
 
 const session = computed(() => activeSession());
+const history = reactive({open:false, busy:false, nodes:[], preview:null, error:''});
+let historyRequest = 0;
+function closeHistory() {
+  historyRequest++;
+  Object.assign(history,{open:false,busy:false,nodes:[],preview:null,error:''});
+}
+watch(() => S.activeId, closeHistory, { flush:'sync' });
+function openHistory() {
+  history.open = true;
+  loadHistory('list');
+}
+async function loadHistory(action, options = {}) {
+  if (!history.open || history.busy) return;
+  const request = ++historyRequest;
+  const target = session.value;
+  history.busy = true;
+  history.error = '';
+  if (action !== 'restore') history.preview = null;
+  try {
+    let result = await requirementHistory(action, options, target);
+    if (request !== historyRequest) return;
+    if (action === 'restore') {
+      if (!result.canceled) closeHistory();
+      return;
+    }
+    if (action === 'create') {
+      result = await requirementHistory('list', {}, target);
+      if (request !== historyRequest) return;
+      showToast('已保存当前需求的完整历史节点');
+    }
+    if (result.nodes) history.nodes = result.nodes;
+    if (result.preview) history.preview = result.preview;
+  } catch (error) {
+    if (request === historyRequest) history.error = error.message;
+  } finally {
+    if (request === historyRequest) history.busy = false;
+  }
+}
 /** 未开放的阶段一律按需求讨论渲染（历史数据留在槽位里，不展示） */
 const stage = computed(() => ENABLED_STAGES.includes(currentStage()) ? currentStage() : 'discuss');
 
@@ -271,7 +327,7 @@ function onRegenerateStaleDb() {
 function onRegenerateStaleTasks() {
   if (S.analyzing) return;
   if (tasksData.value) {
-    return adjustTasks('上游需求文档或数据库表设计已更新，请同步调整任务拆分与文件归属');
+    return adjustTasks('上游需求文档、数据库表设计或功能代码设计已更新，请同步调整任务拆分与文件归属');
   }
   return runStage('tasks');
 }
@@ -289,19 +345,20 @@ const canRun = computed(() =>
 
 const discussionComplete = computed(() => isDiscussionComplete(session.value));
 const dbDesignConfirmed = computed(() => isDbDesignConfirmed(session.value));
+const codeDesignConfirmed = computed(() => isCodeDesignConfirmed(session.value));
 
 function isStepLocked(key) {
-  if (implementing() && key !== 'implement') return true;
-  if (key === 'dbDesign') return !discussionComplete.value;
-  if (key === 'tasks') return !dbDesignConfirmed.value;
-  if (key === 'implement') return !isTasksConfirmed(session.value);
-  return false;
+  return !!stepLockTitle(key);
 }
 
 function stepLockTitle(key) {
   if (implementing() && key !== 'implement') return '请等待执行结束或取消队列';
   if (key === 'dbDesign' && !discussionComplete.value) return '确认需求文档后即可进入数据库表设计';
-  if (key === 'tasks' && !dbDesignConfirmed.value) return '确认数据库表设计后即可进入拆分任务';
+  if (key === 'codeDesign' && !discussionComplete.value) return '确认需求文档后即可进入功能代码设计';
+  if (key === 'codeDesign' && !dbDesignConfirmed.value) return '确认数据库表设计后即可进入功能代码设计';
+  if ((key === 'tasks' || key === 'implement') && !discussionComplete.value) return '请先确认需求文档和数据库表设计';
+  if ((key === 'tasks' || key === 'implement') && !dbDesignConfirmed.value) return '确认数据库表设计后即可进入后续阶段';
+  if ((key === 'tasks' || key === 'implement') && !codeDesignConfirmed.value) return '确认功能代码设计后即可进入后续阶段';
   if (key === 'implement' && !isTasksConfirmed(session.value)) return '确认任务拆分后即可进入功能实现';
   return '';
 }
@@ -319,6 +376,7 @@ const primaryLabel = computed(() => {
 function runPrimary() {
   // 库表设计 Tab：讨论未完成时主按钮已置灰，这里防御式再拦一次（FR-4a）
   if (stage.value === 'dbDesign' && !discussionComplete.value) return;
+  if (stage.value === 'tasks' && (!dbDesignConfirmed.value || !codeDesignConfirmed.value)) return;
   // 库表设计 Tab：交给面板处理（regenerate() 返回 void，不能用 ?? 否则取消确认后仍会落入 runStage）
   if (stage.value === 'dbDesign') return dbPanel.value ? dbPanel.value.regenerate() : runStage('dbDesign');
   if (stage.value === 'tasks') return tasksPanel.value ? tasksPanel.value.regenerate() : runStage('tasks');

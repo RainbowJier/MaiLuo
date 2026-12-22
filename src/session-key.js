@@ -3,20 +3,15 @@ import { loadDiscussion } from './discussion.js';
 
 /** 需求工作流会话模型与载入归一（纯函数，与 Vue 无关，可单测）。 */
 
-export const WORKFLOW_STAGES = ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
+export const WORKFLOW_STAGES = ['discuss', 'dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
 
-/**
- * 当前开放的流水线阶段（UI 可进入/可执行）。
- * v1.0 只聚焦「需求讨论」；v1.2 开放第二个 Tab「数据库表设计」（dbDesign）；
- * v1.4 开放第三个 Tab「拆分任务」（tasks），直接承接已确认的需求文档与表设计；
- * v1.4.1 开放第四个 Tab「功能实现」（implement），承接已确认的任务蓝图。
- * 引擎与数据模型仍保留全部阶段，收口在这里即可整体放开。
- */
-export const ENABLED_STAGES = ['discuss', 'dbDesign', 'tasks', 'implement'];
+/** 业务流程和接口流程图仍作为历史产物保留。 */
+export const ENABLED_STAGES = ['discuss', 'dbDesign', 'codeDesign', 'tasks', 'implement'];
 
 export const STAGE_LABELS = {
   discuss:   '需求讨论',
   dbDesign:  '数据库表设计',
+  codeDesign: '功能代码设计',
   digest:    '提炼画像',
   bizFlow:   '业务流程',
   apiFlow:   '接口流程图',
@@ -27,6 +22,7 @@ export const STAGE_LABELS = {
 export function createEmptyStages() {
   return {
     dbDesign:  { data: null, confirmed: false, updatedAt: null },
+    codeDesign: { data: null, confirmed: false, updatedAt: null },
     bizFlow:   { data: null, confirmed: false, updatedAt: null },
     apiFlow:   { data: null, confirmed: false, updatedAt: null },
     tasks:     { data: null, confirmed: false, updatedAt: null },
@@ -173,6 +169,7 @@ function normalizeStageSlot(raw) {
     confirmed: !!(data && s.confirmed),
     updatedAt: s.updatedAt || null,
   };
+  if (typeof s.edit === 'string') slot.edit = s.edit;
   if (data) {
     if (Array.isArray(s.history)) {
       const history = [];
@@ -196,6 +193,7 @@ function normalizeStageSlot(raw) {
     if (lineage) slot.lineage = lineage;
     if (typeof s.manual === 'boolean') slot.manual = s.manual;
     if (typeof s.source === 'string' && s.source.trim()) slot.source = s.source.trim();
+    if (isPlainObj(s.reviewedAgainst)) slot.reviewedAgainst = s.reviewedAgainst;
     if (isPlainObj(s.changes) && isPlainObj(s.changes.summary)) {
       const sum = s.changes.summary;
       const count = Number(s.changes.count);
@@ -248,6 +246,7 @@ export function normalizeStages(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   return {
     dbDesign:  normalizeStageSlot(src.dbDesign),
+    codeDesign: normalizeStageSlot(src.codeDesign),
     bizFlow:   normalizeStageSlot(src.bizFlow),
     apiFlow:   normalizeStageSlot(src.apiFlow),
     tasks:     normalizeStageSlot(src.tasks),
@@ -308,6 +307,8 @@ export function canonicalizeSessions(list, { root = '', activeId = null } = {}) 
       frontend: String(raw.frontend || ''),
       backend: String(raw.backend || ''),
       claudeId: raw.claudeId || null,
+      historyId: raw.historyId || raw.claudeId || undefined,
+      restoreEpoch: raw.restoreEpoch || undefined,
       claudeError: String(raw.claudeError || ''),
       stage,
       stages,

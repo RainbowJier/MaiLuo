@@ -634,7 +634,7 @@ test('reset clears the whole requirement and starts a fresh Pi session', async (
   resetWorkflow();
 
   assert.equal(s.stage, 'discuss');
-  assert.deepEqual(Object.keys(s.stages), ['dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.deepEqual(Object.keys(s.stages), ['dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
   assert.equal(s.stages.bizFlow.data, null);
   assert.equal(s.stages.bizFlow.confirmed, false);
   assert.equal(json(s.guide), json(createEmptyGuide()));
@@ -1267,15 +1267,63 @@ test('reloading an interrupted implementation retains done tasks and retries onl
   }
 });
 
-test('confirming the table design advances to the tasks tab without auto-starting generation', async () => {
+test('code design gates generation, tracks stale plans and keeps design out of the requirement export', async () => {
+  const { importLegacyCodeDesign, saveCodeDesign, stageStaleness, updateCodeDesignDraft } = await import('../src/store.js');
+  const s = fresh('部门');
+  const mixed = '# 部门管理\n\n## 功能需求\n筛选部门\n\n## 建议接口\nGET /api/departments\n\n## 验收标准\n保留上级';
+  assert.ok(saveDiscussionDocument(mixed));
+  assert.equal(confirmDiscussion(), false);
+  assert.ok(importLegacyCodeDesign());
+  assert.equal(importLegacyCodeDesign(), false);
+  assert.equal(s.discussion.history[0].document, mixed);
+  assert.doesNotMatch(s.discussion.document, /GET/);
+  assert.ok(confirmDiscussion());
+  s.stages.dbDesign = { data: structuredClone(DB), confirmed: true };
+  assert.equal(await runStage('tasks'), false);
+  assert.equal(await startDaemonStageRun('tasks'), null);
+  const design = '## 功能设计\n保留上级\n\n## 接口设计\nGET /api/departments';
+  assert.ok(saveCodeDesign(design));
+  assert.match(s.stages.codeDesign.history[0].data.document, /GET/);
+  await confirmAndAdvance('codeDesign');
+  assert.equal(s.stage, 'tasks');
+  assert.ok(await runStage('tasks'));
+  const request = last('terminalAnalyze');
+  assert.equal(request.context.codeDesign.document, design);
+  done(request,{ tasks:[{ id:'A', title:'查询', files:['a.js'], deps:[] }] });
+  await confirmAndAdvance('tasks');
+  assert.equal(s.stage,'implement');
+  updateCodeDesignDraft('待核对');
+  assert.equal(await runStage('implement'),false);
+  updateCodeDesignDraft(null);
+  assert.ok(await exportRepoSpec('split-spec'));
+  const payload = last('repoExport');
+  assert.doesNotMatch(payload.draftText,/GET/);
+  assert.equal(payload.codeDesign.document, design);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mailuo-design-'));
+  try {
+    await exportRequirementToRepo({...payload,repoRoot:root});
+    const dir = path.join(root,'.mailuo','reqs','split-spec');
+    assert.doesNotMatch(await fs.readFile(path.join(dir,'spec.md'),'utf8'),/GET/);
+    assert.equal((await fs.readFile(path.join(dir,'code-design.md'),'utf8')).trim(), design);
+  } finally { await fs.rm(root,{recursive:true,force:true}); }
+  assert.ok(saveCodeDesign(design + ' 修改'));
+  assert.equal(s.stages.tasks.confirmed,false);
+  await confirmAndAdvance('codeDesign');
+  assert.equal(stageStaleness('tasks').status,'stale');
+  await confirmAndAdvance('tasks');
+  assert.equal(s.stage,'tasks');
+  assert.equal(s.stages.tasks.confirmed,false);
+});
+
+test('confirming the table design advances to code design without auto-starting generation', async () => {
   const s = fresh();
   s.stage = 'dbDesign';
   s.stages.dbDesign = { data: structuredClone(DB), confirmed: false, updatedAt: null };
   await confirmAndAdvance('dbDesign');
   assert.equal(s.stages.dbDesign.confirmed, true);
-  assert.equal(s.stage, 'tasks');
+  assert.equal(s.stage, 'codeDesign');
   assert.equal(count('terminalAnalyze'), 0, 'confirming dbDesign must not auto-start tasks generation');
-  assert.match(S.toast, /数据库表设计已确认，已进入拆分任务/);
+  assert.match(S.toast, /数据库表设计已确认，已进入功能代码设计/);
 });
 
 test('consecutive identical toasts bump toastSeq and preserve custom durations', async () => {

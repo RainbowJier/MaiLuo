@@ -326,16 +326,16 @@ test('undo-stack: execute, push, undo, redo, peek, history, clear, and limit evi
 /* ==================== 3. stage-plugins.js ==================== */
 
 test('stage-plugins: registry order, lookup, listEnabledPlugins, canEnter gates, and badges', () => {
-  assert.equal(STAGE_PLUGINS.length, 6);
+  assert.equal(STAGE_PLUGINS.length, 7);
   const orders = STAGE_PLUGINS.map(p => p.order);
-  assert.deepEqual(orders, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(orders, [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(getStagePlugin('implement').readOnly, false);
   assert.equal(getStagePlugin('dbDesign').readOnly, true);
   assert.equal(getStagePlugin('nonexistent'), null);
 
-  // 默认按 ENABLED_STAGES 返回 discuss + dbDesign + tasks + implement
+  // 默认按 ENABLED_STAGES 返回 discuss + dbDesign + codeDesign + tasks + implement
   const defaultEnabled = listEnabledPlugins();
-  assert.deepEqual(defaultEnabled.map(p => p.key), ['discuss', 'dbDesign', 'tasks', 'implement']);
+  assert.deepEqual(defaultEnabled.map(p => p.key), ['discuss', 'dbDesign', 'codeDesign', 'tasks', 'implement']);
 
   // 自定义开放列表仍按 order 升序排列
   const customEnabled = listEnabledPlugins(['tasks', 'discuss', 'apiFlow']);

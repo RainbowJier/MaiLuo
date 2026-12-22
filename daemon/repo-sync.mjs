@@ -200,6 +200,7 @@ export async function exportRequirementToRepo({
   requirement = null,
   draftText = '',
   dbDesign = null,
+  codeDesign = null,
   ddl = null,
   migrationDdl = null,
 } = {}) {
@@ -223,6 +224,8 @@ export async function exportRequirementToRepo({
     'spec.json': specJsonContent,
     'spec.md': specMdContent,
     'db-design.json': dbDesignJsonContent,
+    ...(typeof codeDesign?.document === 'string' && codeDesign.document.trim()
+      ? { 'code-design.md': normalizeLf(codeDesign.document) } : {}),
     'schema.sql': schemaSqlContent,
     'migration.sql': migrationSqlContent,
   };

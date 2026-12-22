@@ -413,7 +413,7 @@ test('schema engine toJsonSchema produces valid JSON Schema draft-07 / 2020-12',
  * ======================================================================== */
 
 test('STAGE_REGISTRY is complete, ordered, matches ARTIFACT_DAG, and enforces toolPolicy', () => {
-  const expectedOrder = ['discuss', 'digest', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
+  const expectedOrder = ['discuss', 'digest', 'dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
   assert.deepEqual(STAGE_ORDER, expectedOrder);
   assert.deepEqual(Object.keys(STAGE_REGISTRY), expectedOrder);
 
@@ -435,7 +435,7 @@ test('STAGE_REGISTRY is complete, ordered, matches ARTIFACT_DAG, and enforces to
   // Tool policies
   assert.deepEqual(STAGE_REGISTRY.discuss.toolPolicy, { mode: 'none' });
   assert.deepEqual(STAGE_REGISTRY.digest.toolPolicy, { mode: 'none' });
-  for (const stage of ['dbDesign', 'bizFlow', 'apiFlow', 'tasks']) {
+  for (const stage of ['dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks']) {
     assert.deepEqual(STAGE_REGISTRY[stage].toolPolicy, {
       mode: 'read-only',
       allowedTools: ['Read', 'Glob', 'Grep'],
@@ -742,12 +742,14 @@ test('ARTIFACT_DAG and downstreamStagesOf / upstreamStagesOf return exact topolo
   assert.deepEqual(ARTIFACT_DAG.dbDesign, ['discuss']);
   assert.deepEqual(ARTIFACT_DAG.bizFlow, ['discuss', 'dbDesign']);
   assert.deepEqual(ARTIFACT_DAG.apiFlow, ['discuss', 'dbDesign', 'bizFlow']);
-  assert.deepEqual(ARTIFACT_DAG.tasks, ['discuss', 'dbDesign']);
-  assert.deepEqual(ARTIFACT_DAG.implement, ['discuss', 'dbDesign', 'tasks']);
+  assert.deepEqual(ARTIFACT_DAG.codeDesign, ['discuss', 'dbDesign']);
+  assert.deepEqual(ARTIFACT_DAG.tasks, ['discuss', 'dbDesign', 'codeDesign']);
+  assert.deepEqual(ARTIFACT_DAG.implement, ['discuss', 'dbDesign', 'codeDesign', 'tasks']);
 
-  assert.deepEqual(downstreamStagesOf('discuss'), ['digest', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.deepEqual(downstreamStagesOf('discuss'), ['digest', 'dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
   assert.deepEqual(downstreamStagesOf('digest'), []);
-  assert.deepEqual(downstreamStagesOf('dbDesign'), ['bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.deepEqual(downstreamStagesOf('dbDesign'), ['codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
+  assert.deepEqual(downstreamStagesOf('codeDesign'), ['tasks', 'implement']);
   assert.deepEqual(downstreamStagesOf('bizFlow'), ['apiFlow']);
   assert.deepEqual(downstreamStagesOf('apiFlow'), []);
   assert.deepEqual(downstreamStagesOf('tasks'), ['implement']);
@@ -763,7 +765,7 @@ test('ARTIFACT_DAG and downstreamStagesOf / upstreamStagesOf return exact topolo
     }
   }
 
-  assert.deepEqual(upstreamStagesOf('implement'), ['discuss', 'dbDesign', 'tasks']);
+  assert.deepEqual(upstreamStagesOf('implement'), ['discuss', 'dbDesign', 'codeDesign', 'tasks']);
 });
 
 test('createLineage and computeStageStaleness detect missing, fresh, and stale transitions accurately', () => {

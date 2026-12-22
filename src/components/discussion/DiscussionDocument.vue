@@ -1,9 +1,10 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
-  activeSession, confirmDiscussion, copyText, restoreDiscussionVersion, saveDiscussionDocument,
+  activeSession, confirmDiscussion, importLegacyCodeDesign, copyText, restoreDiscussionVersion, saveDiscussionDocument,
   saveTextFile, showToast, syncDiscussionFlow, updateDiscussionEdit,
 } from '../../store.js';
+import { extractCodeDesign } from '../../code-design.js';
 import { readBusinessFlow } from '../../discussion-flow.js';
 import DiscussionFlow from './DiscussionFlow.vue';
 import DiscussionMarkdown from './DiscussionMarkdown.vue';
@@ -26,7 +27,15 @@ const selectedVersion = ref(null);
 const selection = ref(null);
 const snapshot = computed(() => props.discussion.history.find(item => item.version === selectedVersion.value));
 const versionOptions = computed(() => props.discussion.history.map(item => ({ value: item.version, label: versionLabel(item) })));
-const markdown = computed(() => snapshot.value?.document ?? props.discussion.document);
+const split = computed(() => extractCodeDesign(props.discussion.document));
+const markdown = computed(() => snapshot.value?.document ?? split.value.requirements);
+const designSections = computed(() => split.value.sections.filter(section => section.hasContent));
+function moveDesign() {
+  const titles = designSections.value.map(item => item.title).join('、');
+  if (window.confirm(`将「${titles}」移入功能代码设计草稿？原文将保留在历史版本中。`)) {
+    importLegacyCodeDesign();
+  }
+}
 const showFlow = ref(false);
 const steps = computed(() => readBusinessFlow(markdown.value));
 const hasText = computed(() => !!markdown.value.trim());
@@ -38,6 +47,7 @@ const staleCount = computed(() => props.discussion.decisions.filter(d => !d.conf
 const confirmBlock = computed(() => {
   if (props.running) return '请等待本轮讨论结束';
   if (editing.value) return '请先保存或取消编辑';
+  if (designSections.value.length) return '请先将设计章节移入功能代码设计';
   if (props.discussion.retry) return '本轮讨论尚未完成，请重试或编辑文档后保存';
   if (!hasText.value) return '请先起草或填写需求文档';
   if (conflictCount.value) return `还有 ${conflictCount.value} 项正文冲突，请先在左侧处理`;
@@ -191,7 +201,7 @@ watch(() => props.running, running => { if (running) selectedVersion.value = nul
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4m5-5-5 5 5 5"/></svg>返回当前版本
         </button>
         <template v-else>
-          <button v-if="hasText" type="button" class="dc-tool" data-testid="requirement-check-run" :disabled="running" @click="runRequirementCheck">一致性检查</button>
+          <button v-if="hasText && !designSections.length" type="button" class="dc-tool" data-testid="requirement-check-run" :disabled="running" @click="runRequirementCheck">一致性检查</button>
           <button v-if="hasText" type="button" class="dc-tool" data-testid="doc-edit" title="编辑文档" aria-label="编辑文档" :disabled="running" @click="startEditing">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m3 13 10.5-10.5 4 4L7 17l-4.5.5L3 13Zm8.5-8.5 4 4"/></svg><span>编辑</span>
           </button>
@@ -209,6 +219,10 @@ watch(() => props.running, running => { if (running) selectedVersion.value = nul
       </div>
     </header>
 
+    <div v-if="!snapshot && !editing && !showFlow && designSections.length" class="stale-banner" role="status">
+      <span class="stale-text">已从预览中分离 {{ designSections.length }} 个设计章节，原文仍可编辑。</span>
+      <button type="button" class="btn-ghost btn-sm" :disabled="running || !!discussion.retry" data-testid="doc-move-design" @click="moveDesign">移入功能代码设计</button>
+    </div>
     <div v-if="snapshot" class="dc-revisions">
       <AppSelect v-model="selectedVersion" :options="versionOptions" aria-label="选择历史版本" test-id="doc-version" class="dc-version-select" :menu-min-width="200" />
       <span>只读预览</span>

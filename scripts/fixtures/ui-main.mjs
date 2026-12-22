@@ -15,6 +15,7 @@
  */
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { randomUUID } from 'node:crypto';
+import { createRollbackService } from '../../electron/main/requirement-rollback.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -129,6 +130,21 @@ ipcMain.handle('config:save', async (_e, cfg) => {
 });
 
 let resetting = false;
+const historyService = createRollbackService({
+  storageDir: MOCK_DIR,
+  readJson: async (name, fallback) => readJson(path.join(MOCK_DIR,name),fallback),
+  writeJson: async (name, data) => {
+    writeJson(path.join(MOCK_DIR,name),data);
+    if (name === 'sessions.json') state.sessions = data;
+  },
+  authorize: async root => root === PROJECT_ROOT && fs.existsSync(path.join(root,'.git')),
+  assertIdle: async () => {}, confirm: async () => true,
+});
+ipcMain.handle('requirement:history', async (_e,p) => {
+  if (!fs.existsSync(path.join(PROJECT_ROOT,'.git'))) return {nodes:[]};
+  try { return await historyService.request(p); }
+  catch (error) { return {error:error.message}; }
+});
 
 ipcMain.handle('sessions:load', async () => {
   record('sessions:load', { count: state.sessions?.sessions?.length || 0, activeId: state.sessions?.activeId ?? null });

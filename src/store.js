@@ -4,6 +4,7 @@ import {
   applyDiscussionReply, commitDiscussion, editDocument, mergeAffects, resolveDecisionConflict,
 } from './discussion.js';
 import { createFlowFromMarkdown, readBusinessFlow } from './discussion-flow.js';
+import { extractCodeDesign } from './code-design.js';
 import { checkRequirements } from './requirement-check.js';
 import {
   WORKFLOW_STAGES,
@@ -93,6 +94,14 @@ export const currentStage = () => activeSession()?.stage || 'discuss';
 export const currentBizFlow = () => activeSession()?.stages?.bizFlow?.data || null;
 export const currentApiFlow = () => activeSession()?.stages?.apiFlow?.data || null;
 export const currentFunctions = () => currentApiFlow()?.functions || [];
+export const currentCodeDesign = () => activeSession()?.stages?.codeDesign?.data || null;
+// Legacy plans remain readable and resumable until a design is created.
+export function isCodeDesignConfirmed(s = activeSession()) {
+  const slot = s?.stages?.codeDesign;
+  if (slot?.edit != null) return false;
+  if (!slot?.data) return !!s?.stages?.tasks?.data && !s.stages.tasks.lineage?.upstream?.codeDesign;
+  return !!(slot.confirmed && slot.data.document?.trim() && stageStaleness('codeDesign', s).status === 'fresh');
+}
 export const currentTasks = () => activeSession()?.stages?.tasks?.data || null;
 export const currentImplement = () => activeSession()?.stages?.implement?.data || null;
 export const currentDbDesign = () => activeSession()?.stages?.dbDesign?.data || null;
@@ -104,7 +113,7 @@ export const dbDialectOf = () => DB_DIALECTS.some(d => d.value === S.dbDialect) 
 export const setTerminalState = (state) => { Object.assign(S.terminal, state); };
 
 const DB_HISTORY_LIMIT = 10;
-const DOWNSTREAM_STAGES = new Set(['bizFlow', 'apiFlow', 'tasks', 'implement']);
+const DOWNSTREAM_STAGES = new Set(['codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']);
 const dbUndoStack = createUndoStack({ limit: 40 });
 
 function clearDbUndoStack() {
@@ -197,7 +206,7 @@ function currentUpstreamHeads(s) {
   const heads = {
     discuss: { version: discussVersionOf(s), hash: discussContentHash(s) },
   };
-  for (const st of ['dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']) {
+  for (const st of ['dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement']) {
     const slot = s.stages?.[st];
     if (slot?.data) {
       heads[st] = {
@@ -519,9 +528,9 @@ function applyStageResult(s, stage, data, { source = 'ai' } = {}) {
   const prevData = prevSlot.data;
   const nowIso = new Date().toISOString();
   const nextSlot = { data, confirmed: false, updatedAt: nowIso };
-  if (stage === 'dbDesign') {
+  if (stage === 'dbDesign' || stage === 'codeDesign') {
     const prevHistory = Array.isArray(prevSlot.history) ? prevSlot.history.slice() : [];
-    const prevManual = !!(prevSlot.manual || S.dbManual[s.id]);
+    const prevManual = !!(prevSlot.manual || (stage === 'dbDesign' && S.dbManual[s.id]));
     if (prevData) {
       const nextVer = prevHistory.length
         ? Math.max(...prevHistory.map(h => Number(h.version) || 0)) + 1
@@ -535,11 +544,13 @@ function applyStageResult(s, stage, data, { source = 'ai' } = {}) {
       });
     }
     nextSlot.history = prevHistory.slice(0, DB_HISTORY_LIMIT);
-    nextSlot.lineage = createLineage('dbDesign', currentUpstreamHeads(s));
-    nextSlot.manual = false;
+    nextSlot.lineage = createLineage(stage, currentUpstreamHeads(s));
+    nextSlot.manual = source === 'manual';
     nextSlot.source = source;
-    const prunedDrafts = normalizeOpenQuestionDrafts(prevSlot.openQuestionDrafts, resolveOpenQuestionItems(data));
-    if (Object.keys(prunedDrafts).length) nextSlot.openQuestionDrafts = prunedDrafts;
+    if (stage === 'dbDesign') {
+      const prunedDrafts = normalizeOpenQuestionDrafts(prevSlot.openQuestionDrafts, resolveOpenQuestionItems(data));
+      if (Object.keys(prunedDrafts).length) nextSlot.openQuestionDrafts = prunedDrafts;
+    }
   } else {
     try {
       nextSlot.lineage = createLineage(stage, currentUpstreamHeads(s));
@@ -855,6 +866,8 @@ function saveSessionsSnapshot(sync = false) {
     frontend: s.frontend || S.config.frontend || '',
     backend: s.backend || S.config.backend || '',
     claudeId: s.claudeId || null,
+    historyId: s.historyId || s.claudeId || undefined,
+    restoreEpoch: s.restoreEpoch || undefined,
     daemonRequirementId: s.daemonRequirementId || undefined,
     stage: s.stage || 'discuss',
     stages: s.stages,
@@ -872,10 +885,65 @@ function saveSessionsSnapshot(sync = false) {
     try { api.saveSessionsSync(payload); } catch { /* ignore */ }
     return Promise.resolve();
   }
-  return api.saveSessions(payload).catch(() => {});
+  return api.saveSessions(payload).catch(() => false);
 }
 
 /* ---------------- 项目配置 ---------------- */
+export function rollbackBlocked(s = activeSession()) {
+  return !s || S.analyzing || preflightBusy || s.status === 'running' ||
+    !!s.stages.implement?.data?.pending || Object.values(S.runs).some(isRunActive);
+}
+
+export async function requirementHistory(action, options = {}, s = activeSession()) {
+  if (!s || s !== activeSession()) throw new Error('需求已切换，请重新打开。');
+  if (!api.requirementHistory) throw new Error('请重启桌面端以加载完整历史功能。');
+  if (action !== 'list' && rollbackBlocked(s)) throw new Error('请等待当前任务结束。');
+  ensureSessionUuid(s);
+  s.historyId ||= s.claudeId;
+  if (!await persistSessions(true)) throw new Error('保存需求失败，已停止操作。');
+  if (s !== activeSession()) throw new Error('需求已切换，请重新打开。');
+  if (action === 'restore' && rollbackBlocked(s)) throw new Error('请等待当前任务结束。');
+  let result;
+  try {
+    result = await api.requirementHistory({ ...options, action, sessionId:s.id, claudeId:s.claudeId });
+  } finally {
+    // Replay unrelated edits that may have arrived while the main process held its write lock.
+    if (action === 'restore') persistSessions();
+  }
+  if (result?.error) throw new Error(result.error);
+  if (action === 'restore' && result?.session) {
+    const index = S.sessions.indexOf(s);
+    if (index < 0 || result.session.id !== s.id) throw new Error('需求已变化，请重新打开应用。');
+    const [restored] = canonicalizeSessions([result.session], { root: S.config.root }).sessions;
+    if (!restored) throw new Error('无法装载已恢复的需求。');
+    for (const {key} of runsForSession(s.id)) delete S.runs[key];
+    S.sessions[index] = restored;
+    delete S.dbChanges[s.id];
+    if (S.activeId === s.id) {
+      clearDbUndoStack();
+      syncDbSessionUi(restored);
+      S.currentFn = 'all';
+      S.contextUsage = null;
+      S.dataRev++;
+    }
+    removedDraftEntry = null;
+    await persistSessions(true);
+    showToast(result.commit ? `文档与代码已恢复 · ${result.commit.slice(0,8)}` : '需求已恢复，项目代码无需变动', 4500);
+  }
+  return result;
+}
+
+let savingHistory = Promise.resolve();
+export function recordRequirementVersion(reason, s = activeSession()) {
+  if (!api.requirementHistory || !s || s !== activeSession() || rollbackBlocked(s)) return;
+  savingHistory = savingHistory.then(async () => {
+    if (s !== activeSession() || rollbackBlocked(s)) return;
+    try { await requirementHistory('create', {reason}, s); }
+    catch (error) { showToast(`未保存完整历史 · ${error.message}`, 3800); }
+  });
+  return savingHistory;
+}
+
 export async function saveConfigFlow(cfg) {
   const next = {
     ...S.config,
@@ -1117,9 +1185,12 @@ export function setStage(stage) {
     showToast('请先完成需求讨论并确认需求文档');
     return;
   }
-  if (stage === 'tasks' && !isDbDesignConfirmed(s)) {
+  if (['codeDesign', 'tasks', 'implement'].includes(stage) && (!isDiscussionComplete(s) || !isDbDesignConfirmed(s))) {
     showToast('请先确认数据库表设计');
     return;
+  }
+  if (['tasks', 'implement'].includes(stage) && !isCodeDesignConfirmed(s)) {
+    showToast('请先确认功能代码设计'); return;
   }
   if (stage === 'implement' && !isTasksConfirmed(s)) {
     showToast('请先确认任务拆分');
@@ -1150,14 +1221,22 @@ export async function confirmAndAdvance(stage) {
   const s = activeSession();
   if (!s || !s.stages?.[stage]?.data) return;
   if (implementing(s)) return;
+  if (stage === 'codeDesign' || stage === 'tasks') {
+    const why = designBlockReason(s, stage, true);
+    if (why) { showToast(why); return; }
+  }
+  if (stage === 'codeDesign' && (s.stages.codeDesign.edit != null || !s.stages.codeDesign.data.document?.trim() || stageStaleness(stage, s).status === 'stale')) {
+    showToast('请先保存并核对功能代码设计'); return;
+  }
   if (stage === 'tasks') {
+    if (stageStaleness('tasks', s).status === 'stale') { showToast('请先核对上游变更，再确认任务'); return; }
     const { stats } = analyzeTaskPlan(s.stages.tasks.data);
     if (!isDbDesignConfirmed(s) || !stats.total || stats.issueCount || stats.conflictCount) {
       showToast('请先确认表设计并修复任务冲突'); return;
     }
   }
   s.stages[stage].confirmed = true;
-  const nextMap = { dbDesign: 'tasks', bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
+  const nextMap = { dbDesign: 'codeDesign', codeDesign: 'tasks', bizFlow: 'apiFlow', apiFlow: 'tasks', tasks: 'implement' };
   const nextStage = nextMap[stage];
   if (!nextStage || !ENABLED_STAGES.includes(nextStage)) {
     persistSessions();
@@ -1167,6 +1246,7 @@ export async function confirmAndAdvance(stage) {
   s.stage = nextStage;
   S.currentFn = 'all';
   persistSessions();
+  recordRequirementVersion(`${STAGE_LABELS[stage]}已确认`, s);
   showToast(`✓ ${STAGE_LABELS[stage] || stage}已确认，已进入${STAGE_LABELS[nextStage] || nextStage}`);
 }
 
@@ -1220,6 +1300,59 @@ export function digestBlockReason(session = activeSession()) {
   return `还有 ${pendingCount(draft)} 条等你确认`;
 }
 
+function designBlockReason(s, stage, allowExisting = false) {
+  if (stage !== 'codeDesign' && stage !== 'tasks') return '';
+  if (!isDiscussionComplete(s) || !isDbDesignConfirmed(s)) return '请先确认需求文档和数据库表设计';
+  if (stageStaleness('dbDesign', s).status === 'stale') return '请先核对数据库表设计的上游变更';
+  if (stage === 'tasks' && (!isCodeDesignConfirmed(s) || (!allowExisting && !s.stages.codeDesign?.data))) {
+    return '请先确认功能代码设计，再拆分任务';
+  }
+  return '';
+}
+
+export function updateCodeDesignDraft(value) {
+  const s = activeSession();
+  const slot = s?.stages?.codeDesign;
+  if (!slot || s.status === 'running' || implementing(s)) return;
+  if (value == null || value === (slot.data?.document || '')) delete slot.edit;
+  else slot.edit = String(value);
+  persistSessions();
+}
+
+export function saveCodeDesign(document) {
+  const s = activeSession();
+  const text = String(document ?? '').trim();
+  if (!s || s.status === 'running' || implementing(s) || !text) return false;
+  const why = designBlockReason(s, 'codeDesign');
+  if (why) { showToast(why); return false; }
+  if (currentCodeDesign()?.document === text && stageStaleness('codeDesign', s).status !== 'stale') {
+    updateCodeDesignDraft(null);
+    return true;
+  }
+  return applyStageResult(s, 'codeDesign', { document: text }, { source: 'manual' });
+}
+
+export function importLegacyCodeDesign() {
+  const s = activeSession();
+  const d = s?.discussion;
+  if (!d || d.edit != null || d.retry || s.status === 'running' || implementing(s)) return false;
+  if (s.stages.codeDesign?.edit != null) { showToast('请先保存或放弃功能代码设计草稿'); return false; }
+  const extracted = extractCodeDesign(d.document);
+  if (!extracted.hasContent) return false;
+  const parts = extracted.sections.filter(section => section.hasContent);
+  const body = extracted.requirements;
+  if (!body.trim()) { showToast('请先补充业务需求，保留至少一段需求正文'); return false; }
+  const existing = currentCodeDesign()?.document || '';
+  const additions = parts.map(section => section.markdown.trim()).filter(text => !existing.includes(text));
+  const document = [existing, ...additions].filter(Boolean).join('\n\n');
+  if (!saveDiscussionDocument(body)) return false;
+  if (additions.length) applyStageResult(s, 'codeDesign', { document }, { source: 'manual' });
+  s.stage = 'discuss';
+  persistSessions();
+  showToast('设计章节已移到功能代码设计，原文保留在需求历史中。请核对并确认需求。', 5000);
+  return true;
+}
+
 export async function runStage(targetStage = currentStage(), extra = {}) {
   const s = activeSession();
   if (!s) return false;
@@ -1232,10 +1365,9 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
     showToast('请先完成需求讨论，再生成数据库表设计');
     return false;
   }
-  if (targetStage === 'tasks' && !isDbDesignConfirmed(s)) {
-    showToast('请先确认数据库表设计，再拆分任务');
-    return false;
-  }
+  const designReason = designBlockReason(s, targetStage);
+  if (designReason) { showToast(designReason); return false; }
+  if (targetStage === 'codeDesign' && s.stages.codeDesign?.edit != null) { showToast('请先保存设计草稿'); return false; }
   if (targetStage === 'implement') return startImplementation(extra);
   if (implementing(s)) return false;
   // 提炼画像同理：四步草稿全部定稿后才放行，界面上的按钮和提示用的是同一个判断。
@@ -1263,6 +1395,7 @@ export async function runStage(targetStage = currentStage(), extra = {}) {
         backendRel: s.backend || S.config.backend || '',
         bizFlow: s.stages.bizFlow?.data || null,
         apiFlow: s.stages.apiFlow?.data || null,
+        ...(['tasks','codeDesign'].includes(targetStage) && s.stages.codeDesign?.data ? { codeDesign: s.stages.codeDesign.data } : {}),
         tasks: s.stages.tasks?.data || null,
         // v1.2：目标方言；下游阶段（bizFlow / apiFlow / tasks / implement）始终附带当前库表设计；调整模式附带契约与指令（FR-21）
         dbDialect: S.dbDialect,
@@ -1288,6 +1421,7 @@ export const implementing = (s = activeSession()) => isRunActive(implementationR
 
 export function implementationBlockReason(s = activeSession()) {
   if (!isTasksConfirmed(s)) return '请先确认任务拆分';
+  if (!isCodeDesignConfirmed(s)) return '请先确认功能代码设计';
   if (!isDiscussionComplete(s) || !isDbDesignConfirmed(s)) return '请先确认需求文档和表设计';
   if (stageStaleness('tasks', s).status === 'stale' || stageStaleness('dbDesign', s).status === 'stale') return '请先核对上游变更';
   const { stats } = analyzeTaskPlan(s.stages.tasks.data);
@@ -1353,6 +1487,7 @@ function receiveQueueEvent(s, event) {
   slot.updatedAt = new Date().toISOString();
   if (s.id === S.activeId) showToast(data.error || data.summary);
   persistSessions(true);
+  if (slot.confirmed) recordRequirementVersion('功能实现完成', s);
 }
 
 async function recoverImplementation(s) {
@@ -1427,7 +1562,7 @@ async function startImplementationChecked({ retryTaskId = '', resume = false, re
     baseRef: previous?.workspace?.head || 'HEAD' });
   // Both checks and approvals may outlive the session or the plan they describe.
   const inputs = () => JSON.stringify({
-    tasks: s.stages.tasks, db: s.stages.dbDesign, discussion: s.discussion, guide: s.guide,
+    tasks: s.stages.tasks, db: s.stages.dbDesign, codeDesign: s.stages.codeDesign, discussion: s.discussion, guide: s.guide,
     name: s.name, root: s.projectRoot || S.config.root, frontend: s.frontend || S.config.frontend,
     backend: s.backend || S.config.backend,
   });
@@ -1472,7 +1607,8 @@ async function startImplementationChecked({ retryTaskId = '', resume = false, re
     requirementId: s.daemonRequirementId || String(s.id), requirementName: s.name,
     frontendRel: s.frontend || S.config.frontend || '', backendRel: s.backend || S.config.backend || '',
     notes: composeRequirementNotes(s),
-    stages: { tasks: { data: s.stages.tasks.data }, dbDesign: { data: s.stages.dbDesign.data } },
+    stages: { tasks: { data: s.stages.tasks.data }, dbDesign: { data: s.stages.dbDesign.data },
+      ...(s.stages.codeDesign?.data ? { codeDesign: { data: s.stages.codeDesign.data } } : {}) },
     ...(previous ? { resumeRunId: previous.runId, retryTaskId } : {}),
     ...(recovery ? {recovery} : {}),
   });
@@ -1528,15 +1664,14 @@ export async function startDaemonStageRun(targetStage = currentStage(), extra = 
     showToast('请先确认需求文档');
     return null;
   }
-  if (targetStage === 'tasks' && !isDbDesignConfirmed(s)) {
-    showToast('请先确认数据库表设计');
-    return null;
-  }
+  const designReason = designBlockReason(s, targetStage);
+  if (designReason) { showToast(designReason); return null; }
+  if (targetStage === 'codeDesign' && s.stages.codeDesign?.edit != null) return null;
   const draft = current
     ? { requirement: { entries: [{ origin: 'me', confirmed: true, parts: [{ text: current }] }] } }
     : s.draft;
   const stagesPayload = {};
-  for (const st of ['discuss', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks']) {
+  for (const st of ['discuss', 'dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks']) {
     const slot = s.stages?.[st];
     if (st === 'discuss') stagesPayload.discuss = { data: plain(draft || null) };
     else if (slot?.data) stagesPayload[st] = { data: plain(slot.data) };
@@ -1614,6 +1749,7 @@ export function resetWorkflow() {
   s.openQuestions = [];
   s.notes = '';
   // 换一个新的 pi 会话：旧会话文件仍在磁盘上，继续打开会把清掉的讨论带回来。
+  s.historyId ||= s.claudeId;
   purgeSessionLayouts(s.claudeId);
   setDbChanges(s, undefined);
   delete S.dbManual[s.id];
@@ -1782,10 +1918,12 @@ export function confirmDiscussion(check = {}) {
   const s = activeSession();
   const d = s?.discussion;
   if (!d || s.status === 'running' || d.edit != null || d.retry || !d.document.trim() || d.decisions.some(item => item.status === 'open' || item.conflict)) return false;
+  if (extractCodeDesign(d.document).hasContent) { showToast('请先将设计章节移入功能代码设计'); return false; }
   const ignored = check.document === d.document && Array.isArray(check.ignored) ? new Set(check.ignored) : new Set();
   if (checkRequirements(d.document).some(item => !ignored.has(item.id))) return false;
   d.confirmed = true;
   setStage('dbDesign');
+  recordRequirementVersion('需求文档已确认', s);
   return true;
 }
 
@@ -2450,7 +2588,7 @@ export async function adjustTasks(instruction) {
 
 export function addTask(partial = {}) {
   const s = activeSession();
-  if (!s) return false;
+  if (!s || !isCodeDesignConfirmed(s)) return false;
   if (!s.stages.tasks.data) {
     s.stages.tasks.data = { summary: '', tasks: [] };
   }
@@ -2730,6 +2868,9 @@ export async function exportRepoSpec(slug = '') {
   }
   const fallbackSlug = `req-${s.id}`;
   const cleanSlug = sanitizeRepoSlug(slug, fallbackSlug);
+  if (extractCodeDesign(s.discussion?.document).hasContent) {
+    showToast('请先在需求讨论中移出设计章节，再导出到仓库'); return false;
+  }
   const design = s.stages?.dbDesign?.data || null;
   const dialect = dbDialectOf();
   const prevSnap = s.stages?.dbDesign?.history?.[0]?.data || null;
@@ -2749,6 +2890,7 @@ export async function exportRepoSpec(slug = '') {
     },
     draftText: composeRequirementNotes(s),
     dbDesign: design,
+    codeDesign: s.stages.codeDesign?.data || null,
     ddl: design ? buildDdl(design, dialect, null, { title: s.name }) : null,
     migrationDdl: design ? buildMigrationDdl(prevSnap, design, dialect, { title: s.name }) : null,
   };

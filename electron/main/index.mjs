@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
 import { chmod, unlink, writeFile } from 'node:fs/promises';
+import { recordRequirementDelivery } from './requirement-history.mjs';
+import { createRollbackService } from './requirement-rollback.mjs';
 import { readJson, writeJson, flushWrites } from './persist.mjs';
 import { detectProjects } from './project.mjs';
 import { BLOCKED_CHILD_ENV_KEYS, sanitizeChildEnv } from './child-env.mjs';
@@ -464,6 +466,7 @@ if (gotSingleInstanceLock) {
   });
 
   /* 原生终端：PTY 里跑本机 pi TUI，pi 的会话 jsonl 用于分析结果提取。 */
+  let history;
   const terminalHost = createTerminalHost({
     notify: (event) => {
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
@@ -478,6 +481,7 @@ if (gotSingleInstanceLock) {
   for (const action of ['start', 'write', 'resize', 'stop', 'analyze', 'cancel', 'inject']) {
     handleTrusted(`terminal:${action}`, async (_event, data) => {
       try {
+        if (history?.locked && ['analyze','inject','write'].includes(action)) return {ok:false,error:'正在回滚需求'};
         if (action === 'start') {
           const pty = await ensureNodePty();
           if (!pty) return { ok: false, error: formatNodePtyError(nodePtyLoadError) };
@@ -558,9 +562,14 @@ if (gotSingleInstanceLock) {
     catch (error) { return { ok: false, blockers: [error.message], warnings: [], suggestions: [] }; }
   });
   handleTrusted('sessions:load', async () => readJson('sessions.json', { sessions: [], activeId: null }));
-  handleTrusted('sessions:save', async (_e, data) => { await writeJson('sessions.json', data); return true; });
+  handleTrusted('sessions:save', async (_e, data) => {
+    if (!history?.maySave(data)) return false;
+    await writeJson('sessions.json', data);
+    return true;
+  });
   ipcMain.on('sessions:save-sync', (event, data) => {
     if (!isTrustedEvent(event)) { event.returnValue = false; return; }
+    if (!history?.maySave(data)) { event.returnValue = false; return; }
     // beforeunload 同步排入主进程写入队列后立即返回，磁盘写入由 will-quit 等待落盘。
     writeJson('sessions.json', data).catch(() => {});
     event.returnValue = true;
@@ -628,6 +637,14 @@ if (gotSingleInstanceLock) {
   });
 
   const deliveryGate = createDeliveryGate();
+  handleTrusted('requirement:history', async (_e,p) => {
+    if (!history || !['create','list','preview','restore'].includes(p?.action)) return {error:'历史服务不可用。'};
+    const release = deliveryGate.acquire('merge');
+    if (!release) return {error:'验证、修复或合并正在进行，请稍后再试。'};
+    try { return await history.request(p); }
+    catch (error) { return {error:error.message || '无法操作历史节点。'}; }
+    finally { release(); }
+  });
   handleTrusted('task:delivery',async ({sender},p)=>{
     if (!UUID_RE.test(p?.runId)) return {error:'计划编号无效。'};
     async function load() {
@@ -654,7 +671,10 @@ if (gotSingleInstanceLock) {
           detail:[info.root,v.branch+' → '+v.target+' @ '+v.head.slice(0,10),p.message,'将创建本地合并提交，不推送远端。'].join('\n'),
         });
         if (confirm.response!==1 || sender.isDestroyed()) return {canceled:true};
-        return await mergeDelivery(await load(),p.runId,v.token,p.message);
+        const session = await load();
+        await history.request({action:'create',sessionId:session.id,claudeId:session.claudeId,reason:'交付合并前'});
+        return await mergeDelivery(await load(),p.runId,v.token,p.message, edge =>
+          recordRequirementDelivery({...edge,session,storageDir:app.getPath('userData')}));
       } finally { release(); }
     } catch {
       return {error:p.action==='describe' ? '提交说明生成失败，可直接手写。' : '操作未完成，请检查工作目录、Git 版本和分支状态，再刷新预检。'};
@@ -737,6 +757,7 @@ if (gotSingleInstanceLock) {
     const key = sender.id;
     if (!UUID_RE.test(p?.requestId) || !UUID_RE.test(p?.runId) || !Number.isInteger(p?.fileIndex))
       return { error: '审查参数无效。' };
+    if (history?.locked) return {error:'正在回滚需求。'};
     if (reviews.has(key)) return { error:'上次审查仍在结束，请稍后重试。' };
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -801,6 +822,7 @@ if (gotSingleInstanceLock) {
   ];
   for (const [channel, method] of DAEMON_BRIDGE_ROUTES) {
     handleTrusted(channel, async (_event, payload) => {
+      if (history?.locked && ['run:start','revision:rollback','repo:export'].includes(channel)) return {ok:false,error:'正在回滚需求'};
       if (channel === 'run:start' && payload?.recovery && !payload.taskQueue)
         return {ok:false,error:'请从任务队列发起恢复。'};
       if (channel === 'run:start' && payload?.taskQueue) {
@@ -859,7 +881,31 @@ if (gotSingleInstanceLock) {
   handleTrusted('window:isMaximized', () => win.isMaximized());
   handleTrusted('window:toggleDevTools', () => { win.webContents.toggleDevTools(); return true; });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    history = createRollbackService({
+      storageDir:app.getPath('userData'),readJson,writeJson,authorize:isAuthorizedRepoRoot,
+      async assertIdle() {
+        if (reviews.size || checks.size || terminalHost.snapshot()?.analyzing) throw new Error('请等待当前分析、验证或审查结束。');
+        const reply = await daemonBridge?.runList({status:['queued','running','canceling']});
+        const runs = Array.isArray(reply) ? reply : reply?.runs;
+        if (!runs) throw new Error('后台尚未就绪，请稍后再试。');
+        if (runs.some(r=>['queued','running','canceling'].includes(r.status))) throw new Error('请等待后台任务结束。');
+      },
+      async confirm(session,preview) {
+        if (!preview.files.length) return true;
+        const reply = await dialog.showMessageBox(win,{
+          type:'warning',buttons:['取消','恢复文档和代码'],defaultId:0,cancelId:0,
+          message:`确认回滚「${session.name}」的 ${preview.files.length} 个代码文件？`,
+          detail:`将在本地 ${preview.node.branch} 创建恢复提交，保留现有 Git 历史。不会推送远程。`,
+        });
+        return reply.response === 1;
+      },
+    });
+    try { await history.recover(); }
+    catch (error) {
+      dialog.showErrorBox('需要核对上次回滚',error.message);
+      app.quit(); return;
+    }
     const bridge = createDaemonBridge({
       userDataDir: app.getPath('userData'),
       repoRoot: app.getAppPath(),

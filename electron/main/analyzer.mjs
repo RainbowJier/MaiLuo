@@ -1,5 +1,5 @@
 /**
- * 工作流契约引擎：为 digest / dbDesign / bizFlow / apiFlow / tasks / implement 提供提示词、JSON 抽取与归一化。
+ * 工作流契约引擎：为 digest / dbDesign / codeDesign / bizFlow / apiFlow / tasks / implement 提供提示词、JSON 抽取与归一化。
  * discuss（需求讨论）是自由的原生对话，不走结构化抽取。
  */
 
@@ -7,6 +7,7 @@ export const STAGE_META = {
   discuss:   { label: '需求讨论', readOnly: true,  hasContract: false, timeoutMs: 0 },
   digest:    { label: '提炼画像', readOnly: true,  hasContract: true,  timeoutMs: 5 * 60_000, hintKey: '' },
   dbDesign:  { label: '数据库表设计', readOnly: true, hasContract: true, timeoutMs: 15 * 60_000, hintKey: '"tables"' },
+  codeDesign: { label: '功能代码设计', readOnly: true, hasContract: true, timeoutMs: 15 * 60_000, hintKey: '"document"' },
   bizFlow:   { label: '业务流程', readOnly: true,  hasContract: true,  timeoutMs: 15 * 60_000, hintKey: '"nodes"' },
   apiFlow:   { label: '接口流程图', readOnly: true, hasContract: true, timeoutMs: 15 * 60_000, hintKey: '"functions"' },
   tasks:     { label: '拆分任务', readOnly: true,  hasContract: true,  timeoutMs: 15 * 60_000, hintKey: '"tasks"' },
@@ -70,6 +71,29 @@ function dbDesignHint(ctx) {
 }
 
 /* ---------------- 各阶段提示词 ---------------- */
+
+function codeDesignHint(ctx) {
+  const document = ctx?.codeDesign?.document;
+  return typeof document === 'string' && document.trim()
+    ? `\n【已确认的代码设计方案（任务拆分与实现以此为准）】\n${document.trim()}\n`
+    : '';
+}
+
+function buildCodeDesignPrompt(ctx = {}) {
+  const requirement = typeof ctx.requirementDocument === 'string' && ctx.requirementDocument.trim()
+    ? `\n【已确认的需求文档】\n${ctx.requirementDocument.trim()}\n` : '';
+  return `你是资深软件架构师。结合已确认的需求文档、数据库设计和项目现有代码，制定可执行的代码设计方案。保持只读，不要修改任何文件。
+${projectHint(ctx)}${requirement}${dbDesignHint(ctx)}
+${ctx.codeDesign?.document ? '【已有设计草稿，核对后保留适用的接口和实现约定】' + ctx.codeDesign.document : ''}
+【设计要求】
+1. 按需求说明功能实现方案、复用与修改范围、模块职责和端到端数据流。
+2. 对需求或现有代码确实需要的接口，说明方法、路径、入参、出参、错误处理和权限；区分已有与拟新增内容。不要凭空编造接口；无 API 的项目明确说明不适用。
+3. 说明关键边界、异常分支、数据一致性及未确认事项；不确定的信息标为待确认，不要编造成事实。
+4. 结合项目真实结构，避免假定项目必须有前后端或数据库。用「## 功能设计」和「## 接口设计」分别组织内容。
+
+【输出要求】
+最后一条消息只输出一个 JSON 代码块，格式为 {"document":"完整 Markdown 代码设计文档"}，document 必须是非空字符串。`;
+}
 
 function buildBizFlowPrompt(ctx = {}) {
   const dbSection = dbDesignHint(ctx);
@@ -171,9 +195,10 @@ function buildTasksPrompt(ctx = {}) {
   const apiSection = ctx.apiFlow
     ? `\n【已确认的接口节点流程图】\n\`\`\`json\n${JSON.stringify(ctx.apiFlow, null, 2)}\n\`\`\`\n`
     : '';
-  return `你是技术负责人。请基于已确认的需求文档（含核心流程与关键决策）和数据库表设计，将本需求的开发工作拆分为依赖关系明确的工程任务清单（保持只读，不要修改任何文件）。
+  const designBasis = codeDesignHint(ctx) ? '、已确认的代码设计方案' : '';
+  return `你是技术负责人。请基于已确认的需求文档（含核心流程与关键决策）和数据库表设计${designBasis}，将本需求的开发工作拆分为依赖关系明确的工程任务清单（保持只读，不要修改任何文件）。
 
-${projectHint(ctx)}${adjustSection}${dbSection}${bizSection}${apiSection}
+${projectHint(ctx)}${adjustSection}${dbSection}${codeDesignHint(ctx)}${bizSection}${apiSection}
 【拆分原则】
 1. 尽量让没有依赖关系的任务可以并行执行，并且**不同并行任务负责修改的文件路径（files）互不重叠**，避免并发写入冲突。
 2. 如有强前置依赖（例如先建表/先定义 DTO 或公共接口，再写上层调用），用 deps 明确列出前置任务 id，严禁出现循环依赖。
@@ -206,9 +231,11 @@ function buildImplementPrompt(ctx = {}) {
   const tasksSection = ctx.tasks
     ? `\n【已确认的并行任务清单】\n\`\`\`json\n${JSON.stringify(ctx.tasks, null, 2)}\n\`\`\`\n`
     : '';
-  return `现在进入【功能实现】阶段。请严格依据下方已确认的接口设计和任务清单落地代码实现。
+  const designSection = codeDesignHint(ctx);
+  const basis = designSection ? '已确认的代码设计方案和任务清单（如有接口设计也须遵循）' : '已确认的接口设计和任务清单';
+  return `现在进入【功能实现】阶段。请严格依据下方${basis}落地代码实现。
 
-${projectHint(ctx)}${dbSection}${apiSection}${tasksSection}
+${projectHint(ctx)}${dbSection}${designSection}${apiSection}${tasksSection}
 【执行规范】
 1. **按依赖顺序实现**：先完成前置任务，每项任务只修改其 files 范围内的文件。
 2. **安全约束**：禁止执行破坏性命令（如 \`rm -rf\`、\`git reset --hard\` 等）；如项目已有构建或单测命令，请在实现完成后运行验证。
@@ -366,6 +393,10 @@ export function extractJsonWith(text, isValid, hintKey = '') {
 }
 
 /* ---------------- 各阶段契约校验与归一化 ---------------- */
+
+const isCodeDesign = p => !!p && typeof p === 'object' && !Array.isArray(p) &&
+  typeof p.document === 'string' && p.document.trim().length > 0;
+const normalizeCodeDesign = raw => isCodeDesign(raw) ? { document: raw.document.trim() } : null;
 
 const isBizFlow = p => !!p && Array.isArray(p.nodes) && p.nodes.length > 0;
 const isApiFlow = p => !!p && Array.isArray(p.functions) && p.functions.length > 0;
@@ -697,6 +728,7 @@ function normalizeDbDesign(raw) {
 const STAGE_HANDLERS = {
   digest:    { buildPrompt: buildDigestPrompt,    validate: isDigest,    normalize: normalizeDigest },
   dbDesign:  { buildPrompt: buildDbDesignPrompt,  validate: isDbDesign,  normalize: normalizeDbDesign },
+  codeDesign: { buildPrompt: buildCodeDesignPrompt, validate: isCodeDesign, normalize: normalizeCodeDesign },
   bizFlow:   { buildPrompt: buildBizFlowPrompt,   validate: isBizFlow,   normalize: normalizeBizFlow },
   apiFlow:   { buildPrompt: buildApiFlowPrompt,   validate: isApiFlow,   normalize: normalizeContract },
   tasks:     { buildPrompt: buildTasksPrompt,     validate: isTasks,     normalize: normalizeTasks },

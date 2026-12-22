@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
-import { activeSession, copyText, persistSessions } from '../../store.js';
+import { activeSession, copyText, persistSessions, recordRequirementVersion } from '../../store.js';
 
 const props = defineProps({queue:Object,disabled:Boolean,active:Boolean});
 const sessionId = activeSession().id;
@@ -54,6 +54,7 @@ async function request(action,index) {
       props.queue.delivery = {commit:data.commit,target:view.value.target,message:message.value,at:Date.now()};
       view.value.delivered = true;
       await persistSessions(true);
+      recordRequirementVersion('已合并交付');
     }
   } catch { error.value = '交付请求失败，请刷新预检并核对 Git 状态。'; }
   finally { if (generation===current) busy.value = ''; }

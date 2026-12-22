@@ -717,6 +717,7 @@ html[data-theme="dark"] .dr-area { background: var(--bg-hover); }
 /* 工作台自己管理滚动，外层不加内边距；库表设计阶段同样由 .tab-db 对齐 --rail-x */
 .detail-body.discuss-body { position: relative; overflow: hidden; padding: 0; background: transparent; flex-wrap: nowrap; }
 .detail-body.db-body { padding: 0; }
+.detail-body.code-design-body { padding: 0; }
 .detail-body.tasks-body { padding: 0; }
 .detail-body.implement-body { padding: 0; }
 .wf-count { font-size: 10.5px; font-weight: 700; color: var(--accent-dark); background: var(--accent-soft); padding: 1px 7px; border-radius: 999px; }
@@ -795,6 +796,7 @@ html[data-theme="dark"] .dr-area { background: var(--bg-hover); }
 }
 .detail-body.discuss-body > .run-progress-bar,
 .detail-body.db-body > .run-progress-bar,
+.detail-body.code-design-body > .run-progress-bar,
 .detail-body.tasks-body > .run-progress-bar,
 .detail-body.implement-body > .run-progress-bar { margin: 12px var(--rail-x, 28px) 0; }
 .rpb-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); color: var(--accent-soft); flex-shrink: 0; animation: pulseDot 1.1s var(--ease-out) infinite; }

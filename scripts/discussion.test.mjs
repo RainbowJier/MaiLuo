@@ -3,6 +3,7 @@ import {
 } from '../src/discussion-flow.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   emptyDiscussion, normalizeDiscussion, loadDiscussion, commitDiscussion, editDocument,
   discussionNotes, buildDiscussionPrompt, parseDiscussionReply, applyDiscussionReply,
@@ -261,6 +262,27 @@ test('提示词和下游上下文包含完整当前文档及不同状态的决�
   assert.match(prompt, /【本轮用户输入】\n继续/);
   assert.match(discussionNotes(d), /已确定/);
   assert.match(discussionNotes(d), /暂缓，不能作为已定规则/);
+});
+
+test('需求讨论限定业务内容，同时保留已有含设计的原文', () => {
+  const d = emptyDiscussion();
+  d.document = '# 旧文档\n\n用户提交订单。\n\n接口设计：POST /orders';
+  const prompt = buildDiscussionPrompt({ name: '订单', discussion: d }, '继续');
+  assert.match(prompt, /业务功能、用户要求、业务规则、流程和验收场景/);
+  assert.match(prompt, /不输出接口设计.*功能实现设计.*库表设计、DDL/);
+  assert.match(prompt, /接口与功能实现设计由后续功能代码设计阶段负责/);
+  assert.match(prompt, /纯需求示例：.*库存不足.*验收场景/);
+  assert.match(prompt, /不自动删除已有原文/);
+  assert.ok(prompt.includes(d.document));
+});
+
+test('按名称起草引导聚焦业务需求并将设计留给后续阶段', () => {
+  const component = readFileSync(new URL('../src/components/DiscussWorkbench.vue', import.meta.url), 'utf8');
+  const seed = component.match(/function seed\(\) \{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(seed);
+  assert.match(seed, /业务功能、用户要求、流程和验收场景/);
+  assert.match(seed, /接口和功能实现设计留到功能代码设计阶段/);
+  assert.match(seed, /不输出库表设计或 DDL/);
 });
 
 test('仅接受有完整非空文档和有效关键问题的 JSON 信封', () => {

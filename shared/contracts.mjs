@@ -1178,6 +1178,10 @@ export const ImplementSchema = s.object({
   nextSteps: s.array(s.string()).default([]),
 });
 
+export const CodeDesignSchema = s.object({
+  document: s.string().min(1).refine(value => value.trim().length > 0, 'Document must not be blank'),
+});
+
 /* ---------------- Single-Source-of-Truth Stage Registry ---------------- */
 
 const READ_ONLY_TOOLS = Object.freeze(['Read', 'Glob', 'Grep']);
@@ -1243,10 +1247,23 @@ export const STAGE_REGISTRY = Object.freeze({
     hintKey: '"tables"',
     schema: DbDesignSchema,
   }),
+  codeDesign: makeStageEntry({
+    key: 'codeDesign',
+    label: '功能代码设计',
+    order: 3,
+    readOnly: true,
+    hasContract: true,
+    dependsOn: ['discuss', 'dbDesign'],
+    timeoutMs: 15 * 60_000,
+    maxTurns: 20,
+    toolPolicy: { mode: 'read-only', allowedTools: READ_ONLY_TOOLS },
+    hintKey: '"document"',
+    schema: CodeDesignSchema,
+  }),
   bizFlow: makeStageEntry({
     key: 'bizFlow',
     label: '业务流程',
-    order: 3,
+    order: 4,
     readOnly: true,
     hasContract: true,
     dependsOn: ['discuss', 'dbDesign'],
@@ -1259,7 +1276,7 @@ export const STAGE_REGISTRY = Object.freeze({
   apiFlow: makeStageEntry({
     key: 'apiFlow',
     label: '接口流程图',
-    order: 4,
+    order: 5,
     readOnly: true,
     hasContract: true,
     dependsOn: ['discuss', 'dbDesign', 'bizFlow'],
@@ -1272,10 +1289,10 @@ export const STAGE_REGISTRY = Object.freeze({
   tasks: makeStageEntry({
     key: 'tasks',
     label: '拆分任务',
-    order: 5,
+    order: 6,
     readOnly: true,
     hasContract: true,
-    dependsOn: ['discuss', 'dbDesign'],
+    dependsOn: ['discuss', 'dbDesign', 'codeDesign'],
     timeoutMs: 15 * 60_000,
     maxTurns: 15,
     toolPolicy: { mode: 'read-only', allowedTools: READ_ONLY_TOOLS },
@@ -1285,10 +1302,10 @@ export const STAGE_REGISTRY = Object.freeze({
   implement: makeStageEntry({
     key: 'implement',
     label: '功能实现',
-    order: 6,
+    order: 7,
     readOnly: false,
     hasContract: true,
-    dependsOn: ['discuss', 'dbDesign', 'tasks'],
+    dependsOn: ['discuss', 'dbDesign', 'codeDesign', 'tasks'],
     timeoutMs: 60 * 60_000,
     maxTurns: 80,
     toolPolicy: { mode: 'scoped-write' },

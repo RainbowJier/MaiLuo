@@ -19,7 +19,7 @@ const CROCKFORD_BASE32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const TERMINAL_RUN_STATUSES = new Set([
   'completed', 'succeeded', 'done', 'failed', 'error', 'canceled', 'cancelled',
 ]);
-const STAGE_SLOTS = ['dbDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
+const STAGE_SLOTS = ['dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks', 'implement'];
 
 let ulidLastTime = -1;
 const ulidLastRand = new Uint8Array(16);

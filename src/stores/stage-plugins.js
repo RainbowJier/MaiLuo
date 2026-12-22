@@ -24,6 +24,11 @@ function checkStageDep(session, depKey, helpers) {
     }
     return { ok: true, reason: '' };
   }
+  if (depKey === 'codeDesign' && typeof helpers?.isCodeDesignConfirmed === 'function') {
+    return helpers.isCodeDesignConfirmed(session)
+      ? { ok: true, reason: '' }
+      : { ok: false, reason: '请先确认前置阶段「功能代码设计」' };
+  }
   const slot = session?.stages?.[depKey];
   if (!slot?.data) {
     return {
@@ -31,7 +36,7 @@ function checkStageDep(session, depKey, helpers) {
       reason: `请先完成前置阶段「${STAGE_LABELS[depKey] || depKey}」`,
     };
   }
-  if (helpers?.requireConfirmed && !slot.confirmed) {
+  if ((helpers?.requireConfirmed || depKey === 'codeDesign') && !slot.confirmed) {
     return {
       ok: false,
       reason: `请先确认前置阶段「${STAGE_LABELS[depKey] || depKey}」`,
@@ -107,9 +112,22 @@ const RAW_PLUGINS = [
     },
   },
   {
+    key: 'codeDesign',
+    label: STAGE_LABELS.codeDesign,
+    order: 3,
+    dependsOn: Object.freeze(['discuss', 'dbDesign']),
+    readOnly: true,
+    canEnter: makeCanEnter(['discuss', 'dbDesign']),
+    badge(session) {
+      const slot = session?.stages?.codeDesign;
+      const hasDocument = !!String(slot?.data?.document || '').trim();
+      return stageBadge(slot, hasDocument ? 1 : 0, '份设计');
+    },
+  },
+  {
     key: 'bizFlow',
     label: STAGE_LABELS.bizFlow,
-    order: 3,
+    order: 4,
     dependsOn: Object.freeze(['discuss', 'dbDesign']),
     readOnly: true,
     canEnter: makeCanEnter(['discuss', 'dbDesign']),
@@ -122,7 +140,7 @@ const RAW_PLUGINS = [
   {
     key: 'apiFlow',
     label: STAGE_LABELS.apiFlow,
-    order: 4,
+    order: 5,
     dependsOn: Object.freeze(['discuss', 'dbDesign', 'bizFlow']),
     readOnly: true,
     canEnter: makeCanEnter(['discuss', 'dbDesign', 'bizFlow']),
@@ -135,10 +153,10 @@ const RAW_PLUGINS = [
   {
     key: 'tasks',
     label: STAGE_LABELS.tasks,
-    order: 5,
-    dependsOn: Object.freeze(['discuss', 'dbDesign']),
+    order: 6,
+    dependsOn: Object.freeze(['discuss', 'dbDesign', 'codeDesign']),
     readOnly: true,
-    canEnter: makeCanEnter(['discuss', 'dbDesign']),
+    canEnter: makeCanEnter(['discuss', 'dbDesign', 'codeDesign']),
     badge(session) {
       const slot = session?.stages?.tasks;
       const count = Array.isArray(slot?.data?.tasks) ? slot.data.tasks.length : 0;
@@ -148,10 +166,10 @@ const RAW_PLUGINS = [
   {
     key: 'implement',
     label: STAGE_LABELS.implement,
-    order: 6,
-    dependsOn: Object.freeze(['discuss', 'dbDesign', 'tasks']),
+    order: 7,
+    dependsOn: Object.freeze(['discuss', 'dbDesign', 'codeDesign', 'tasks']),
     readOnly: false,
-    canEnter: makeCanEnter(['discuss', 'dbDesign', 'tasks']),
+    canEnter: makeCanEnter(['discuss', 'dbDesign', 'codeDesign', 'tasks']),
     badge(session) {
       const slot = session?.stages?.implement;
       const results = Array.isArray(slot?.data?.results) ? slot.data.results : [];

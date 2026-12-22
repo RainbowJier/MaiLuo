@@ -78,6 +78,7 @@ export function createImplementationQueue({ worktreeManager, maxConcurrency, sto
     }
     const context = {
       notes: params.notes,
+      ...(params.stages.codeDesign?.data ? { codeDesign: params.stages.codeDesign.data } : {}),
       dbDesign: params.stages.dbDesign?.data, frontendRel: params.frontendRel, backendRel: params.backendRel,
     };
     const signature = hashArtifact({ requirementId, cwd: path.resolve(cwd), plan, context });

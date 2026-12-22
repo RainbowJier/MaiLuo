@@ -5,6 +5,7 @@ const api = {
   detectProjects: (root) => ipcRenderer.invoke('project:detect', root),
   getConfig: () => ipcRenderer.invoke('config:get'),
   saveConfig: (cfg) => ipcRenderer.invoke('config:save', cfg),
+  requirementHistory: p => ipcRenderer.invoke('requirement:history', p),
   loadSessions: () => ipcRenderer.invoke('sessions:load'),
   saveSessions: (data) => ipcRenderer.invoke('sessions:save', data),
   saveSessionsSync: (data) => ipcRenderer.sendSync('sessions:save-sync', data),

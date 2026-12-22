@@ -1217,6 +1217,46 @@ async function testDecisionDeduplication() {
   await shot('05-decision-custom');
 }
 
+async function testRequirementRollback() {
+  const git = args => {
+    const result = spawnSync('git',args,{cwd:PROJECT_ROOT,windowsHide:true,encoding:'utf8'});
+    assert(result.status===0,'isolated Git fixture ready', result.stderr);
+  };
+  git(['init','-q']);
+  git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','baseline']);
+  await resetScenario([makeSession(1,'版本恢复'), makeSession(2,'保持不变')]);
+  const edit = async text => {
+    await click(byId('doc-edit'));
+    await fill('doc-input',text);
+    await click(byId('doc-save'));
+    await waitDiscussion(d => d.document===text,'saved requirement');
+  };
+  await edit('# 初版业务需求');
+  await click(byId('rollback-open'));
+  await waitFor(() => enabled('rollback-create'),'history ready');
+  await click(byId('rollback-create'));
+  await waitVisible('rollback-node');
+  await click(byId('rollback-close'));
+  await edit('# 修改后的业务需求');
+  await click(byId('rollback-open'));
+  await waitVisible('rollback-node');
+  await click(byId('rollback-node'));
+  await waitFor(() => enabled('rollback-review'),'preview ready');
+  await shot('rollback-preview');
+  await click(byId('rollback-review'));
+  await waitVisible('rollback-confirm-dialog');
+  await click(byId('rollback-confirm-cancel'));
+  assert((await readMockSessions()).sessions[0].discussion.document==='# 修改后的业务需求','cancel leaves requirement untouched');
+  await click(byId('rollback-review'));
+  await click(byId('rollback-confirm'));
+  await waitFor(async () => !await visible('rollback-dialog'),'restored');
+  await waitDocument('# 初版业务需求');
+  await reloadRenderer();
+  await waitDocument('# 初版业务需求');
+  const saved = await readMockSessions();
+  assert(saved.sessions[1].name==='保持不变' && saved.sessions[0].restoreEpoch,'only target restored');
+}
+
 async function testRequirementCheck() {
   await resetScenario([makeSession(1, '部门编码检查')]);
   const doc = '# 部门管理\n\n## 3. 业务规则\n部门编码仅允许小写字母、数字、下划线。\n\n## 9. 验收示例\n部门编码为 `sales-east`，创建成功。';
@@ -2235,7 +2275,7 @@ async function testDbDesignTab() {
   await confirmDocument();
   await openEmptyDbDesign();
   const steps = await evalJs(`[...document.querySelectorAll('.wf-step .wf-label')].map((n) => n.textContent.trim())`);
-  assert(steps.length === 4 && steps[3] === '功能实现' && steps[1] === '数据库表设计' && steps[2] === '拆分任务', 'stepper should list discuss, dbDesign, and tasks tabs', { steps });
+  assert(steps.join('/') === '需求讨论/数据库表设计/功能代码设计/拆分任务/功能实现', 'stepper lists all five stages in order', { steps });
   const primary = String(await evalJs(`(document.querySelector('.detail-header .btn-primary') || {}).textContent || ''`)).trim();
   assert(primary === '⚙ 生成表设计', 'header primary button should offer generation', { primary });
   await shot('17-db-design-empty');
@@ -2457,8 +2497,8 @@ async function testDbDesignTab() {
   await waitFor(() => evalJs(`(document.querySelector('.db-dialect-badge')?.textContent || '').includes('PostgreSQL')`), 'dialect badge follows the switch');
   await waitFor(() => evalJs(`(document.querySelector('.db-ddl-body')?.textContent || '').includes('CREATE TABLE "t_order"')`), 'DDL regenerates for PostgreSQL');
   await click('.gate-actions .btn-primary');
-  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-empty"]')`), 'confirming dbDesign advances to tasks empty state');
-  await waitFor(async () => (await bodyText()).includes('已进入拆分任务'), 'toast announces transition to tasks tab');
+  await waitFor(() => evalJs(`!!document.querySelector('[data-testid="code-design-panel"]')`), 'confirming dbDesign advances to code design');
+  await waitFor(async () => (await bodyText()).includes('已进入功能代码设计'), 'toast announces transition to design tab');
   await waitPersisted((d) => d.sessions.find((x) => x.id === 1)?.stages?.dbDesign?.confirmed === true, 'confirmation persisted');
   await click('.wf-step', { text: '数据库表设计' });
   await waitFor(() => evalJs(`(document.querySelector('.gate-badge')?.textContent || '').includes('已确认')`), 'dbDesign gate badge turns confirmed');
@@ -2618,12 +2658,44 @@ function tasksFixtureContract() {
   };
 }
 
+async function testCodeDesign() {
+  await resetScenario([makeSession(1, '部门管理')]);
+  const mixed = '# 部门管理需求\n\n## 功能范围\n查看部门树。\n\n## 8. 建议接口\nGET /api/departments/tree\n\n## 验收标准\n停用后保留历史归属。';
+  await click(byId('doc-edit'));
+  await fill('doc-input', mixed);
+  await click(byId('doc-save'));
+  await waitVisible('doc-move-design');
+  assert(!await enabled('doc-confirm'), 'technical sections require separation');
+  await click(byId('doc-move-design'));
+  const d = await waitDiscussion(d => !d.document.includes('GET /api'), 'API design moved out of requirement');
+  assert(d.document.includes('查看部门树') && d.document.includes('历史归属') && d.history[0].document === mixed, 'requirements and history preserved');
+  await confirmDocument();
+  await openEmptyDbDesign();
+  await click('.db-empty .btn-primary');
+  await completeAnalysis(await waitNewPending('analyze', 0), dbFixtureContract());
+  await waitFor(() => evalJs(`!!document.querySelector('.gate-actions .btn-primary')`), 'schema generated');
+  await click('.gate-actions .btn-primary');
+  await waitVisible('code-design-editor');
+  assert((await readValue('code-design-editor')).includes('GET /api/departments/tree'), 'third step receives migrated API');
+  const text = '## 功能设计\n查询时保留上级路径。\n\n## 接口设计\n| 方法 | 路径 | 访问条件 |\n|---|---|---|\n| GET | /api/departments/tree | 登录 |';
+  await fill('code-design-editor', text);
+  await waitPersisted(state => state.sessions[0].stages.codeDesign.edit === text, 'design draft persisted');
+  await reloadRenderer();
+  await waitVisible('code-design-save-btn');
+  assert(await readValue('code-design-editor') === text, 'draft survives reload');
+  await click(byId('code-design-save-btn'));
+  await waitFor(() => enabled('code-design-confirm-btn'), 'saved design ready');
+  await shot('18-design-preview');
+  await click(byId('code-design-confirm-btn'));
+  await waitVisible('tasks-empty');
+}
+
 async function testTasksTab() {
   await resetScenario([makeSession(1, '部门管理与权限归属')]);
 
   // 1. 表设计未确认时，拆分任务 Tab 必须锁定
-  const lockedBefore = await evalJs(`(() => { const b = document.querySelectorAll('.wf-step')[2]; return { disabled: b.disabled, cls: b.className, title: b.title }; })()`);
-  assert(lockedBefore.disabled && /locked/.test(lockedBefore.cls) && lockedBefore.title.includes('确认数据库表设计'),
+  const lockedBefore = await evalJs(`(() => { const b = document.querySelectorAll('.wf-step')[3]; return { disabled: b.disabled, cls: b.className, title: b.title }; })()`);
+  assert(lockedBefore.disabled && /locked/.test(lockedBefore.cls) && lockedBefore.title.includes('数据库表设计'),
     'tasks tab must be locked until dbDesign is confirmed', lockedBefore);
 
   await finishTurn(await sendDiscussion('新增部门管理并支持用户归属部门'), limitReply('支持树形部门'));
@@ -2634,16 +2706,31 @@ async function testTasksTab() {
   await completeAnalysis(dbReq, dbFixtureContract());
   await waitFor(() => evalJs(`document.querySelectorAll('.tab-db .db-canvas-body svg .er-node').length === 3`), 'ER graph ready');
 
-  // 2. 确认表设计后进入拆分任务空状态（不自动发起请求）
+  // 2. 确认表设计，生成、编辑并确认代码设计。
   await click('.gate-actions .btn-primary');
+  await waitVisible('code-design-panel');
+  assert(await evalJs(`document.querySelectorAll('.wf-step')[3].disabled`), 'tasks need an approved design');
+  await click(byId('code-design-generate-btn'));
+  const designReq = await waitNewPending('analyze', 0);
+  assert(designReq.stage === 'codeDesign' && designReq.payload.context.dbDesign && designReq.payload.context.notes, 'design receives requirement and schema');
+  const designText = '## 功能设计\n部门树保留命中节点的上级路径。\n\n## 接口设计\nGET /api/departments/tree';
+  await completeAnalysis(designReq, { document: designText });
+  await waitFor(async () => await readValue('code-design-editor') === designText, 'generated design editable');
+  const editedDesign = designText + '\n仅登录后可以查看。';
+  await fill('code-design-editor', editedDesign);
+  assert(!await enabled('code-design-confirm-btn'), 'unsaved design cannot advance');
+  await click(byId('code-design-save-btn'));
+  await waitFor(() => enabled('code-design-confirm-btn'), 'design saved');
+  await shot('18-code-design');
+  await click(byId('code-design-confirm-btn'));
   await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-empty"]')`), 'tasks empty hero visible');
-  const prereqsOk = await evalJs(`document.querySelectorAll('.tk-prereq.ok').length === 2`);
-  assert(prereqsOk, 'both prerequisite badges should be ok on tasks empty state');
+  const prereqsOk = await evalJs(`document.querySelectorAll('.tk-prereq.ok').length === 3`);
+  assert(prereqsOk, 'all prerequisite badges should be ok on tasks empty state');
 
   // 3. 点击拆分任务 → 骨架屏 → 落地 DAG、批次、关键路径与并行文件冲突告警
   await click('[data-testid="tasks-generate-btn"]');
   const req = await waitNewPending('analyze', 0);
-  assert(req.stage === 'tasks' && !!req.payload?.context?.dbDesign, 'tasks analyze must carry dbDesign contract', { stage: req.stage, hasDb: !!req.payload?.context?.dbDesign });
+  assert(req.stage === 'tasks' && req.payload?.context?.codeDesign?.document === editedDesign && !!req.payload?.context?.dbDesign, 'tasks analyze must carry dbDesign contract', { stage: req.stage, hasDb: !!req.payload?.context?.dbDesign });
   await waitFor(() => evalJs(`!!document.querySelector('[data-testid="tasks-skeleton"]')`), 'tasks skeleton visible');
   await completeAnalysis(req, tasksFixtureContract());
   await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="tasks-waves"] [data-wave]').length === 3`), '3 execution waves rendered');
@@ -2653,12 +2740,12 @@ async function testTasksTab() {
     alertText: document.querySelector('[data-testid="tasks-alerts"]')?.textContent || '',
     conflictChips: document.querySelectorAll('.tk-file-chip.conflict').length,
     stepCount: document.querySelectorAll('.wf-step').length,
-    tasksBadge: document.querySelectorAll('.wf-step')[2]?.querySelector('.wf-count')?.textContent?.trim() || '',
+    tasksBadge: document.querySelectorAll('.wf-step')[3]?.querySelector('.wf-count')?.textContent?.trim() || '',
   }))()`);
   assert(
     initialCheck.alertText.includes('OrderService.java')
       && initialCheck.conflictChips === 2
-      && initialCheck.stepCount === 4
+      && initialCheck.stepCount === 5
       && initialCheck.tasksBadge === '4 任务',
     'tasks view should highlight parallel conflict and show stepper count badge',
     initialCheck,
@@ -2721,7 +2808,7 @@ async function testTasksTab() {
   const latest = async channel => (await getState()).calls.findLast(c => c.channel === channel)?.payload;
   const job = await latest('run:start');
   assert(job.preflightBase === base && job.stages.tasks.data.tasks.find(t=>t.id==='T4').files.includes(file), 'approved scope reaches pinned run');
-  assert(job.taskQueue && job.stages.tasks.data.tasks.length === 5 && job.notes, 'implementation sends current plan and requirement', job);
+  assert(job.taskQueue && job.stages.codeDesign.data.document === editedDesign && job.stages.tasks.data.tasks.length === 5 && job.notes, 'implementation sends current plan and requirement', job);
   const send = (runId, seq, type, extra) => rpc.call('queue-event', { event: { stage:'implement', taskQueue:true, runId, seq, type, ...extra } });
   const queue = { runId: job.runId, workspace: { branch: 'mailuo/plan-test', head: base },
     tasks: ['running','queued','queued','queued','running'].map((status,i) => ({taskId:'T'+(i+1),status})) };
@@ -3079,9 +3166,11 @@ const tests = [
   ['15-requestid-protocol', testRequestIdProtocol],
   ['16-reload-during-pending-discussion', testReloadDuringPendingDiscussion],
   ['17-db-design-tab', testDbDesignTab],
+  ['18-code-design', testCodeDesign],
   ['18-tasks-tab', testTasksTab],
   ['19-wide-board', testWideBoard],
   ['20-implement-restore', testImplementRestore],
+  ['21-requirement-rollback', testRequirementRollback],
 ];
 
 async function main() {

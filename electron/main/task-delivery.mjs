@@ -83,7 +83,9 @@ export async function inspectDelivery(session,runId) {
   if (pending) issues.push('还有 '+pending+' 条审查意见需要处理。');
   const tree = await sourceTree(cwd,q,issues);
   const base = (await git(root,['merge-base',head,plan])).trim();
-  const delivered = base===plan;
+  const reverted = q.revertedDelivery && !q.delivery;
+  const delivered = base===plan && !reverted;
+  if (reverted) issues.push('该计划已回滚。可从全部回滚中恢复回滚前的备份，或重新执行任务。');
   if (delivered) issues.push('当前分支已包含此计划。');
   const source = delivered || tree===await rev(cwd,'HEAD^{tree}') ? plan :
     (await git(root,[...identity,'commit-tree',tree,'-p',plan,'-m','Apply reviewed fixes'])).trim();
@@ -123,11 +125,12 @@ export async function deliveryDiff(info,index) {
   return {patch:patch.slice(0,200000),truncated:patch.length>200000};
 }
 
-export async function mergeDelivery(session,runId,token,message) {
+export async function mergeDelivery(session,runId,token,message,beforeMerge) {
   const {root,source,merged,view} = await inspectDelivery(session,runId);
   if (!merged || token!==view.token || view.issues.length || !message?.trim() || message.length>2000 || message.includes('\0'))
     throw new Error('预检失效，请刷新后再确认。');
   const commit = (await git(root,[...identity,'commit-tree',merged,'-p',view.head,'-p',source,'-m',message.trim()])).trim();
+  await beforeMerge?.({from:view.head,to:commit});
   if (await rev(root,'HEAD')!==view.head || (await git(root,['rev-parse','--abbrev-ref','HEAD'])).trim()!==view.target)
     throw new Error('目标分支已变化。');
   await git(root,['merge','--ff-only','--no-overwrite-ignore',commit]);

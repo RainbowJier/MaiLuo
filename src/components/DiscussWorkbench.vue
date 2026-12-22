@@ -138,7 +138,7 @@ function submit(text) {
   showLatest();
 }
 function seed() {
-  submit(`请按需求名称「${session.value.name}」起草一份需求文档，给出你推荐的具体方案，先和我确认最关键的选择。`);
+  submit(`请按需求名称「${session.value.name}」起草一份需求文档，描述业务功能、用户要求、流程和验收场景，给出推荐的业务规则并确认最关键的业务选择。接口和功能实现设计留到功能代码设计阶段，不输出库表设计或 DDL。`);
 }
 function scenario() {
   submit('请做一次场景推演。从用户的实际操作出发，走一遍典型流程和容易出错的分支，指出遗漏并给出推荐方案。');

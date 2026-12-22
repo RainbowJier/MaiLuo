@@ -13,7 +13,7 @@
       </div>
       <p class="empty-title">任务拆分与执行蓝图</p>
       <p class="empty-desc">
-        直接基于已确认的「需求文档」与「数据库表设计」（保持只读），自动拆分出可并行执行的任务批次、关键路径、负责文件与验收清单，并检测并行文件冲突。
+        基于已确认的「需求文档」「数据库表设计」与「功能代码设计」（保持只读），自动拆分出可并行执行的任务批次、关键路径、负责文件与验收清单，并检测并行文件冲突。
       </p>
       <div class="tk-prereqs">
         <span class="tk-prereq" :class="discussionOk ? 'ok' : 'missing'">
@@ -22,9 +22,12 @@
         <span class="tk-prereq" :class="dbOk ? 'ok' : 'missing'">
           {{ dbOk ? `✓ 表设计已确认（${dbTableCount} 张表）` : '○ 表设计未确认' }}
         </span>
+        <span class="tk-prereq" :class="codeDesignOk ? 'ok' : 'missing'">
+          {{ codeDesignOk ? (codeDesign ? '✓ 功能代码设计已确认' : '✓ 兼容已有任务') : '○ 功能代码设计未确认' }}
+        </span>
       </div>
       <div class="tk-empty-actions">
-        <button type="button" class="btn-ghost" @click="setStage('dbDesign')">← 返回表设计</button>
+        <button type="button" class="btn-ghost" @click="setStage('codeDesign')">← 返回功能代码设计</button>
         <button
           type="button"
           class="btn-primary"
@@ -41,7 +44,7 @@
       <div class="gate-bar">
         <div class="gate-info">
           <span class="gate-badge pending">正在拆分任务…</span>
-          <span class="gate-summary">Pi 正在分析需求文档与表设计，实时输出见底部终端</span>
+          <span class="gate-summary">Pi 正在分析需求文档、表设计与功能代码设计，实时输出见底部终端</span>
         </div>
         <div class="gate-actions">
           <button type="button" class="btn-ghost" @click="cancelAnalysis">取消拆分</button>
@@ -65,15 +68,15 @@
           <span class="gate-summary">{{ gateSummary }}</span>
         </div>
         <div class="gate-actions">
-          <button type="button" class="btn-ghost" :disabled="S.analyzing" @click="setStage('dbDesign')">← 返回表设计</button>
+          <button type="button" class="btn-ghost" :disabled="S.analyzing" @click="setStage('codeDesign')">← 返回功能代码设计</button>
           <button type="button" class="btn-ghost" data-testid="tasks-copy-btn" @click="onCopyMarkdown">复制蓝图</button>
           <button type="button" class="btn-ghost" data-testid="tasks-export-btn" @click="onExportMarkdown">导出 .md</button>
-          <button type="button" class="btn-ghost" :disabled="S.analyzing" @click="regenerate">↻ 重新拆分</button>
+          <button type="button" class="btn-ghost" :disabled="!canGenerate" @click="regenerate">↻ 重新拆分</button>
           <button
             type="button"
             class="btn-primary"
             data-testid="tasks-confirm-btn"
-            :disabled="confirmed || S.analyzing || !canConfirmTasks"
+            :disabled="confirmed || S.analyzing || !canConfirmTasks || stageStaleness('tasks').status === 'stale'"
             :title="!canConfirmTasks ? '请先通过依赖与文件冲突检查再确认' : ''"
             @click="confirmAndAdvance('tasks')"
           >{{ confirmed ? '✓ 已确认' : '✓ 确认任务' }}</button>
@@ -118,7 +121,7 @@
             type="button"
             class="btn-primary"
             data-testid="tasks-adjust-btn"
-            :disabled="S.analyzing || !adjustText.trim()"
+            :disabled="!canGenerate || !adjustText.trim()"
             @click="onAdjust"
           >调整拆分</button>
         </div>
@@ -322,7 +325,7 @@ import {
   activeSession,
   currentDbDesign,
   currentTasks,
-  isDbDesignConfirmed,
+  isDbDesignConfirmed, isCodeDesignConfirmed, currentCodeDesign, stageStaleness,
   setStage,
   runStage,
   cancelAnalysis,
@@ -345,10 +348,12 @@ const dbDesign = computed(() => currentDbDesign());
 const dbTableCount = computed(() => Array.isArray(dbDesign.value?.tables) ? dbDesign.value.tables.length : 0);
 const discussionOk = computed(() => isDiscussionComplete(session.value));
 const dbOk = computed(() => isDbDesignConfirmed(session.value));
+const codeDesign = computed(() => currentCodeDesign());
+const codeDesignOk = computed(() => isCodeDesignConfirmed(session.value));
 const confirmed = computed(() => !!session.value?.stages?.tasks?.confirmed);
 const manual = computed(() => !!session.value?.stages?.tasks?.manual);
 const generating = computed(() => S.analyzing && session.value?.runningStage === 'tasks' && !tasksData.value);
-const canGenerate = computed(() => !S.analyzing && discussionOk.value && dbOk.value && !!S.config.root);
+const canGenerate = computed(() => !S.analyzing && discussionOk.value && dbOk.value && !!codeDesign.value && codeDesignOk.value && !!S.config.root);
 
 const plan = computed(() => analyzeTaskPlan(tasksData.value));
 const canConfirmTasks = computed(() => plan.value.stats.total > 0 && plan.value.stats.issueCount === 0 && plan.value.stats.conflictCount === 0);
@@ -431,10 +436,12 @@ function dependentsOf(taskId) {
 }
 
 function generate() {
+  if (!canGenerate.value) return;
   return runStage('tasks');
 }
 
 function regenerate() {
+  if (!canGenerate.value) return;
   if ((manual.value || confirmed.value) && !window.confirm('重新拆分将覆盖当前任务清单（含手动修改），继续？')) return;
   editingId.value = '';
   return runStage('tasks');
@@ -442,6 +449,7 @@ function regenerate() {
 
 async function onAdjust() {
   if (S.analyzing) return;
+  if (!canGenerate.value) return;
   const text = adjustText.value.trim();
   if (!text) return;
   const ok = await adjustTasks(text);

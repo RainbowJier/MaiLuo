@@ -2,8 +2,8 @@
  * Deterministic context compiler for MaiLuo workflow stages.
  *
  * Extracts structured decisions from discussion drafts, compiles compact summaries
- * of upstream stage contracts (explicitly feeding `dbDesign` into `bizFlow`, `apiFlow`,
- * `tasks`, and `implement`, and `existingSchema` into `dbDesign`), and enforces a
+ * of upstream stage contracts (including database and code designs for downstream
+ * stages and `existingSchema` for `dbDesign`), and enforces a
  * deterministic character/token budget by section priority.
  */
 
@@ -453,6 +453,13 @@ export function formatDbDesignSummary(dbDesign) {
   return lines.join('\n');
 }
 
+function formatCodeDesign(codeDesign) {
+  const document = codeDesign?.document;
+  return typeof document === 'string' && document.trim()
+    ? `【已确认的代码设计方案（任务拆分与实现以此为准）】\n${document.trim()}`
+    : '';
+}
+
 function formatBizFlowSummary(bizFlow) {
   if (!isObject(bizFlow) || !Array.isArray(bizFlow.nodes) || bizFlow.nodes.length === 0) return '';
   const lines = [`【已确认的业务流程】${bizFlow.title || ''}`.trim()];
@@ -547,6 +554,11 @@ function buildSystemPrompt(stage, { dbDialect }) {
         `你是资深数据库架构师。保持只读（仅可使用只读检索工具，严禁修改任何文件）。目标方言：${dialect}（${DB_DIALECT_LABEL[dialect]}）。`,
         '强约束：1) 表之间严禁物理外键（禁止输出 foreignKey / FOREIGN KEY / CONSTRAINT），一律用普通字段 + 索引 + 逻辑 relations 表达；2) 优先复用或改造项目现有表（existing / modified），避免重复建表；3) 表名与字段名使用小写 snake_case 合法 SQL 标识符；4) 仅输出符合 DbDesignSchema 的 JSON。',
       ].join('\n');
+    case 'codeDesign':
+      return [
+        '你是资深软件架构师。结合已确认的需求讨论、数据库设计和项目现有代码，制定可执行的完整功能设计与接口设计方案。保持只读（仅可使用只读检索工具），严禁修改任何文件。',
+        '仅输出符合 { "document": string } 的 JSON 对象，document 为非空的完整 Markdown 设计文档。基于需求和项目事实设计，未确认事项标为待确认，禁止编造。',
+      ].join('\n');
     case 'bizFlow':
       return [
         '你是资深系统架构与业务流程分析专家。保持只读，严禁修改任何文件。',
@@ -560,12 +572,12 @@ function buildSystemPrompt(stage, { dbDialect }) {
     case 'tasks':
       return [
         '你是技术负责人。保持只读，严禁修改任何文件。',
-        '基于已确认的需求文档（含核心流程与业务决策）与数据库表设计（如已有业务流程或接口链路亦一并参考），将开发工作拆分为可并行实现的工程任务 JSON（summary / tasks），并行任务的 files 必须互不重叠，依赖关系通过 deps 明确标注。',
+        '基于已确认的需求文档、数据库表设计与代码设计方案（如已有业务流程或接口链路亦一并参考），将开发工作拆分为可并行实现的工程任务 JSON（summary / tasks），并行任务的 files 必须互不重叠，依赖关系通过 deps 明确标注。',
       ].join('\n');
     case 'implement':
       return [
         '你是高级全栈实现工程师，进入功能实现阶段（受限写入模式）。',
-        '严格依据已确认的数据库表设计（严禁物理外键）、接口契约与并行任务清单落地代码，禁止破坏性命令，完成后输出符合 ImplementSchema 的 JSON 汇总（summary / results / nextSteps）。',
+        '严格依据已确认的代码设计方案、数据库表设计（严禁物理外键）与并行任务清单落地代码；如有接口契约，亦应遵循。禁止破坏性命令，完成后输出符合 ImplementSchema 的 JSON 汇总（summary / results / nextSteps）。',
       ].join('\n');
     default:
       throw new Error(`Unsupported stage: ${String(stage)}`);
@@ -583,6 +595,12 @@ function buildTaskInstruction(stage, { dbDialect, dbAdjust, tasksAdjust }) {
       return dbAdjust
         ? `【输出任务】在当前表设计基础上按调整指令做最小改动，输出完整的 ${dialect} 表设计 JSON（{ "dialect": "${dialect}", "summary", "tables", "relations", "openQuestions", "openQuestionOptions" }；严禁出现 foreignKey 字段）。`
         : `【输出任务】结合需求决策与现有库表快照，输出完整的 ${dialect} 数据库表设计 JSON（{ "dialect": "${dialect}", "summary", "tables", "relations", "openQuestions", "openQuestionOptions" }；严禁出现 foreignKey 字段）。`;
+    case 'codeDesign':
+      return [
+        '【输出任务】输出单一 JSON 对象 { "document": "完整 Markdown 代码设计文档" }，document 必须为非空字符串。',
+        '功能设计覆盖需求范围、实现方案、现有代码的复用与修改范围、模块职责、端到端数据流、业务规则、边界与异常、数据一致性和待确认事项，并与已确认的数据库设计保持一致。',
+        '接口设计仅覆盖需求或现有代码确实需要的接口，区分已有、修改和拟新增接口，说明方法、路径、入参、出参、错误处理与权限。无接口项目明确说明不适用，禁止虚构接口；不要假定项目必须有前后端或数据库。',
+      ].join('\n');
     case 'bizFlow':
       return '【输出任务】输出端到端业务流程 JSON（{ "title", "summary", "actors", "nodes", "edges" }），流程节点需覆盖核心库表实体的关键状态流转与异常分支。';
     case 'apiFlow':
@@ -590,9 +608,9 @@ function buildTaskInstruction(stage, { dbDialect, dbAdjust, tasksAdjust }) {
     case 'tasks':
       return tasksAdjust
         ? '【输出任务】在当前任务清单基础上按调整指令做最小改动，输出完整的工程任务清单 JSON（{ "summary", "tasks": [...] }），确保并行任务文件路径互不重叠且 deps 无环。'
-        : '【输出任务】输出可并行执行的工程任务清单 JSON（{ "summary", "tasks": [...] }），包含建表/迁移、后端服务、前端页面等任务，并确保并行任务文件路径互不重叠且 deps 无环。';
+        : '【输出任务】输出可并行执行的工程任务清单 JSON（{ "summary", "tasks": [...] }），按需求和代码设计安排适用的建表/迁移、后端服务、前端页面等任务，勿凭空增加接口或项目中不需要的部分，并确保并行任务文件路径互不重叠且 deps 无环。';
     case 'implement':
-      return '【输出任务】严格按任务清单、接口契约与数据库表设计实现代码并运行验证，最后输出实现汇总 JSON（{ "summary", "results": [...], "nextSteps": [...] }）。';
+      return '【输出任务】严格按任务清单、代码设计方案与数据库表设计实现代码，并遵循已有接口契约，运行验证后输出实现汇总 JSON（{ "summary", "results": [...], "nextSteps": [...] }）。';
     default:
       throw new Error(`Unsupported stage: ${String(stage)}`);
   }
@@ -736,11 +754,13 @@ export function compileStageContext({
   const profileText = formatProfile(effectiveProfile);
 
   const dbDesignData = unwrapStageData(stages, 'dbDesign');
+  const codeDesignData = unwrapStageData(stages, 'codeDesign');
   const bizFlowData = unwrapStageData(stages, 'bizFlow');
   const apiFlowData = unwrapStageData(stages, 'apiFlow');
   const tasksData = unwrapStageData(stages, 'tasks');
 
   const dbDesignText = formatDbDesignSummary(dbDesignData);
+  const codeDesignText = formatCodeDesign(codeDesignData);
   const bizFlowText = formatBizFlowSummary(bizFlowData);
   const apiFlowText = formatApiFlowSummary(apiFlowData);
   const tasksText = formatTasksSummary(tasksData);
@@ -784,6 +804,14 @@ export function compileStageContext({
       push('notes', 4, notesText, 100);
       break;
 
+    case 'codeDesign':
+      if (codeDesignText) push('currentCodeDesign', 3, '【已有设计草稿，核对后保留适用的约定】' + codeDesignData.document, 220);
+      push('draftDecisions', 2, draftText, 220);
+      push('dbDesign', 2, dbDesignText, 240);
+      push('profile', 3, profileText, 160);
+      push('notes', 4, notesText, 100);
+      break;
+
     case 'bizFlow':
       push('dbDesign', 2, dbDesignText, 240);
       push('profile', 2, profileText, 160);
@@ -802,6 +830,7 @@ export function compileStageContext({
     case 'tasks':
       if (tasksAdjustText) push('tasksAdjust', 1, tasksAdjustText, 80);
       if (tasksAdjustText && tasksText) push('currentTasks', 2, tasksText, 240);
+      push('codeDesign', 2, codeDesignText, 240);
       push('dbDesign', 2, dbDesignText, 220);
       push('draftDecisions', 2, draftText, 200);
       push('apiFlow', 3, apiFlowText, 200);
@@ -812,6 +841,7 @@ export function compileStageContext({
 
     case 'implement':
       push('tasks', 2, tasksText, 240);
+      push('codeDesign', 2, codeDesignText, 240);
       push('apiFlow', 2, apiFlowText, 220);
       push('dbDesign', 2, dbDesignText, 220);
       push('profile', 3, profileText, 120);

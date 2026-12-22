@@ -14,7 +14,7 @@ import { createTaskRunnerPool } from './task-runner.mjs';
  * domain linting, hard toolPolicy upper bounds, and automatic revision commits.
  */
 
-const UPSTREAM_STAGES = ['discuss', 'digest', 'dbDesign', 'bizFlow', 'apiFlow', 'tasks'];
+const UPSTREAM_STAGES = ['discuss', 'digest', 'dbDesign', 'codeDesign', 'bizFlow', 'apiFlow', 'tasks'];
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled']);
 const DEFAULT_READ_ONLY_TOOLS = ['Read', 'Glob', 'Grep'];
 const POLICY_MODE_RANK = Object.freeze({
@@ -611,7 +611,7 @@ export function createStageRunner({
       const head = headReqId && store && typeof store.getStageHead === 'function'
         ? store.getStageHead(headReqId, up)
         : null;
-      if (head) {
+      if (head && (compiledStages[up] === undefined || up !== 'codeDesign')) {
         upstreamHeads[up] = {
           revisionId: head.id,
           version: head.version,
@@ -641,7 +641,9 @@ export function createStageRunner({
     const discussExtraNotes = isPlainObject(discussData)
       ? String(discussData.summary || discussData.text || '').trim()
       : '';
-    const effectiveNotes = [params.notes ?? reqRecord?.notes ?? '', discussExtraNotes]
+    const requirementDocument = stage === 'codeDesign' && typeof discussData?.document === 'string'
+      ? `【已确认的需求文档】\n${discussData.document.trim()}` : '';
+    const effectiveNotes = [params.notes ?? reqRecord?.notes ?? '', discussExtraNotes, requirementDocument]
       .map(v => String(v || '').trim())
       .filter(Boolean)
       .join('\n\n');
@@ -710,8 +712,17 @@ export function createStageRunner({
     if (runContexts.has(runId) || pool.getRun(runId) || store?.getRun?.(runId)) {
       return { ok: false, code: 'DUPLICATE_RUN_ID', error: '运行编号已存在' };
     }
+    // Queue workers build their own prompts; pass the resolved design head as well.
+    const queueParams = compiledStages.codeDesign === undefined ? params : {
+      ...params,
+      stages: {
+        ...params.stages,
+        codeDesign: isPlainObject(compiledStages.codeDesign) && Object.hasOwn(compiledStages.codeDesign, 'data')
+          ? compiledStages.codeDesign : { data: compiledStages.codeDesign },
+      },
+    };
     const executePlan = stage === 'implement' && params.taskQueue === true
-      ? implementation.prepare({ runId, requirementId, cwd, params, validate,
+      ? implementation.prepare({ runId, requirementId, cwd, params: queueParams, validate,
           previousRun: params.resumeRunId ? pool.getRun(params.resumeRunId) : null })
       : null;
     const meta = {
