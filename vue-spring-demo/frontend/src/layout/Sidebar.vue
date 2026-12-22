@@ -52,12 +52,6 @@ const route = useRoute();
           </el-icon>
           <template #title>角色管理</template>
         </el-menu-item>
-        <el-menu-item index="/system/department">
-          <el-icon>
-            <OfficeBuilding />
-          </el-icon>
-          <template #title>部门管理</template>
-        </el-menu-item>
       </el-sub-menu>
     </el-menu>
   </div>

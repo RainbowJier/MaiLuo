@@ -1,6 +1,5 @@
 package com.example.admin.module.user;
 
-import com.example.admin.module.department.Department;
 import com.example.admin.module.role.Role;
 import com.fasterxml.jackson.annotation.JsonFormat;
 
@@ -18,13 +17,11 @@ public record UserVO(
         Long roleId,
         String roleCode,
         String roleName,
-        Long deptId,
-        String deptName,
         Integer status,
         String remark,
         @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss") LocalDateTime createdAt) {
 
-    public static UserVO of(User user, Role role, Department department) {
+    public static UserVO of(User user, Role role) {
         return new UserVO(
                 user.getId(),
                 user.getUsername(),
@@ -34,8 +31,6 @@ public record UserVO(
                 user.getRoleId(),
                 role == null ? null : role.getRoleCode(),
                 role == null ? null : role.getRoleName(),
-                user.getDeptId(),
-                department == null ? null : department.getDeptName(),
                 user.getStatus(),
                 user.getRemark(),
                 user.getCreatedAt());

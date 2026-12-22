@@ -6,7 +6,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -42,9 +41,6 @@ abstract class BaseApiTest {
 
     @Autowired
     ObjectMapper objectMapper;
-
-    @Autowired
-    private JdbcTemplate jdbc;
 
     private String adminToken;
 
@@ -97,14 +93,9 @@ abstract class BaseApiTest {
     }
 
     /** 新增用户的请求体；email / phone 允许为 null */
-    protected Map<String, Object> newUserRequest(String username, String nickname, long roleId,
+    protected static Map<String, Object> newUserRequest(String username, String nickname, long roleId,
                                                         String email, String phone) {
         Map<String, Object> req = new LinkedHashMap<>();
-        // 仅给共享 H2 测试用户提供启用部门，不修改生产种子数据。
-        jdbc.update("MERGE INTO sys_department (dept_code, dept_name, status, created_at, updated_at) "
-                + "KEY(dept_code) VALUES ('qa_dept_fixture', '接口测试默认部门', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)");
-        req.put("deptId", jdbc.queryForObject(
-                "SELECT id FROM sys_department WHERE dept_code = 'qa_dept_fixture'", Long.class));
         req.put("username", username);
         req.put("password", PASSWORD);
         req.put("nickname", nickname);

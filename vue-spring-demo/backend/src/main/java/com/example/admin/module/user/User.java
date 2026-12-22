@@ -23,8 +23,6 @@ public class User extends BaseEntity {
     private String phone;
     /** 逻辑关联 sys_role.id（项目约定不建物理外键） */
     private Long roleId;
-    /** 逻辑关联 sys_department.id（项目约定不建物理外键，可空以兼容种子用户） */
-    private Long deptId;
     /** 1 启用，0 停用 */
     private Integer status;
     private String remark;
@@ -83,14 +81,6 @@ public class User extends BaseEntity {
 
     public void setRoleId(Long roleId) {
         this.roleId = roleId;
-    }
-
-    public Long getDeptId() {
-        return deptId;
-    }
-
-    public void setDeptId(Long deptId) {
-        this.deptId = deptId;
     }
 
     public Integer getStatus() {
