@@ -35,6 +35,12 @@ const routes = [
         component: () => import('@/views/system/role/index.vue'),
         meta: { title: '角色管理', group: '系统管理' },
       },
+      {
+        path: 'system/department',
+        name: 'system-department',
+        component: () => import('@/views/system/department/index.vue'),
+        meta: { title: '部门管理', group: '系统管理' },
+      },
     ],
   },
   {

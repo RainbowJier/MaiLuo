@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, RefreshLeft, Search } from '@element-plus/icons-vue';
 
+import { getDepartmentTree } from '@/api/department';
 import { listAllRoles } from '@/api/role';
 import {
   createUser,
@@ -16,12 +17,37 @@ import {
 /** 与后端保持一致：内置超管不可删除、不可停用 */
 const BUILTIN_ADMIN = 'admin';
 
+/* ---------- 部门树转换 ---------- */
+function mapDeptTree(nodes, ancestorDisabled = false) {
+  return (nodes || []).map((node) => {
+    const unavailable = ancestorDisabled || node.status !== 1;
+    return {
+      ...node,
+      deptName: unavailable
+        ? `${node.deptName}（${node.status !== 1 ? '已停用' : '上级已停用'}）`
+        : node.deptName,
+      disabled: unavailable,
+      children: mapDeptTree(node.children, unavailable),
+    };
+  });
+}
+
+function findDepartment(nodes, id) {
+  for (const node of nodes) {
+    if (node.id === id) return node;
+    const found = findDepartment(node.children || [], id);
+    if (found) return found;
+  }
+  return null;
+}
+
 /* ---------- 列表与查询 ---------- */
-const query = reactive({ page: 1, size: 10, keyword: '', status: '' });
+const query = reactive({ page: 1, size: 10, keyword: '', status: '', deptId: null });
 const list = ref([]);
 const total = ref(0);
 const loading = ref(false);
 const roles = ref([]);
+const deptTreeOptions = ref([]);
 
 async function load() {
   loading.value = true;
@@ -30,6 +56,7 @@ async function load() {
     const keyword = query.keyword.trim();
     if (keyword) params.keyword = keyword;
     if (query.status !== '' && query.status != null) params.status = query.status;
+    if (query.deptId != null && query.deptId !== '') params.deptId = query.deptId;
     const data = await pageUsers(params);
     list.value = data.list;
     total.value = data.total;
@@ -48,6 +75,17 @@ async function loadRoles() {
   }
 }
 
+async function loadDepartments() {
+  try {
+    const data = await getDepartmentTree();
+    deptTreeOptions.value = Array.isArray(data) ? data : [];
+    return true;
+  } catch {
+    // 错误提示已由 request 统一处理
+    return false;
+  }
+}
+
 function handleSearch() {
   query.page = 1;
   load();
@@ -56,6 +94,7 @@ function handleSearch() {
 function resetSearch() {
   query.keyword = '';
   query.status = '';
+  query.deptId = null;
   handleSearch();
 }
 
@@ -69,6 +108,7 @@ function handleSizeChange() {
 /* ---------- 新增 / 编辑弹窗 ---------- */
 const dialog = reactive({ visible: false, mode: 'create', id: null, submitting: false });
 const formRef = ref();
+const currentDept = ref(null);
 const emptyForm = () => ({
   username: '',
   password: '',
@@ -76,14 +116,25 @@ const emptyForm = () => ({
   email: '',
   phone: '',
   roleId: null,
+  deptId: null,
   status: 1,
   remark: '',
 });
 const form = reactive(emptyForm());
 const isCreate = computed(() => dialog.mode === 'create');
 
+// 保留完整路径以回显原部门；停用部门及其下级不可新分配。
+const dialogDeptTree = computed(() => {
+  const tree = mapDeptTree(deptTreeOptions.value);
+  if (!isCreate.value && currentDept.value && !findDepartment(tree, currentDept.value.id)) {
+    tree.push({ ...currentDept.value, deptName: `${currentDept.value.deptName || '原部门'}（不可用）`, disabled: true, children: [] });
+  }
+  return tree;
+});
+const submitError = ref('');
+
 // 与后端 Rules 中的正则保持一致
-const rules = {
+const rules = computed(() => ({
   username: [
     { required: true, message: '请输入用户名', trigger: 'blur' },
     { pattern: /^[A-Za-z0-9_]{3,30}$/, message: '3-30 位字母、数字或下划线', trigger: 'blur' },
@@ -102,16 +153,22 @@ const rules = {
   ],
   phone: [{ pattern: /^1[3-9]\d{9}$/, message: '手机号格式不正确', trigger: 'blur' }],
   roleId: [{ required: true, message: '请选择角色', trigger: 'change' }],
-};
+  deptId: isCreate.value ? [{ required: true, message: '请选择部门', trigger: 'change' }] : [],
+}));
 
-function openCreate() {
+async function openCreate() {
+  if (!await loadDepartments()) return;
+  submitError.value = '';
   Object.assign(form, emptyForm());
+  currentDept.value = null;
   dialog.mode = 'create';
   dialog.id = null;
   dialog.visible = true;
 }
 
-function openEdit(row) {
+async function openEdit(row) {
+  if (!await loadDepartments()) return;
+  submitError.value = '';
   Object.assign(form, {
     username: row.username,
     password: '',
@@ -119,17 +176,28 @@ function openEdit(row) {
     email: row.email || '',
     phone: row.phone || '',
     roleId: row.roleId,
+    deptId: row.deptId ?? null,
     status: row.status,
     remark: row.remark || '',
   });
+  currentDept.value = row.deptId != null ? { id: row.deptId, deptName: row.deptName } : null;
   dialog.mode = 'edit';
   dialog.id = row.id;
   dialog.visible = true;
 }
 
 async function submit() {
+  submitError.value = '';
   const valid = await formRef.value.validate().catch(() => false);
   if (!valid) return;
+
+  if (form.deptId != null && (isCreate.value || form.deptId !== currentDept.value?.id)) {
+    const selected = findDepartment(dialogDeptTree.value, form.deptId);
+    if (!selected || selected.disabled) {
+      submitError.value = '停用部门及其下级不能新分配用户';
+      return;
+    }
+  }
 
   dialog.submitting = true;
   try {
@@ -138,6 +206,7 @@ async function submit() {
       email: form.email.trim(),
       phone: form.phone.trim(),
       roleId: form.roleId,
+      deptId: form.deptId ?? null,
       status: form.status,
       remark: form.remark.trim(),
     };
@@ -151,8 +220,8 @@ async function submit() {
     // 列表按 id 倒序，新建的记录在第一页；停在第 2 页以上会看不到
     if (isCreate.value) query.page = 1;
     await load();
-  } catch {
-    // 提交失败时保留弹窗内容，便于修正后重试
+  } catch (error) {
+    submitError.value = error.message || '保存失败，请重试';
   } finally {
     dialog.submitting = false;
   }
@@ -214,6 +283,7 @@ async function handleDelete(row) {
 onMounted(() => {
   load();
   loadRoles();
+  loadDepartments();
 });
 </script>
 
@@ -227,7 +297,22 @@ onMounted(() => {
             placeholder="用户名 / 昵称 / 手机号"
             clearable
             style="width: 220px"
-            @keyup.enter="handleSearch"
+            @keydown.enter.prevent="handleSearch"
+            @clear="handleSearch"
+          />
+        </el-form-item>
+        <el-form-item label="部门">
+          <el-tree-select
+            v-model="query.deptId"
+            :data="deptTreeOptions"
+            node-key="id"
+            :props="{ label: 'deptName', value: 'id', children: 'children' }"
+            check-strictly
+            clearable
+            :render-after-expand="false"
+            placeholder="全部部门"
+            style="width: 180px"
+            @change="handleSearch"
             @clear="handleSearch"
           />
         </el-form-item>
@@ -252,10 +337,10 @@ onMounted(() => {
 
       <!-- 列宽合计需 ≤ 约 1080（1366 宽屏 + 侧栏展开时的表格宽度），否则固定的操作列会盖住「创建时间」 -->
       <el-table v-loading="loading" :data="list" stripe>
-        <el-table-column prop="id" label="ID" width="60" />
-        <el-table-column prop="username" label="用户名" min-width="100" show-overflow-tooltip />
-        <el-table-column prop="nickname" label="昵称" min-width="90" show-overflow-tooltip />
-        <el-table-column label="角色" min-width="114" show-overflow-tooltip>
+        <el-table-column prop="id" label="ID" width="54" />
+        <el-table-column prop="username" label="用户名" min-width="96" show-overflow-tooltip />
+        <el-table-column prop="nickname" label="昵称" min-width="84" show-overflow-tooltip />
+        <el-table-column label="角色" min-width="100" show-overflow-tooltip>
           <template #default="{ row }">
             <el-tag v-if="row.roleName" :type="row.roleCode === 'admin' ? 'danger' : 'info'" effect="plain">
               {{ row.roleName }}
@@ -263,9 +348,14 @@ onMounted(() => {
             <span v-else class="text-muted">未分配</span>
           </template>
         </el-table-column>
-        <el-table-column prop="email" label="邮箱" min-width="176" show-overflow-tooltip />
-        <el-table-column prop="phone" label="手机号" width="116" />
-        <el-table-column label="状态" width="76" align="center">
+        <el-table-column label="部门" min-width="100" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.deptName || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="email" label="邮箱" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="phone" label="手机号" width="114" />
+        <el-table-column label="状态" width="70" align="center">
           <template #default="{ row }">
             <el-switch
               v-model="row.status"
@@ -311,6 +401,7 @@ onMounted(() => {
       :close-on-click-modal="false"
       destroy-on-close
     >
+      <el-alert v-if="submitError" :title="submitError" type="error" :closable="false" show-icon style="margin-bottom: 16px" />
       <el-form ref="formRef" :model="form" :rules="rules" label-width="90px">
         <!-- autocomplete：新建用户的表单要阻止浏览器把管理员已保存的登录凭据自动填进来 -->
         <el-form-item label="用户名" prop="username">
@@ -352,6 +443,20 @@ onMounted(() => {
               :disabled="role.status !== 1 && role.id !== form.roleId"
             />
           </el-select>
+        </el-form-item>
+        <el-form-item label="部门" prop="deptId">
+          <el-tree-select
+            v-model="form.deptId"
+            :data="dialogDeptTree"
+            node-key="id"
+            :props="{ label: 'deptName', value: 'id', children: 'children', disabled: 'disabled' }"
+            check-strictly
+            clearable
+            :render-after-expand="false"
+            placeholder="请选择部门"
+            style="width: 100%"
+          />
+          <div class="text-muted">停用部门及其下级不可新分配；编辑时可保留原部门。</div>
         </el-form-item>
         <el-form-item label="状态" prop="status">
           <el-radio-group v-model="form.status" :disabled="!isCreate && form.username === BUILTIN_ADMIN">

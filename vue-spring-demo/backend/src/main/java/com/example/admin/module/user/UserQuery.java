@@ -11,6 +11,7 @@ public class UserQuery {
     private String keyword;
     private Integer status;
     private Long roleId;
+    private Long deptId;
 
     public long getPage() {
         return page;
@@ -50,6 +51,14 @@ public class UserQuery {
 
     public void setRoleId(Long roleId) {
         this.roleId = roleId;
+    }
+
+    public Long getDeptId() {
+        return deptId;
+    }
+
+    public void setDeptId(Long deptId) {
+        this.deptId = deptId;
     }
 
     public long getSafePage() {

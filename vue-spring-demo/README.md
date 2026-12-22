@@ -19,8 +19,9 @@ Vue 3 + Spring Boot 前后端分离的后台管理系统，一个克隆下来就
 - **登录鉴权**：JWT 登录，路由守卫 + Axios 拦截器统一处理未登录 / 令牌过期
 - **主框架**：可折叠侧边菜单、顶部面包屑、退出登录
 - **首页看板**：用户总数 / 启用用户 / 角色数量、最近新增用户
-- **用户管理**：分页、关键字 / 状态筛选、新增、编辑、删除、启用停用、重置密码
+- **用户管理**：分页、关键字 / 状态 / 部门筛选、新增、编辑、删除、启用停用、重置密码；支持单部门归属（新增必填、编辑可改）
 - **角色管理**：增删改查、启用停用，作为用户表单的角色下拉
+- **部门管理**：树形层级、关键字 / 状态筛选（保留上级路径）、新增、编辑、启用停用、删除保护，作为用户表单的部门下拉
 
 ## 目录结构
 
@@ -36,7 +37,7 @@ vue-spring-demo/
 │       │   ├── common/           # Result / PageResult / BusinessException / 全局异常处理 / 实体基类
 │       │   ├── config/           # SecurityConfig、JWT 配置、MyBatis-Plus 配置
 │       │   ├── security/         # JwtService（签发）、LoginUser（当前登录用户）
-│       │   └── module/           # auth / user / role / dashboard
+│       │   └── module/           # auth / user / role / department / dashboard
 │       ├── main/resources/
 │       │   ├── application.yml       # 默认：H2 + 8081
 │       │   ├── application-mysql.yml # mysql profile
@@ -50,7 +51,7 @@ vue-spring-demo/
         ├── router/               # 路由 + 登录守卫
         ├── stores/               # Pinia：token、用户信息
         ├── utils/                # Axios 封装、token 存取
-        └── views/                # login / dashboard / system/user / system/role / error
+        └── views/                # login / dashboard / system/user / system/role / system/department / error
 ```
 
 ## 快速开始
@@ -129,6 +130,10 @@ mvn spring-boot:run -Dspring-boot.run.profiles=mysql
 
 表结构由应用启动时的 `spring.sql.init` 自动创建（幂等，可重复启动）。
 
+- `sys_department`：部门表，使用 `parent_id` 自引用表达树形层级（`NULL` 为顶级部门），包含 `uk_dept_code(dept_code)`、`uk_dept_parent_name(parent_id, dept_name)` 唯一索引及 `idx_dept_parent_id`、`idx_dept_status` 索引
+- `sys_user.dept_id`：长期可空的部门 ID 字段（带 `idx_user_dept_id` 索引），表达「一名用户归属一个部门」；现有 12 个种子用户的 `dept_id` 保持 `NULL`
+- `schema-h2.sql` 与 `schema-mysql.sql` 均已同步维护（含既有 `sys_user` 表幂等补列脚本）；项目约定表之间**不建物理外键**，引用关系由应用层校验
+
 > 注意：种子脚本是幂等插入，**每次重启都会把已删除的种子数据补回来**。在 MySQL（持久卷）下如果你删掉了种子用户 / 角色，重启后它们会重新出现；不需要这个行为时，首次建表后把 `spring.sql.init.mode` 改为 `never`。H2 内存库每次本来就是全新数据，不受影响。
 
 > ⚠️ **MySQL 链路未做实机验证**：配置（`application-mysql.yml`）、建表脚本（`schema-mysql.sql`）和种子数据已按 MySQL 8.4 语法写好，但搭建本项目时所在机器没有可用的 MySQL / Docker，这条链路**没有实际跑通过**。首次使用如果遇到建表或启动报错，请以报错信息为准修正，或提 Issue。H2 链路已经过完整测试。
@@ -161,10 +166,10 @@ mvn spring-boot:run -Dspring-boot.run.profiles=mysql
 | 认证 | POST | `/api/auth/login` | 请求体 `{ username, password }`，返回 `{ token, user }` |
 | 认证 | GET | `/api/auth/me` | 当前登录用户 |
 | 看板 | GET | `/api/dashboard/stats` | 用户总数 / 启用用户 / 角色数 / 最近 5 个用户 |
-| 用户 | GET | `/api/users?page=1&size=10&keyword=&status=&roleId=` | 分页查询 |
-| 用户 | GET | `/api/users/{id}` | 用户详情 |
-| 用户 | POST | `/api/users` | 新增 `{ username, password, nickname, roleId, status, email, phone, remark }` |
-| 用户 | PUT | `/api/users/{id}` | 编辑（用户名不可改） |
+| 用户 | GET | `/api/users?page=1&size=10&keyword=&status=&roleId=&deptId=` | 分页查询（支持按部门筛选，响应含 `deptId`、`deptName`） |
+| 用户 | GET | `/api/users/{id}` | 用户详情（响应含 `deptId`、`deptName`） |
+| 用户 | POST | `/api/users` | 新增 `{ username, password, nickname, roleId, deptId, status, email, phone, remark }`（`deptId` 必填） |
+| 用户 | PUT | `/api/users/{id}` | 编辑（用户名不可改，省略 `deptId` 保留归属，显式传 `null` 清空归属） |
 | 用户 | PUT | `/api/users/{id}/status` | 启停 `{ status: 1 \| 0 }` |
 | 用户 | PUT | `/api/users/{id}/password` | 重置密码 `{ password }` |
 | 用户 | DELETE | `/api/users/{id}` | 删除 |
@@ -173,6 +178,13 @@ mvn spring-boot:run -Dspring-boot.run.profiles=mysql
 | 角色 | POST | `/api/roles` | 新增 `{ roleCode, roleName, status, remark }` |
 | 角色 | PUT | `/api/roles/{id}` | 编辑（角色编码不可改） |
 | 角色 | DELETE | `/api/roles/{id}` | 删除 |
+| 部门 | GET | `/api/departments/tree?keyword=&status=` | 查询部门树（同级按 `sort`、`id` 升序；关键字模糊匹配编码/名称并保留上级路径） |
+| 部门 | GET | `/api/departments/options` | 查询自身及全部上级均启用的可分配部门（`id` / `deptName` / `parentId`） |
+| 部门 | GET | `/api/departments/{id}` | 查询部门详情 |
+| 部门 | POST | `/api/departments` | 新增 `{ deptCode, deptName, parentId, sort, status, remark }` |
+| 部门 | PUT | `/api/departments/{id}` | 编辑（部门编码不可改） |
+| 部门 | PUT | `/api/departments/{id}/status` | 启用或停用部门 `{ status: 1 \| 0 }` |
+| 部门 | DELETE | `/api/departments/{id}` | 删除部门 |
 
 登录示例：
 
@@ -195,18 +207,29 @@ curl http://localhost:8081/api/users?page=1\&size=5 \
 - 密码错误返回 `401`；账号停用返回 `403`
 - 接口返回的用户信息不含密码字段
 
+### 部门与用户归属
+
+- 部门编码全局唯一（2–30 位小写字母、数字或下划线，且以字母开头），重复返回 `409`；创建后不可修改
+- 同一上级部门下部门名称唯一（`uk_dept_parent_name`），重复返回 `409`
+- 部门层级以 `parent_id` 自引用，`NULL` 表示顶级部门；禁止将自身或自身下级设为上级（防循环，`409`）；层级深度上限为 10 级
+- 不设内置 / 根部门，无内置部门保护规则
+- 删除部门前由应用层校验引用：部门下仍有用户或下级部门时禁止删除（`409`）
+- 启停部门仅切换当前部门状态，不级联启停下级部门，也不自动清空已有用户的部门归属。历史用户仍可按停用部门筛选
+- 一名用户归属一个部门：种子用户与历史数据 `dept_id` 长期允许为 `NULL`；新增用户时 `deptId` 必填；编辑用户时若未变更原部门可保留原已停用部门；向停用部门或其下级部门新分配用户将被拒绝（`400`）
+
 ## 测试
 
 ```bash
-cd backend && mvn verify      # 22 个集成测试，全部真实走库
+cd backend && mvn verify      # 运行全部集成测试，使用隔离 H2 数据库
 cd frontend && npm run build  # 生产构建
 ```
 
 | 测试类 | 覆盖内容 |
 |---|---|
 | `AuthApiTest` | 登录成功、密码错误、空参数、无令牌 / 伪造令牌被拒、当前用户、停用账号访问 `me` 被拒、未知路径返回 404 |
-| `UserApiTest` | 新增与重名校验、分页与关键字筛选、编辑并清空可选字段、停用后禁止登录与内置管理员保护、内置管理员角色 / 密码不可改、非法分页参数提示、重置密码、删除保护、看板统计 |
+| `UserApiTest` | 新增与重名校验、分页与关键字筛选、编辑并清空可选字段、停用后禁止登录与内置管理员保护、内置管理员角色 / 密码不可改、非法分页参数提示、重置密码、删除保护、看板统计、部门归属更新与历史筛选 |
 | `RoleApiTest` | 角色增改与重名、分页筛选、内置角色与被引用角色的删除保护 |
+| `DepartmentApiTest` | 部门树与排序、关键字保留上级路径与状态筛选、编码唯一且不可改、同级同名校验、防循环与层级上限、启停不级联、删除保护、排除停用部门及其下级的分配选项 |
 | `H2ConsoleTest` | 起真实端口：控制台需登录、可列出表并执行查询、密码错误被拒 |
 
 ## 从 Spring Boot 3.x 迁移？注意这些差异

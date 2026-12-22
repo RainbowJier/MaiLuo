@@ -181,6 +181,140 @@ class UserApiTest extends BaseApiTest {
         assertThat(longAt(after, "$.data.userTotal")).isEqualTo(longAt(before, "$.data.userTotal") + 1);
     }
 
+    @Test
+    void createUserRequiresEnabledExistingDepartment() throws Exception {
+        long enabledDeptId = createDept("u_test_dept_ok", "用户测试启用部", 1);
+        long disabledDeptId = createDept("u_test_dept_off", "用户测试停用部", 0);
+
+        // 新增用户缺少 deptId -> 400
+        Map<String, Object> missingDept = newUserRequest("u_dept_missing", "缺部门用户", ROLE_VIEWER, null, null);
+        missingDept.remove("deptId");
+        postJson("/api/users", missingDept, adminToken())
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").value("请选择部门"));
+
+        // 部门不存在 -> 400
+        postJson("/api/users", newUserRequestWithDept("u_dept_notfound", "不存在部门用户", ROLE_VIEWER, 999999L), adminToken())
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").value("部门不存在"));
+
+        // 选择停用部门 -> 400
+        postJson("/api/users", newUserRequestWithDept("u_dept_disabled", "停用部门用户", ROLE_VIEWER, disabledDeptId), adminToken())
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").value("停用部门不能作为用户的归属部门"));
+
+        // 选择启用部门 -> 200 且响应包含 deptId / deptName
+        String created = body(postJson("/api/users",
+                newUserRequestWithDept("u_dept_valid", "有效部门用户", ROLE_OPERATOR, enabledDeptId), adminToken())
+                .andExpect(status().isOk()));
+        assertThat(longAt(created, "$.data.deptId")).isEqualTo(enabledDeptId);
+        assertThat(stringAt(created, "$.data.deptName")).isEqualTo("用户测试启用部");
+    }
+
+    @Test
+    void updateUserDepartmentChangesAndAllowsKeepingDisabledOriginalDept() throws Exception {
+        long deptA = createDept("u_test_dept_a", "用户改部门A", 1);
+        long deptB = createDept("u_test_dept_b", "用户改部门B", 1);
+        long deptDisabled = createDept("u_test_dept_c_off", "用户改部门停用C", 0);
+
+        long userId = createUserInDept("u_dept_move", "部门迁移用户", ROLE_OPERATOR, deptA);
+
+        // 编辑改选到其他启用部门生效
+        String moved = body(putJson("/api/users/" + userId,
+                updateRequestWithDept("部门迁移用户-已迁", ROLE_OPERATOR, deptB, "改选部门"), adminToken())
+                .andExpect(status().isOk()));
+        assertThat(longAt(moved, "$.data.deptId")).isEqualTo(deptB);
+        assertThat(stringAt(moved, "$.data.deptName")).isEqualTo("用户改部门B");
+
+        // 编辑时改选停用部门被拒，原部门不变
+        putJson("/api/users/" + userId,
+                updateRequestWithDept("部门迁移用户-失败", ROLE_OPERATOR, deptDisabled, "改选停用"), adminToken())
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").value("停用部门不能作为用户的归属部门"));
+
+        String afterReject = body(getJson("/api/users/" + userId, adminToken()).andExpect(status().isOk()));
+        assertThat(longAt(afterReject, "$.data.deptId")).isEqualTo(deptB);
+
+        // 原部门停用后，未改 deptId 时仍可保存其他字段
+        putJson("/api/departments/" + deptB + "/status", Map.of("status", 0), adminToken())
+                .andExpect(status().isOk());
+        String savedWithOldDisabled = body(putJson("/api/users/" + userId,
+                updateRequestWithDept("部门迁移用户-保留原停用部门", ROLE_OPERATOR, deptB, "未改部门"), adminToken())
+                .andExpect(status().isOk()));
+        assertThat(stringAt(savedWithOldDisabled, "$.data.nickname")).isEqualTo("部门迁移用户-保留原停用部门");
+        assertThat(longAt(savedWithOldDisabled, "$.data.deptId")).isEqualTo(deptB);
+        assertThat(stringAt(savedWithOldDisabled, "$.data.deptName")).isEqualTo("用户改部门B");
+    }
+
+    @Test
+    void omittedDepartmentIsPreservedButExplicitNullClearsIt() throws Exception {
+        long deptId = createDept("u_dept_omitted", "兼容旧客户端部门", 1);
+        long userId = createUserInDept("u_dept_omitted", "兼容用户", ROLE_VIEWER, deptId);
+        String preserved = body(putJson("/api/users/" + userId,
+                updateRequest("旧客户端编辑", ROLE_VIEWER, null, null, null), adminToken())
+                .andExpect(status().isOk()));
+        assertThat(longAt(preserved, "$.data.deptId")).isEqualTo(deptId);
+        String cleared = body(putJson("/api/users/" + userId,
+                updateRequestWithDept("清空部门", ROLE_VIEWER, null, null), adminToken())
+                .andExpect(status().isOk()));
+        assertThat(JsonPath.<Object>read(cleared, "$.data.deptId")).isNull();
+        String reloaded = body(getJson("/api/users/" + userId, adminToken()).andExpect(status().isOk()));
+        assertThat(JsonPath.<Object>read(reloaded, "$.data.deptId")).isNull();
+    }
+
+    @Test
+    void pageFiltersByDeptIdEvenAfterDepartmentDisabled() throws Exception {
+        long deptFilterA = createDept("u_test_dept_fa", "筛选部门甲", 1);
+        long deptFilterB = createDept("u_test_dept_fb", "筛选部门乙", 1);
+        createUserInDept("u_dept_filter_a", "筛选甲用户", ROLE_VIEWER, deptFilterA);
+        createUserInDept("u_dept_filter_b", "筛选乙用户", ROLE_VIEWER, deptFilterB);
+
+        String filtered = body(getJson("/api/users?deptId=" + deptFilterA + "&page=1&size=10", adminToken())
+                .andExpect(status().isOk()));
+        assertThat(longAt(filtered, "$.data.total")).isEqualTo(1);
+        assertThat(stringAt(filtered, "$.data.list[0].username")).isEqualTo("u_dept_filter_a");
+        assertThat(longAt(filtered, "$.data.list[0].deptId")).isEqualTo(deptFilterA);
+        assertThat(stringAt(filtered, "$.data.list[0].deptName")).isEqualTo("筛选部门甲");
+
+        // 停用部门后仍可按原部门筛选与展示
+        putJson("/api/departments/" + deptFilterA + "/status", Map.of("status", 0), adminToken())
+                .andExpect(status().isOk());
+        String filteredAfterOff = body(getJson("/api/users?deptId=" + deptFilterA + "&page=1&size=10", adminToken())
+                .andExpect(status().isOk()));
+        assertThat(longAt(filteredAfterOff, "$.data.total")).isEqualTo(1);
+        assertThat(longAt(filteredAfterOff, "$.data.list[0].deptId")).isEqualTo(deptFilterA);
+        assertThat(stringAt(filteredAfterOff, "$.data.list[0].deptName")).isEqualTo("筛选部门甲");
+    }
+
+    private long createDept(String deptCode, String deptName, int status) throws Exception {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("deptCode", deptCode);
+        req.put("deptName", deptName);
+        req.put("parentId", null);
+        req.put("sort", 0);
+        req.put("status", status);
+        req.put("remark", "用户测试部门");
+        String json = body(postJson("/api/departments", req, adminToken()).andExpect(status().isOk()));
+        return longAt(json, "$.data.id");
+    }
+
+    private long createUserInDept(String username, String nickname, long roleId, long deptId) throws Exception {
+        String json = body(postJson("/api/users",
+                newUserRequestWithDept(username, nickname, roleId, deptId), adminToken())
+                .andExpect(status().isOk()));
+        return longAt(json, "$.data.id");
+    }
+
+    private Map<String, Object> newUserRequestWithDept(String username, String nickname, long roleId, long deptId) {
+        Map<String, Object> req = newUserRequest(username, nickname, roleId, null, null);
+        req.put("deptId", deptId);
+        return req;
+    }
+
     /** 编辑用户的请求体；可选字段传 null / 空白表示清空 */
     private static Map<String, Object> updateRequest(String nickname, long roleId, String email, String phone, String remark) {
         Map<String, Object> req = new LinkedHashMap<>();
@@ -190,6 +324,12 @@ class UserApiTest extends BaseApiTest {
         req.put("roleId", roleId);
         req.put("status", 1);
         req.put("remark", remark);
+        return req;
+    }
+
+    private static Map<String, Object> updateRequestWithDept(String nickname, long roleId, Long deptId, String remark) {
+        Map<String, Object> req = updateRequest(nickname, roleId, null, null, remark);
+        req.put("deptId", deptId);
         return req;
     }
 }
