@@ -36,7 +36,7 @@ export function createJsonStore(resolveDir) {
     }
   }
 
-  async function readJson(name, fallback) {
+  async function readJson(name, fallback, { strict = false } = {}) {
     // 同一文件尚有在途写入时先等它完成，避免 reload 读到旧内容或 Windows 回退直写时的半截内容。
     const pending = queues.get(name);
     if (pending) await pending;
@@ -50,6 +50,7 @@ export function createJsonStore(resolveDir) {
       if (e instanceof SyntaxError) {
         try { await copyFile(f, `${f}.corrupt-${Date.now()}`); } catch { /* best effort */ }
       }
+      if (strict && e.code !== 'ENOENT') throw e;
       return fallback;
     }
   }

@@ -1,7 +1,8 @@
 <template>
   <div class="app-shell">
     <Sidebar />
-    <div class="main-stack" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
+    <SchedulePanel v-if="S.scheduleOpen" />
+    <div v-show="!S.scheduleOpen" class="main-stack" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
          :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 0) + 'px' }">
       <DetailPanel />
       <AgentTerminal v-if="hasDrawer" />
@@ -13,6 +14,7 @@
 
 <script setup>
 import { computed, onMounted } from 'vue';
+import SchedulePanel from './components/schedule/SchedulePanel.vue';
 import Sidebar from './components/Sidebar.vue';
 import DetailPanel from './components/DetailPanel.vue';
 import AgentTerminal from './components/AgentTerminal.vue';

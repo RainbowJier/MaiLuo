@@ -8,6 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, watch, wri
 import { chmod, unlink, writeFile } from 'node:fs/promises';
 import { recordRequirementDelivery } from './requirement-history.mjs';
 import { createRollbackService } from './requirement-rollback.mjs';
+import { createScheduleStore } from './schedule-store.mjs';
 import { readJson, writeJson, flushWrites } from './persist.mjs';
 import { detectProjects } from './project.mjs';
 import { BLOCKED_CHILD_ENV_KEYS, sanitizeChildEnv } from './child-env.mjs';
@@ -574,6 +575,9 @@ if (gotSingleInstanceLock) {
     writeJson('sessions.json', data).catch(() => {});
     event.returnValue = true;
   });
+
+  const schedule = createScheduleStore({ readJson, writeJson });
+  handleTrusted('schedule:request', (_event, action) => schedule(action));
 
   handleTrusted('layouts:load', async () => readJson('layouts.json', {}));
   handleTrusted('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });

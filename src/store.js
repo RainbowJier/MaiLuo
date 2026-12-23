@@ -61,6 +61,7 @@ export const S = reactive({
   analyzing: false,
   dataRev: 0,               // 每次阶段产物更新 +1：驱动图重建
   currentFn: 'all',         // apiFlow 阶段的当前接口页签
+  scheduleOpen: false,
   sidebarOpen: true,        // 左栏需求列表（抽屉式，可收起）
   terminalOpen: false,      // 底部终端抽屉是否展开（默认折叠，由用户手动打开）
   terminalHeight: 300,      // 终端抽屉高度（px）

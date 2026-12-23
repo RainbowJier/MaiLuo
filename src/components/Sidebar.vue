@@ -16,6 +16,11 @@
       </button>
     </header>
 
+    <button class="schedule-entry" data-testid="schedule-open" :aria-pressed="S.scheduleOpen" @click="S.scheduleOpen = !S.scheduleOpen">
+      <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 5h16M2 10h8M7 15h11M5 3v4m3 1v4m6 1v4"/>
+      </svg>任务排期
+    </button>
     <nav class="nav groups" aria-label="会话导航">
       <section v-for="group in groups" :key="group.title" :aria-label="group.title">
         <div class="groups-head">
@@ -58,7 +63,7 @@
                   <div v-if="!bucket.items.length" class="empty-hint">{{ group.chat ? '暂无自由会话' : '暂无需求' }}</div>
                   <div v-for="s in bucket.items" :key="s.id"
                        class="req-card" tabindex="0" @keydown.enter.self="onSelect(s)" @keydown.space.self.prevent="onSelect(s)"
-                       :class="{ active: s.id === S.activeId }"
+                       :class="{ active: !S.scheduleOpen && s.id === S.activeId }"
                        @click="onSelect(s)">
                     <div class="req-card-top">
                       <span class="req-dot" :class="dotClass(s)" :title="group.chat ? group.title : stageLabel(s)"></span>
@@ -260,7 +265,7 @@ function onCreate(chat, id = '') {
   if (!S.config.root) { S.configOpen = true; return; }
   if (!confirmSwitchIfBusy(-1)) return;
   if (chat) {
-    if (createFreeChat()) setCollapsed('chats', false);
+    if (createFreeChat()) { S.scheduleOpen = false; setCollapsed('chats', false); }
     return;
   }
   folderId.value = id;
@@ -282,7 +287,7 @@ function confirmCreate() {
   } else if (moving.value) {
     moveRequirement(moving.value.id, folderId.value);
   } else {
-    if (createRequirement(newName.value, '', folderId.value)) setCollapsed('requirements', false);
+    if (createRequirement(newName.value, '', folderId.value)) { S.scheduleOpen = false; setCollapsed('requirements', false); }
   }
   cancelCreate();
 }
@@ -295,8 +300,9 @@ function onCreateEnter(event) {
 }
 
 function onSelect(s) {
-  if (s.id === S.activeId) return;
   if (!confirmSwitchIfBusy(s.id)) return;
+  S.scheduleOpen = false;
+  if (s.id === S.activeId) return;
   switchSession(s.id);
 }
 

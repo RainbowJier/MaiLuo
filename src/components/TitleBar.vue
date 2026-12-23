@@ -2,7 +2,7 @@
   <header class="detail-header" aria-label="详情工具栏">
     <slot />
     <div class="title-bar-right">
-      <button v-if="activeSession() && !activeSession().freeChat" type="button" class="title-tool terminal-toggle"
+      <button v-if="!S.scheduleOpen && activeSession() && !activeSession().freeChat" type="button" class="title-tool terminal-toggle"
               aria-controls="agent-terminal" :aria-expanded="S.terminalOpen" :title="S.terminalOpen ? '隐藏终端' : '显示终端'"
               aria-label="终端" @click="S.terminalOpen = !S.terminalOpen">
         <svg viewBox="0 0 20 20" aria-hidden="true">

@@ -195,6 +195,10 @@ html[data-theme="dark"] .btn-primary { color: var(--bg-main); }
 .sidebar-brand .project-card { margin-left: auto; width: 28px; height: 28px; }
 .sidebar-brand .project-card svg { width: 17px; height: 17px; }
 .nav { flex: 1; padding: 4px 9px 12px; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+.schedule-entry { display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin: 15px 10px 2px; padding: 10px 12px; background: transparent; border: 0; border-radius: 8px; font-size: 14px; font-weight: 600; color: var(--text-primary); cursor: pointer; transition: background var(--dur-base); }
+.schedule-entry:hover { background: var(--bg-hover); }
+.schedule-entry[aria-pressed="true"] { background: var(--selected); }
+.schedule-entry[aria-pressed="true"] svg { color: var(--accent); }
 .nav.groups { --fold-duration: 400ms; --fold-fade: 300ms; --fold-ease: cubic-bezier(.42, 0, .24, 1); gap: 22px; padding: 14px 10px; overflow-anchor: none; }
 .nav.groups > section { flex: none; }
 /* 用内容自身的高度展开，快速反向点击时从当前进度继续。 */

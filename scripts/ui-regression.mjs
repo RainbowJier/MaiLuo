@@ -760,6 +760,78 @@ async function testFreeChatContinuity() {
   assert(starts.length === 2 && starts[0].payload.sessionId === first.claudeId && starts[1].payload.sessionId === second.claudeId, 'returning to a chat must reuse its terminal', starts);
 }
 
+async function testSchedule() {
+  await resetScenario([], { root: '' });
+  const open = async () => {
+    await click(byId('schedule-open'));
+    await waitVisible('schedule-version');
+  };
+  const pick = async (selector, value) => {
+    await click(selector);
+    const option = `.app-select-option[data-value="${value}"]`;
+    await waitFor(() => evalJs(`!!document.querySelector('${option}')`), 'schedule option');
+    await click(option);
+  };
+  const save = async () => {
+    await click(byId('schedule-save'));
+    await waitFor(() => evalJs(`!document.querySelector('.sc-drawer')`), 'save schedule');
+  };
+  await open();
+  await waitVisible('schedule-empty-add');
+  await pick(byId('schedule-version'), 'new');
+  await waitVisible('schedule-name');
+  await fill('schedule-name', '1.4.3');
+  await save();
+  await waitVisible('schedule-add');
+  for (const name of ['整理客户反馈', '准备发布说明', '核对操作手册']) {
+    await click(byId('schedule-add'));
+    await waitVisible('schedule-name');
+    await fill('schedule-name', name);
+    await evalJs(`(() => {
+      const input = document.querySelector('[data-testid="schedule-end"]');
+      input.valueAsNumber += 2 * 86400000;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await save();
+  }
+  assert(await evalJs(`document.querySelector('.sc-edit small').textContent === 'T1'`), 'version should not consume a task number');
+  await click('.sc-tools button[title="下一个周期"]');
+  await waitFor(() => evalJs(`!!document.querySelector('.sc-jump button')`), 'jump to earlier tasks');
+  await click('.sc-jump button');
+  await click('.sc-tools .btn-secondary');
+  await pick('.sc-status', 'done');
+  await waitFor(() => evalJs(`document.querySelector('.sc-release').innerText.includes('1 / 3')`), 'status and version count');
+  await pick('.sc-task:nth-of-type(3) .sc-status', 'doing');
+  await waitFor(() => evalJs(`!!document.querySelector('.sc-task.doing')`), 'status changed');
+  await rpc.call('drag', { selector: '.sc-grip', dx: 0, dy: 108, steps: 10 });
+  const sorted = () => evalJs(`[...document.querySelectorAll('.sc-task')].map(el => el.dataset.task).join(',') === '2,3,1'`);
+  await waitFor(sorted, 'drag first task below third task');
+  await shot('schedule-board');
+  await rpc.call('reload');
+  await waitRenderer();
+  await shimConfirm();
+  await open();
+  assert(await evalJs(`document.querySelectorAll('.sc-task').length === 3 && !!document.querySelector('.sc-task.done')`), 'schedule persisted after reload');
+  assert(await sorted(), 'manual order survived reload');
+  await click('.sc-task.doing .sc-edit');
+  await waitVisible('schedule-name');
+  await fill('schedule-name', '演示准备');
+  await shot('schedule-edit');
+  await evalJs(`(() => {
+    const select = document.querySelector('[data-testid="schedule-target"]');
+    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await save();
+  await pick(byId('schedule-version'), '0');
+  await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 1 && document.querySelector('.sc-edit').innerText.includes('演示准备')`), 'moved task');
+  await click('.sc-edit');
+  await waitVisible('schedule-delete');
+  await click(byId('schedule-delete'));
+  await waitFor(() => evalJs(`!document.querySelector('.sc-task') && !document.querySelector('.sc-drawer')`), 'deleted task');
+  assert(!(await getState()).calls.some(c => c.channel === 'terminal:start'), 'standalone schedule started a terminal');
+  await click(byId('schedule-open'));
+}
+
 async function testRequirementGroups() {
   await resetScenario([makeSession(1, '用户管理')]);
   await click('.add-folder');
@@ -3238,6 +3310,7 @@ const tests = [
   ['02-requirement-crud', testRequirementCrud],
   ['02-requirement-groups', testRequirementGroups],
   ['02-free-chat-continuity', testFreeChatContinuity],
+  ['23-schedule', testSchedule],
   ['03-discussion-progress-label', testDiscussionProgress],
   ['04-discussion-context', testDiscussionContext],
   ['05-discussion-blocked', testDiscussionBlocked],

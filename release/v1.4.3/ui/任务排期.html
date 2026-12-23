@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN" data-zcode-design><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MaiLuo · 任务排期评审稿</title>
+<style>
+:root{--paper:#fff;--linen:#f6f4ef;--ink:#302d29;--sub:#736d64;--line:#ebe8e2;--rust:#ac492d;--soft:#f8eee7;--radius:7px;--font:'Segoe UI','Microsoft YaHei UI','PingFang SC',sans-serif;--type:14px;--gap:24px;--motion:220ms;--left:322px;--row:52px}
+*{box-sizing:border-box}body{margin:0;display:flex;min-height:100vh;color:var(--ink);font:var(--type)/1.5 var(--font);font-variant-numeric:tabular-nums;background:var(--paper)}svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none}button,input,select{font:inherit;color:inherit}button,.inline,header,.rail,.line,.name,.tools,footer,.group,.brand,.legend{display:flex;align-items:center;gap:9px}button{cursor:pointer;background:none;border:none;border-radius:var(--radius);padding:7px 10px;transition:background var(--motion)}button:hover{background:var(--linen)}button:focus-visible{outline:2px solid var(--rust)}.push{margin-left:auto}aside{width:222px;background:var(--linen);padding:0 12px;display:flex;flex-direction:column;flex:none;border-right:1px solid var(--line)}.brand,header{height:58px;border-bottom:1px solid var(--line)}.brand{font-size:18px;font-weight:650;margin:0 -12px;padding:0 20px;border-color:#e5e1d9}.brand svg{width:25px;height:25px;color:var(--rust)}.brand .push svg{width:17px;color:var(--sub)}.rail{padding:10px 12px;margin-top:17px;font-weight:600;background:#eae5db;border-radius:8px}.rail svg{color:var(--rust)}.sidehead{margin:29px 9px 10px;color:var(--sub);font-size:13px;font-weight:600}.entry{padding:9px 11px;font-size:14px}.entry svg{color:var(--sub)}.entry.sub{margin-left:19px;padding:8px 14px;border-left:1px solid #ded9cf}.mark{width:7px;height:7px;background:var(--c);border-radius:50%;flex:none}.profile{margin-top:auto;padding:18px 5px;border-top:1px solid #e5e1d9;font-weight:600;font-size:13px}.avatar{background:#efe0d5;border-radius:50%;display:grid;place-items:center;color:#953f26;width:32px;height:32px}.muted,small{color:var(--sub);font-size:13px;font-weight:400}main{flex:auto;min-width:0;display:flex;flex-direction:column}header{padding:0 var(--gap);gap:14px;color:var(--sub);font-size:13px}header b{color:var(--ink)}header .push{display:flex;gap:21px}header .push svg{width:16px}.tools{padding:22px var(--gap);gap:12px;flex-wrap:wrap}.tools h1{font-size:21px;margin:0 11px 0 0;letter-spacing:-.5px}.box,select,input{border:1px solid #e0dcd4;background:var(--paper);border-radius:var(--radius);padding:7px 12px;font-size:13px}.tools .inline{gap:2px}.navbtn{padding:7px}.solid{background:var(--rust);color:white;padding:8px 16px;font-size:13px;font-weight:600}.solid:hover{background:#923d26}.tabs{display:flex;align-items:center;gap:23px;padding:0 var(--gap);border-bottom:1px solid var(--line);min-height:43px;flex-wrap:wrap}.tabs button{padding:8px 0 13px;color:var(--sub);border-radius:0;position:relative;font-size:13px}.tabs button:hover{color:var(--ink);background:none}.tabs button.active{font-weight:600;color:var(--rust)}.tabs button.active:after{content:'';position:absolute;bottom:-1px;inset-inline:0;height:2px;background:currentColor}.tabs .push{margin-bottom:6px}.tabs input{width:150px;padding:5px 9px}.count{font-size:12px;font-weight:500}.board{overflow:auto;flex:1}.sheet{position:relative;min-width:895px}.bar{z-index:1}.solid:disabled{opacity:.45;cursor:default}.task.selected{background:#fff6ee}.task.selected .name{box-shadow:inset 3px 0 var(--rust)}.line,.group{height:var(--row);gap:0;border-bottom:1px solid var(--line)}.calendar{height:70px;background:#fbfaf8}.name{width:var(--left);height:100%;border-right:1px solid #e3e0da;flex:none;gap:10px;padding:0 16px 0 var(--gap);font-size:13px}.calendar .name{font-weight:600;color:var(--sub)}.name .push{font-size:12px;white-space:nowrap}.task .name{border-radius:0;text-align:left}.id{font-size:12px;color:var(--sub);width:21px}.task .name b{font-weight:500;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.group{background:#f8f7f4;height:43px}.group button{font-weight:600;padding-left:var(--gap);font-size:14px}.group small{margin-left:4px;font-size:12px}.group .push{margin-right:22px;color:var(--sub);font-size:12px}.group .summary{display:flex;align-items:center;gap:10px;margin-left:auto;padding-right:22px}.days{display:flex;flex:1;height:100%;position:relative;min-width:0;overflow:hidden}.day{flex:1;min-width:0;border-right:1px solid #f1eee9;display:flex;align-items:center;justify-content:center;flex-direction:column;font-size:12px;color:var(--sub);gap:3px}.day b{font-size:14px;color:var(--ink);font-weight:500}.weekend{background:#f9f8f6}.calendar .weekend{background:#f5f3ef}.today{background:#fff9f5;color:var(--rust)}.today b{background:var(--rust);color:white;border-radius:50%;width:26px;height:26px;display:grid;place-items:center}.task .today:after{content:'';background:#d57856;width:1px;height:100%;position:absolute;opacity:.68}.task:hover{background:#fcfbf8}.bar{position:absolute;height:28px;top:11px;background:var(--bg);color:var(--fg);border-radius:5px;font-size:12px;justify-content:center;padding:0;gap:5px;font-weight:600;white-space:nowrap;box-shadow:inset 3px 0 var(--edge);overflow:hidden}.bar svg{width:14px;height:14px}.bar:hover{background:var(--bg);filter:brightness(.95)}.bar:before{content:'';height:3px;position:absolute;bottom:0;left:0;width:var(--progress);background:var(--edge)}.done{--fg:#356450;--edge:#699981;--bg:#dcece2}.doing{--fg:#335d86;--edge:#608cc0;--bg:#dce9f8}.late{--fg:#a13e2a;--edge:#cb684e;--bg:#f9e1d9}.todo{--fg:#625d73;--edge:#9891ad;--bg:#ebe9f2}.status{color:var(--fg);display:flex;align-items:center;gap:6px}.status:before{content:'';width:7px;height:7px;border-radius:50%;background:var(--edge)}.link{color:var(--sub);margin-left:2px}.link svg{width:14px;height:14px}footer{padding:16px var(--gap);font-size:12px;color:var(--sub);border-top:1px solid var(--line);gap:22px}.legend{gap:16px}footer .status{color:var(--sub)}.demo{color:var(--sub);font-size:12px}.drawer{position:fixed;z-index:10;right:0;top:0;height:100%;width:min(420px,100vw);background:white;box-shadow:-10px 0 40px #302d2915;border-left:1px solid var(--line);padding:0 26px 24px;display:flex;flex-direction:column;overflow:auto;animation:enter var(--motion) ease-out}.drawer[hidden]{display:none}@keyframes enter{from{transform:translateX(25px);opacity:.5}}.drawer h2{margin:22px 0 8px;font-size:21px}.drawer h3{margin:26px 0 13px;border-top:1px solid var(--line);padding-top:23px;font-size:14px}.drawer label{display:grid;gap:6px;font-size:13px;color:var(--sub);flex:1;min-width:0}.drawer input{width:100%;color:var(--ink);min-width:0;padding:9px}.drawer .box{margin-left:auto}.drawer .summary{margin-top:22px;padding:15px;background:var(--soft);border-radius:7px;font-size:13px;color:#854124;line-height:1.8}.drawer .foot{margin-top:auto;padding-top:22px;border-top:1px solid var(--line)}.drawer .row{padding:11px 0}.empty{padding:70px;text-align:center;color:var(--sub)}.compact{--row:44px}.compact .bar{top:7px}body.hide aside{display:none}@media(max-width:1150px){aside{width:190px}body{--left:286px;--gap:26px}.tools{gap:6px}.tabs{gap:14px}}@media(max-width:1000px){aside{display:none}body.hide aside{display:flex;position:fixed;inset:58px auto 0 0;z-index:4}.tools{padding-block:13px}.tabs{gap:12px}.tools .push{margin-left:0}footer{flex-wrap:wrap;gap:6px}header .push{display:none}}@media(max-width:680px){body{--gap:16px}.tools h1{width:100%}.tabs .push{margin-left:0}.tabs{gap:10px}.sheet{min-width:900px}.legend{gap:10px}header{gap:6px;font-size:12px}.demo{margin-left:auto}.tools{gap:4px}.box,select{padding-inline:7px}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+:root{--row:43px}.bar{top:7px}.group{height:36px}.tools{padding-block:16px}.release{background:#f1ede5;display:flex;align-items:center;gap:14px;padding:0 var(--gap);height:42px;font-size:13px}.release button{font-size:14px;padding:4px 0;font-weight:650}.release button:hover{color:var(--rust);background:none}.meter{width:94px;height:5px;border-radius:3px;background:#dcd6ca;overflow:hidden}.meter i{height:100%;background:#587d6d;display:block}.release .push{color:#665e53}.release-info{font-size:13px;color:var(--sub)}.release-info strong{color:var(--ink)}.drawer select{width:100%;color:var(--ink)}.summary{white-space:pre-line}.day.release-day{background:#f6f1e8}.day.release-day span{color:var(--rust);font-weight:600}.group button{padding-left:calc(var(--gap) + 6px)}.drawer h3{margin:20px 0 12px;padding-top:18px}.drawer .row{padding:7px 0}.drawer .summary{margin:14px 0}.drawer .foot{padding-bottom:4px}.board{flex:1 1 auto}@media(max-width:780px){.tools h1{font-size:18px}}body{height:100vh}main{overflow:auto}.board{min-height:350px}.calendar{position:sticky;top:0;z-index:3}.drawer{overflow:auto}
+.drawer .fields{display:grid;gap:20px;padding:25px 0}.drawer textarea{resize:vertical;min-height:100px;padding:12px;font:inherit;color:var(--ink);border:1px solid #e0dcd4;border-radius:var(--radius)}.drawer .fields input,.drawer .fields select,.drawer textarea{font-size:14px}.drawer .fields input:focus,.drawer textarea:focus,.drawer select:focus{outline:2px solid var(--rust);outline-offset:1px}.drawer .remove{color:var(--rust)}.drawer .summary:empty{display:none}.drawer .foot{margin-top:auto}.drawer .foot button{white-space:nowrap}.bar{top:10px}.task .id{width:30px}.task .name b{flex:1}.release button.add{padding:4px 8px;color:var(--rust);font-size:13px}.release .add:hover{background:#e9e3d9}.release .add svg{width:15px}.task.selected .name{background:#fff6ee}:root{--row:49px}.empty button{margin:16px auto}.drawer header{flex:none}.drawer .fields label{font-weight:500}.drawer .fields .inline{gap:16px}.drawer .fields .inline input{height:40px}.drawer .summary{margin:0}.drawer .summary[hidden]{display:none}
+
+.task .name{padding-left:var(--gap);gap:4px}.name .task-edit{min-width:0;flex:1;text-align:left;padding:6px 0}.task-edit .id{flex:none}.name .quick{flex:none;padding:6px;gap:5px;font-size:13px}.quick svg{width:14px;height:14px}.quick[aria-expanded=true],.quick:hover{background:var(--bg)}
+#choices{position:fixed;inset:auto;margin:0;padding:5px;width:148px;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 22px #3426171c}
+#choices button{width:100%;font-size:13px;padding:9px 11px}#choices button[aria-pressed=true]{background:var(--linen)}#choices svg{margin-left:auto;width:15px}
+#versionPicker{min-width:144px;justify-content:space-between;font-weight:600}#versionPicker:has(+ :popover-open){border-color:var(--rust)}#versions{position:fixed;inset:auto;margin:0;padding:5px;border:1px solid var(--line);color:var(--ink);background:var(--paper);border-radius:10px;width:220px;max-height:65vh;overflow:auto;box-shadow:0 6px 22px #3426171c}#versions button{width:100%;font-size:13px;padding:10px 12px}#versions button[aria-pressed=true]{background:var(--linen);font-weight:600}#versions small{margin-left:auto;font-size:12px}#versions svg{color:var(--rust);width:15px}#versions .new-version{color:var(--rust);border-top:1px solid var(--line);margin-top:4px;border-radius:0}#versions .version-name{overflow-wrap:anywhere}#currentVersion{max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.release button:first-child{max-width:28%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.summary{overflow-wrap:anywhere}
+</style>
+<aside><div class="brand"><svg viewBox="0 0 24 24"><path d="M3.5 17V8.1a2.1 2.1 0 0 1 3.8-1.25L12 13.7l4.7-6.85a2.1 2.1 0 0 1 3.8 1.25V17M3.5 17h4.2M16.3 17h3.2"/></svg>MaiLuo<span class="push" data-i="folder"></span></div><div class="rail"><span data-i="plan"></span>任务排期</div><div class="sidehead inline"><span data-i="down"></span>需求列表</div><div class="entry inline"><span data-i="folder"></span>系统管理</div><div class="entry sub inline"><i class="mark" style="--c:#6689b1"></i>部门管理</div><div class="entry sub inline"><i class="mark" style="--c:#b95b40"></i>角色权限</div><div class="entry inline"><span data-i="folder"></span>安全审计</div><div class="entry sub inline"><i class="mark" style="--c:#9690ad"></i>操作日志</div><div class="sidehead inline"><span data-i="down"></span>自由会话</div><div class="entry inline"><span data-i="chat"></span>联调问题排查</div><div class="profile inline"><span class="avatar">M</span><div>MaiLuo Studio<br><small>Pi 已连接</small></div><span class="push" data-i="sun"></span></div></aside>
+<main><header><button class="navbtn" aria-label="切换侧栏" onclick="document.body.classList.toggle('hide')" data-i="side"></button><b>任务排期</b><span class="push"><span data-i="code"></span><span data-i="minus"></span><span data-i="square"></span><span data-i="close"></span></span></header>
+<div class="tools"><h1 id="period"></h1><div class="inline"><button class="navbtn" aria-label="上一个周期" onclick="shift(-1)" data-i="left"></button><button class="navbtn" aria-label="下一个周期" onclick="shift(1)" data-i="right"></button></div><button class="box" onclick="offset=0;render()">今天</button><select aria-label="时间范围" onchange="spanDays=+this.value;offset=0;render()"><option value="14">双周</option><option value="7">单周</option></select><button class="box push" id="versionPicker" popovertarget="versions" aria-label="切换版本"><span id="currentVersion"></span><span data-i="down"></span></button><div id="versions" popover="auto" role="group" aria-label="版本选择"></div></div>
+<div class="tabs" id="tabs"></div><div class="board"><div class="sheet" id="sheet"></div></div><footer><div class="legend" id="legend"></div><span class="push demo">示例数据 · 2026 年 12 月 23 日</span></footer></main>
+<div id="choices" popover="auto" role="group" aria-label="修改任务状态"></div>
+<section class="drawer" id="drawer" role="dialog" aria-label="任务信息" hidden></section>
+<script>
+const paths={plus:'M12 5v14M5 12h14',plan:'M3 5h18M3 11h9m-4 6h13M5 3v4m5 2v4m7 2v4',folder:'M2 6q0-1 1-1h7l2 2h9q1 0 1 1v10q0 1-1 1H3q-1 0-1-1Z',down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',left:'m15 6-6 6 6 6',close:'M6 6l12 12M18 6 6 18',minus:'M5 12h14',square:'M5 5h14v14H5Z',code:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',chat:'M6 20l-4 2 1-5a10 10 0 1 1 3 3Z',side:'M3 4h18v16H3Zm6 0v16',calendar:'M3 5h18v16H3ZM3 10h18M8 3v5m8-5v5M8 15l3 3 5-5',sun:'M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',link:'M9 15l6-6M8 10l-3 3a4.2 4.2 0 0 0 6 6l3-3M10 8l3-3a4.2 4.2 0 0 1 6 6l-3 3',check:'m5 12 5 5 9-10',warn:'M12 3 2 21h20ZM12 10v4m0 3v.2'};
+const icon=k=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[k]}"/></svg>`;
+document.querySelectorAll('[data-i]').forEach(x=>{x.innerHTML=icon(x.dataset.i);x.style.display='flex'});
+const states={done:'已完成',doing:'进行中',late:'已延期',todo:'待开始'};
+const tasks=[
+ ['整理客户反馈',0,1,'done',100],['首页布局优化',1,3,'doing',65],['补充操作手册',0,1,'late',80],['统一图标风格',2,4,'doing',40],['整理演示素材',4,7,'todo',0],['核对文案',0,0,'done',100],['检查小屏适配',1,4,'doing',45],['发布前体验走查',3,7,'todo',0],['整理下期计划',8,9,'todo',0],['更新使用示例',3,4,'todo',0],['录制操作演示',7,10,'todo',0],['收集试用建议',11,11,'todo',0]
+].map(([name,start,end,status,progress],i)=>({i,name,start,end,status,progress,note:''}));
+let nextId=tasks.length;
+const safe=text=>text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const stamp=n=>new Date(Date.UTC(2026,11,21+n)),fmt=n=>`${stamp(n).getUTCMonth()+1}月${stamp(n).getUTCDate()}日`,iso=n=>stamp(n).toISOString().slice(0,10),id=x=>document.getElementById(x);
+const releases=[{name:'v1.4.3',due:7},{name:'v1.4.4',due:11},{name:'未分配',due:null}];
+for(const t of tasks)t.release=t.i<8?0:t.i<11?1:2;
+let version=-1;
+const inVersion=t=>version===-1||t.release===version;
+function chooseVersion(index){
+  version=index;filter='';query='';offset=0;
+  const chosen=tasks.filter(inVersion);
+  if(chosen.length&&!chosen.some(t=>t.end>=offset&&t.start<spanDays))offset=Math.floor(Math.min(...chosen.map(t=>t.start))/7)*7;
+  render();document.querySelector('.board').scrollTop=0;
+}
+function releaseHeader(index){
+  const r=releases[index],items=tasks.filter(t=>t.release===index),done=items.filter(t=>t.status==='done').length;
+  const risk=items.filter(t=>r.due!=null&&t.end>r.due).length;
+  return `<div class="release"><button title="${safe(r.name)}" onclick="chooseVersion(${index})">${safe(r.name)}${version<0?icon('right'):''}</button><span class="meter"><i style="width:${100*done/(items.length||1)}%"></i></span><span>已完成 ${done} / ${items.length}</span>${risk?`<span style="color:var(--rust)">${risk} 项超出交付日</span>`:''}<span class="push">${r.due==null?'待确定版本':`计划交付　${fmt(r.due)}`}</span><button class="add" onclick="openTask(null,${index})">${icon('plus')}新建任务</button></div>`
+}
+function renderVersions(){
+  id('currentVersion').textContent=version<0?'全部版本':releases[version].name;
+  const menu=id('versions');
+  const entries=[-1,...releases.map((_,i)=>i).sort((a,b)=>Number(releases[a].due==null)-Number(releases[b].due==null))];
+  menu.innerHTML=entries.map(i=>`<button aria-pressed="${i===version}" onclick="this.parentElement.hidePopover();chooseVersion(${i})"><span class="version-name">${i<0?'全部版本':safe(releases[i].name)}</span>${i===version?icon('check'):''}<small>${tasks.filter(t=>i<0||t.release===i).length} 项</small></button>`).join('')+`<button class="new-version" onclick="this.parentElement.hidePopover();newVersion()">${icon('plus')}新建版本</button>`;
+  menu.onbeforetoggle=e=>{
+    if(e.newState!=='open')return;
+    const r=id('versionPicker').getBoundingClientRect();
+    menu.style.left=Math.max(8,r.right-220)+'px';menu.style.top=r.bottom+6+'px';
+    menu.style.maxHeight=Math.max(100,innerHeight-r.bottom-20)+'px';
+  };
+}
+window.addEventListener('resize',()=>id('versions').hidePopover());
+function newVersion(){
+  const el=id('drawer');el.hidden=false;el.innerHTML=`<header style="padding:0"><b>新建版本</b><button class="push" aria-label="关闭" onclick="closeTask()">${icon('close')}</button></header><h3>版本信息</h3><label style="flex:none">版本号<input id="releaseName" placeholder="例如 春节版、2026-12 或 1.4.3"></label><label style="flex:none;margin-top:20px">计划交付日期<input type="date" id="due" value="2027-01-08"></label><p id="error" role="alert" style="color:var(--rust)"></p><div class="foot inline"><small>仅修改示例数据</small><button class="box" onclick="closeTask()">取消</button><button class="solid" id="create">创建版本</button></div>`;
+  id('releaseName').focus();id('create').onclick=()=>{
+    const value=id('releaseName').value.trim(),due=(id('due').valueAsNumber-stamp(0))/86400000;
+    if(!value||!Number.isFinite(due)){id('error').textContent='请填写版本号和交付日期';return}
+    if(releases.some(v=>v.name===value)){id('error').textContent='版本号已存在';return}
+    releases.push({name:value,due});closeTask();chooseVersion(releases.length-1);
+  }
+}
+let offset=0,spanDays=14,filter='',query='';
+const status=t=>`<button class="quick status ${t.status}" aria-label="${safe(t.name)}，${states[t.status]}，修改状态" aria-controls="choices" aria-expanded="false" onclick="pickStatus(this,${t.i})">${states[t.status]}${icon('down')}</button>`;
+const choices=id('choices');
+function pickStatus(button,i){
+  if(!id('drawer').hidden)return;
+  const t=tasks.find(x=>x.i===i);
+  choices.innerHTML=['todo','doing','late','done'].map(key=>`<button class="status ${key}" aria-pressed="${key===t.status}" value="${key}">${states[key]}${key===t.status?icon('check'):''}</button>`).join('');
+  choices.onbeforetoggle=e=>button.setAttribute('aria-expanded',String(e.newState==='open'));
+  choices.onclick=e=>{
+    const key=e.target.closest('button')?.value;
+    if(!key)return;
+    choices.hidePopover();
+    if(key!==t.status){
+      if(t.status==='doing'||t.status==='late')t.lastProgress=t.progress;
+      t.progress=key==='done'?100:key==='todo'?0:t.status==='done'?(t.lastProgress??0):t.progress;
+      t.status=key;render();
+    }
+    (id('task'+i)?.querySelector('.quick')||document.querySelector('.tabs .active')).focus({preventScroll:true});
+  };
+  const rect=button.getBoundingClientRect();choices.showPopover();
+  choices.style.left=Math.max(6,Math.min(innerWidth-choices.offsetWidth-8,rect.left))+'px';
+  choices.style.top=(rect.bottom+choices.offsetHeight+10>innerHeight?rect.top-choices.offsetHeight-4:rect.bottom+4)+'px';
+  choices.querySelector('[aria-pressed=true]').focus({preventScroll:true});
+}
+function hideChoices(){if(choices.matches(':popover-open'))choices.hidePopover()}
+window.addEventListener('resize',hideChoices);
+document.querySelector('.board').addEventListener('scroll',hideChoices);
+function shift(n){offset+=n*spanDays;render()}
+function days(header=false){return Array.from({length:spanDays},(_,i)=>{const n=i+offset,d=stamp(n);return `<div class="day ${n===2?'today':releases[version]?.due===n?'release-day':''} ${d.getUTCDay()%6===0?'weekend':''}">${header?`<span>${n===2?'今天':releases[version]?.due===n?'交付':'周'+'日一二三四五六'[d.getUTCDay()]}</span><b>${d.getUTCDate()===1?fmt(n):d.getUTCDate()}</b>`:''}</div>`}).join('')}
+function bar(t){const l=Math.max(t.start-offset,0),r=Math.min(spanDays,t.end-offset+1);return `<button id="bar${t.i}" class="bar ${t.status}" aria-label="编辑${safe(t.name)}" onclick="openTask(${t.i})" title="${safe(t.name)} · ${fmt(t.start)} 至 ${fmt(t.end)}" style="left:calc(${l*100/spanDays}% + 4px);width:calc(${(r-l)*100/spanDays}% - 8px);--progress:${t.status==='doing'?t.progress:0}%">${t.status==='done'?icon('check'):t.status==='doing'?t.progress+'%':t.status==='late'?icon('warn')+(t.end<2?' 延期 '+(2-t.end)+' 天':' 已延期'):(t.end-t.start+1)+' 天'}</button>`}
+function render(){renderVersions();id('period').textContent=fmt(offset)+' – '+fmt(offset+spanDays-1);const all=tasks.filter(t=>inVersion(t)&&t.end>=offset&&t.start<offset+spanDays);id('tabs').innerHTML=Object.entries({'':'全部任务',...states}).map(([key,label])=>`<button class="${filter===key?'active':''}" onclick="filter='${key}';render()">${label}<span class="count">${all.filter(t=>!key||t.status===key).length}</span></button>`).join('')+'<div class="push inline"><input type="search" id="query" aria-label="搜索任务" placeholder="搜索任务" oninput="query=this.value;renderRows()"></div>';id('query').value=query;renderRows()}
+let visibleRows=[];function renderRows(){const rows=visibleRows=tasks.filter(t=>inVersion(t)&&(!filter||filter===t.status)&&t.end>=offset&&t.start<offset+spanDays&&t.name.includes(query));let html=`<div class="line calendar"><div class="name">任务名称<span class="push">状态</span></div><div class="days">${days(true)}</div></div>`;releases.forEach((r,index)=>{
+if(version!==index && (version!==-1||!rows.some(t=>t.release===index)))return;
+html+=releaseHeader(index);
+for(const t of rows.filter(t=>t.release===index))html+=`<div class="line task" id="task${t.i}"><div class="name"><button class="task-edit" onclick="openTask(${t.i})"><span class="id">T${t.i+1}</span><b title="${safe(t.name)}">${safe(t.name)}</b></button>${status(t)}</div><div class="days">${days()}${bar(t)}</div></div>`;
+});
+id('sheet').innerHTML=html+(rows.length?'':'<div class="empty">当前范围内没有任务'+(version<0?'<button class="box" onclick="openTask()">＋ 新建任务</button>':'')+'</div>');
+}
+id('legend').innerHTML=Object.entries(states).map(([k,v])=>`<span class="status ${k}">${v}</span>`).join('');chooseVersion(0);
+function openTask(i=null,release=version<0?2:version){
+  closeTask();
+  const existing=tasks.find(t=>t.i===i);
+  const day=offset<=2&&offset+spanDays>2?2:offset;
+  const t=existing||{name:'',release,start:day,end:day,status:'todo',progress:0,note:''};
+  if(existing)id('task'+i)?.classList.add('selected');
+  const panel=id('drawer');
+  panel.hidden=false;
+  panel.innerHTML=`<header style="padding:0"><b>${existing?'编辑任务':'新建任务'}</b><button class="push" aria-label="关闭" onclick="closeTask()">${icon('close')}</button></header>
+    <div class="fields">
+    <label>任务名称<input id="taskName" placeholder="输入任务名称" maxlength="80"></label>
+    <label>所属版本<select id="targetVersion">${releases.map((r,n)=>`<option value="${n}" ${n===t.release?'selected':''}>${safe(r.name)}${r.due==null?'':`　·　${fmt(r.due)} 交付`}</option>`).join('')}</select></label>
+    <div class="inline"><label>开始日期<input type="date" id="start" value="${iso(t.start)}"></label><label>结束日期<input type="date" id="end" value="${iso(t.end)}"></label></div>
+    <div class="inline"><label>任务状态<select id="state">${Object.entries(states).map(([k,label])=>`<option value="${k}" ${k===t.status?'selected':''}>${label}</option>`).join('')}</select></label><label>完成进度（%）<input type="number" min="0" max="100" id="percent" value="${t.progress}"></label></div>
+    <label>备注<textarea id="note" placeholder="补充任务内容或注意事项（选填）"></textarea></label>
+    <div class="summary" role="status" id="impact"></div></div>
+    <div class="foot inline">${existing?'<button class="remove" id="remove">删除任务</button>':'<small>仅修改示例数据</small>'}<button class="box" onclick="closeTask()">取消</button><button class="solid" id="save">${existing?'保存修改':'创建任务'}</button></div>`;
+  id('taskName').value=t.name;id('note').value=t.note;
+  const getDate=k=>(id(k).valueAsNumber-stamp(0))/86400000;
+  function update(){
+    const a=getDate('start'),b=getDate('end'),r=releases[+id('targetVersion').value];
+    id('impact').textContent=!Number.isFinite(a+b)||a>b?'请选择有效的日期范围。':r.due!=null&&b>r.due?`结束日期超出 ${r.name} 交付日 ${b-r.due} 天。仍可按所选日期保存。`:'';
+  }
+  id('start').oninput=id('end').oninput=id('targetVersion').onchange=update;
+  id('state').onchange=()=>{const v=id('state').value;if(v==='done')id('percent').value=100;else if(v==='todo')id('percent').value=0;};
+  if(existing)id('remove').onclick=()=>{
+    if(!confirm(`删除任务「${t.name}」？`))return;
+    tasks.splice(tasks.indexOf(t),1);closeTask();render();
+  };
+  id('save').onclick=()=>{
+    const name=id('taskName').value.trim(),start=getDate('start'),end=getDate('end'),progress=id('percent').valueAsNumber,status=id('state').value;
+    if(!name){id('impact').textContent='请输入任务名称。';id('taskName').focus();return}
+    if(!Number.isFinite(start+end)||end<start){update();return}
+    if(!Number.isInteger(progress)||progress<0||progress>100){id('impact').textContent='进度须为 0 到 100 的整数。';return}
+    if((status==='done')!==(progress===100)||status==='todo'&&progress!==0){id('impact').textContent='请核对状态和进度。待开始为 0%，已完成为 100%。';return}
+    Object.assign(t,{name,start,end,progress,status,release:+id('targetVersion').value,note:id('note').value});
+    if(!existing){t.i=nextId++;tasks.push(t)}
+    closeTask();if(version!==-1)version=t.release;
+    filter='';query='';if(end<offset||start>=offset+spanDays)offset=Math.floor(start/7)*7;
+    render();id('task'+t.i)?.scrollIntoView({block:'center'});
+  };
+  update();if(!existing)id('taskName').focus();
+}
+
+function closeTask(){document.querySelector('.task.selected')?.classList.remove('selected');id('drawer').hidden=true}document.onkeydown=e=>{if(e.key==='Escape')closeTask()};
+</script></html>
