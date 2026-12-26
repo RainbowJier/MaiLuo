@@ -1,7 +1,7 @@
 <template>
   <div class="app-shell">
     <Sidebar />
-    <SchedulePanel v-if="S.scheduleOpen" />
+    <SchedulePanel v-if="S.scheduleOpen" :key="S.config.root" :root="S.config.root" />
     <div v-show="!S.scheduleOpen" class="main-stack" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
          :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 0) + 'px' }">
       <DetailPanel />

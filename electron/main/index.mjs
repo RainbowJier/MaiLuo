@@ -495,6 +495,7 @@ if (gotSingleInstanceLock) {
   }
   handleTrusted('terminal:openExternal', async (_event, payload) => openExternalTerminal(payload || {}));
 
+  const schedule = createScheduleStore(async () => (await readJson('config.json', {})).root);
   let workspaceClosing = false;
   app.on('will-quit', (event) => {
     if (workspaceClosing) return;
@@ -521,7 +522,7 @@ if (gotSingleInstanceLock) {
       if (disposeTimer) clearTimeout(disposeTimer);
     });
     // 所有窗口关闭并完成 beforeunload 同步入队写入后，等待在途原子落盘与桥接释放完成再退出
-    Promise.allSettled([flushWrites(2000), disposeWithTimeout]).finally(() => app.quit());
+    Promise.allSettled([flushWrites(2000), schedule.flush(), disposeWithTimeout]).finally(() => app.quit());
   });
 
   /* ---------------- IPC ---------------- */
@@ -576,7 +577,6 @@ if (gotSingleInstanceLock) {
     event.returnValue = true;
   });
 
-  const schedule = createScheduleStore({ readJson, writeJson });
   handleTrusted('schedule:request', (_event, action) => schedule(action));
 
   handleTrusted('layouts:load', async () => readJson('layouts.json', {}));

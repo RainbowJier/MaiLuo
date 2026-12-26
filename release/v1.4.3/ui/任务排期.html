@@ -12,15 +12,19 @@
 #choices button{width:100%;font-size:13px;padding:9px 11px}#choices button[aria-pressed=true]{background:var(--linen)}#choices svg{margin-left:auto;width:15px}
 #versionPicker{min-width:144px;justify-content:space-between;font-weight:600}#versionPicker:has(+ :popover-open){border-color:var(--rust)}#versions{position:fixed;inset:auto;margin:0;padding:5px;border:1px solid var(--line);color:var(--ink);background:var(--paper);border-radius:10px;width:220px;max-height:65vh;overflow:auto;box-shadow:0 6px 22px #3426171c}#versions button{width:100%;font-size:13px;padding:10px 12px}#versions button[aria-pressed=true]{background:var(--linen);font-weight:600}#versions small{margin-left:auto;font-size:12px}#versions svg{color:var(--rust);width:15px}#versions .new-version{color:var(--rust);border-top:1px solid var(--line);margin-top:4px;border-radius:0}#versions .version-name{overflow-wrap:anywhere}#currentVersion{max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .release button:first-child{max-width:28%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.summary{overflow-wrap:anywhere}
+
+:root{--left:368px}.task .name{padding-left:6px;padding-right:12px}.calendar .name{padding-left:34px}.pct-head{width:65px;text-align:right;padding-right:6px}.pct{justify-content:flex-end;padding:6px 5px;min-width:51px;color:#534e47;font-size:13px;font-variant-numeric:tabular-nums}.pct:hover,.pct:focus{background:var(--soft);color:var(--rust)}.grip,.release .manage{padding:4px;color:var(--sub);touch-action:none}.manage svg,.grip svg{stroke-width:3}.grip{cursor:grab}.release .manage:hover{background:#e4ddd1}.release .manage{padding:6px}.task.moving{background:#fff6ee}.moving .bar{z-index:2;outline:1px solid var(--edge);box-shadow:0 3px 9px #45352a1c}.bar{touch-action:none;cursor:grab;user-select:none}.bar i{position:absolute;inset:0 auto 0 0;width:10px;cursor:ew-resize;display:grid;place-items:center}.bar i:last-child{left:auto;right:0}.bar i:before{content:'';width:2px;height:13px;border-radius:1px;background:var(--fg);opacity:0}.bar:hover i:before,.moving .bar i:before{opacity:.68}.bar:hover,.moving .bar{box-shadow:inset 0 0 0 1px var(--edge)}.before{box-shadow:inset 0 2px var(--rust)}.after{box-shadow:inset 0 -2px var(--rust)}#tip{position:fixed;z-index:6;background:var(--ink);color:white;padding:9px 14px;border-radius:7px;font-size:13px;pointer-events:none}#progressMenu{inset:auto;margin:0;width:275px;padding:16px;border-radius:12px;border:1px solid var(--line);color:var(--ink);box-shadow:0 8px 28px #362c221f}#pct{margin-left:auto;width:72px}#slider{width:100%;padding:0;accent-color:var(--rust);margin:18px 0 4px}.presets{justify-content:space-between;gap:1px;margin-bottom:14px}.presets button{padding:6px;font-size:12px;color:var(--sub)}.drawer div>p.muted{margin:8px 0 20px}#versions .version-name{text-align:left}.drawer .remove{margin-left:0}.drawer .foot .remove+.box{margin-left:auto}.board{min-width:0}.drawer .fields{padding-block:21px}.task-edit .id{width:23px}@media(max-width:1150px){body{--left:325px}.sheet{min-width:990px}}@media(max-width:680px){body{--left:292px}.name .task-edit{gap:3px}.name .quick{padding:4px}}
+#archive{margin-left:0}.drawer #impact:not(:empty){margin:12px 0}.drawer #impact:empty{display:none}.bar i{z-index:1}.bar svg{pointer-events:none}.bar{touch-action:none}.moving .bar{cursor:grabbing}.bar i:hover{cursor:ew-resize}.bar:focus-visible{outline-offset:-2px}
 </style>
 <aside><div class="brand"><svg viewBox="0 0 24 24"><path d="M3.5 17V8.1a2.1 2.1 0 0 1 3.8-1.25L12 13.7l4.7-6.85a2.1 2.1 0 0 1 3.8 1.25V17M3.5 17h4.2M16.3 17h3.2"/></svg>MaiLuo<span class="push" data-i="folder"></span></div><div class="rail"><span data-i="plan"></span>任务排期</div><div class="sidehead inline"><span data-i="down"></span>需求列表</div><div class="entry inline"><span data-i="folder"></span>系统管理</div><div class="entry sub inline"><i class="mark" style="--c:#6689b1"></i>部门管理</div><div class="entry sub inline"><i class="mark" style="--c:#b95b40"></i>角色权限</div><div class="entry inline"><span data-i="folder"></span>安全审计</div><div class="entry sub inline"><i class="mark" style="--c:#9690ad"></i>操作日志</div><div class="sidehead inline"><span data-i="down"></span>自由会话</div><div class="entry inline"><span data-i="chat"></span>联调问题排查</div><div class="profile inline"><span class="avatar">M</span><div>MaiLuo Studio<br><small>Pi 已连接</small></div><span class="push" data-i="sun"></span></div></aside>
 <main><header><button class="navbtn" aria-label="切换侧栏" onclick="document.body.classList.toggle('hide')" data-i="side"></button><b>任务排期</b><span class="push"><span data-i="code"></span><span data-i="minus"></span><span data-i="square"></span><span data-i="close"></span></span></header>
 <div class="tools"><h1 id="period"></h1><div class="inline"><button class="navbtn" aria-label="上一个周期" onclick="shift(-1)" data-i="left"></button><button class="navbtn" aria-label="下一个周期" onclick="shift(1)" data-i="right"></button></div><button class="box" onclick="offset=0;render()">今天</button><select aria-label="时间范围" onchange="spanDays=+this.value;offset=0;render()"><option value="14">双周</option><option value="7">单周</option></select><button class="box push" id="versionPicker" popovertarget="versions" aria-label="切换版本"><span id="currentVersion"></span><span data-i="down"></span></button><div id="versions" popover="auto" role="group" aria-label="版本选择"></div></div>
 <div class="tabs" id="tabs"></div><div class="board"><div class="sheet" id="sheet"></div></div><footer><div class="legend" id="legend"></div><span class="push demo">示例数据 · 2026 年 12 月 23 日</span></footer></main>
 <div id="choices" popover="auto" role="group" aria-label="修改任务状态"></div>
+<form id="progressMenu" popover="auto" aria-label="修改进度"></form><div id="tip" hidden></div>
 <section class="drawer" id="drawer" role="dialog" aria-label="任务信息" hidden></section>
 <script>
-const paths={plus:'M12 5v14M5 12h14',plan:'M3 5h18M3 11h9m-4 6h13M5 3v4m5 2v4m7 2v4',folder:'M2 6q0-1 1-1h7l2 2h9q1 0 1 1v10q0 1-1 1H3q-1 0-1-1Z',down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',left:'m15 6-6 6 6 6',close:'M6 6l12 12M18 6 6 18',minus:'M5 12h14',square:'M5 5h14v14H5Z',code:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',chat:'M6 20l-4 2 1-5a10 10 0 1 1 3 3Z',side:'M3 4h18v16H3Zm6 0v16',calendar:'M3 5h18v16H3ZM3 10h18M8 3v5m8-5v5M8 15l3 3 5-5',sun:'M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',link:'M9 15l6-6M8 10l-3 3a4.2 4.2 0 0 0 6 6l3-3M10 8l3-3a4.2 4.2 0 0 1 6 6l-3 3',check:'m5 12 5 5 9-10',warn:'M12 3 2 21h20ZM12 10v4m0 3v.2'};
+const paths={more:'M5 12h.1M12 12h.1M19 12h.1',grip:'M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1',plus:'M12 5v14M5 12h14',plan:'M3 5h18M3 11h9m-4 6h13M5 3v4m5 2v4m7 2v4',folder:'M2 6q0-1 1-1h7l2 2h9q1 0 1 1v10q0 1-1 1H3q-1 0-1-1Z',down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',left:'m15 6-6 6 6 6',close:'M6 6l12 12M18 6 6 18',minus:'M5 12h14',square:'M5 5h14v14H5Z',code:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',chat:'M6 20l-4 2 1-5a10 10 0 1 1 3 3Z',side:'M3 4h18v16H3Zm6 0v16',calendar:'M3 5h18v16H3ZM3 10h18M8 3v5m8-5v5M8 15l3 3 5-5',sun:'M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',link:'M9 15l6-6M8 10l-3 3a4.2 4.2 0 0 0 6 6l3-3M10 8l3-3a4.2 4.2 0 0 1 6 6l-3 3',check:'m5 12 5 5 9-10',warn:'M12 3 2 21h20ZM12 10v4m0 3v.2'};
 const icon=k=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[k]}"/></svg>`;
 document.querySelectorAll('[data-i]').forEach(x=>{x.innerHTML=icon(x.dataset.i);x.style.display='flex'});
 const states={done:'已完成',doing:'进行中',late:'已延期',todo:'待开始'};
@@ -33,7 +37,7 @@ const stamp=n=>new Date(Date.UTC(2026,11,21+n)),fmt=n=>`${stamp(n).getUTCMonth()
 const releases=[{name:'v1.4.3',due:7},{name:'v1.4.4',due:11},{name:'未分配',due:null}];
 for(const t of tasks)t.release=t.i<8?0:t.i<11?1:2;
 let version=-1;
-const inVersion=t=>version===-1||t.release===version;
+const inVersion=t=>version===-1?!releases[t.release].archived:t.release===version;
 function chooseVersion(index){
   version=index;filter='';query='';offset=0;
   const chosen=tasks.filter(inVersion);
@@ -43,13 +47,13 @@ function chooseVersion(index){
 function releaseHeader(index){
   const r=releases[index],items=tasks.filter(t=>t.release===index),done=items.filter(t=>t.status==='done').length;
   const risk=items.filter(t=>r.due!=null&&t.end>r.due).length;
-  return `<div class="release"><button title="${safe(r.name)}" onclick="chooseVersion(${index})">${safe(r.name)}${version<0?icon('right'):''}</button><span class="meter"><i style="width:${100*done/(items.length||1)}%"></i></span><span>已完成 ${done} / ${items.length}</span>${risk?`<span style="color:var(--rust)">${risk} 项超出交付日</span>`:''}<span class="push">${r.due==null?'待确定版本':`计划交付　${fmt(r.due)}`}</span><button class="add" onclick="openTask(null,${index})">${icon('plus')}新建任务</button></div>`
+  return `<div class="release"><button title="${safe(r.name)}" onclick="chooseVersion(${index})">${safe(r.name)}${version<0?icon('right'):''}</button><span class="meter"><i style="width:${100*done/(items.length||1)}%"></i></span><span>已完成 ${done} / ${items.length}</span>${risk?`<span style="color:var(--rust)">${risk} 项超出交付日</span>`:''}<span class="push">${r.due==null?'待确定版本':`计划交付　${fmt(r.due)}`}</span>${r.archived?'<span>已归档</span>':`<button class="add" onclick="openTask(null,${index})">${icon('plus')}新建任务</button>`}${r.due===null?'':`<button class="manage" title="管理版本" aria-label="管理版本" onclick="manage(${index})">${icon('more')}</button>`}</div>`
 }
 function renderVersions(){
   id('currentVersion').textContent=version<0?'全部版本':releases[version].name;
   const menu=id('versions');
-  const entries=[-1,...releases.map((_,i)=>i).sort((a,b)=>Number(releases[a].due==null)-Number(releases[b].due==null))];
-  menu.innerHTML=entries.map(i=>`<button aria-pressed="${i===version}" onclick="this.parentElement.hidePopover();chooseVersion(${i})"><span class="version-name">${i<0?'全部版本':safe(releases[i].name)}</span>${i===version?icon('check'):''}<small>${tasks.filter(t=>i<0||t.release===i).length} 项</small></button>`).join('')+`<button class="new-version" onclick="this.parentElement.hidePopover();newVersion()">${icon('plus')}新建版本</button>`;
+  const entries=[-1,...releases.map((_,i)=>i).filter(i=>!releases[i].deleted).sort((a,b)=>(releases[a].archived?2:Number(releases[a].due==null))-(releases[b].archived?2:Number(releases[b].due==null)))];
+  menu.innerHTML=entries.map(i=>`<button aria-pressed="${i===version}" onclick="this.parentElement.hidePopover();chooseVersion(${i})"><span class="version-name">${i<0?'全部版本':(releases[i].archived?'已归档 · ':'')+safe(releases[i].name)}</span>${i===version?icon('check'):''}<small>${tasks.filter(t=>i<0?!releases[t.release].archived:t.release===i).length} 项</small></button>`).join('')+`<button class="new-version" onclick="this.parentElement.hidePopover();newVersion()">${icon('plus')}新建版本</button>`;
   menu.onbeforetoggle=e=>{
     if(e.newState!=='open')return;
     const r=id('versionPicker').getBoundingClientRect();
@@ -63,7 +67,7 @@ function newVersion(){
   id('releaseName').focus();id('create').onclick=()=>{
     const value=id('releaseName').value.trim(),due=(id('due').valueAsNumber-stamp(0))/86400000;
     if(!value||!Number.isFinite(due)){id('error').textContent='请填写版本号和交付日期';return}
-    if(releases.some(v=>v.name===value)){id('error').textContent='版本号已存在';return}
+    if(releases.some(v=>!v.deleted&&v.name===value)){id('error').textContent='版本号已存在';return}
     releases.push({name:value,due});closeTask();chooseVersion(releases.length-1);
   }
 }
@@ -96,12 +100,94 @@ window.addEventListener('resize',hideChoices);
 document.querySelector('.board').addEventListener('scroll',hideChoices);
 function shift(n){offset+=n*spanDays;render()}
 function days(header=false){return Array.from({length:spanDays},(_,i)=>{const n=i+offset,d=stamp(n);return `<div class="day ${n===2?'today':releases[version]?.due===n?'release-day':''} ${d.getUTCDay()%6===0?'weekend':''}">${header?`<span>${n===2?'今天':releases[version]?.due===n?'交付':'周'+'日一二三四五六'[d.getUTCDay()]}</span><b>${d.getUTCDate()===1?fmt(n):d.getUTCDate()}</b>`:''}</div>`}).join('')}
-function bar(t){const l=Math.max(t.start-offset,0),r=Math.min(spanDays,t.end-offset+1);return `<button id="bar${t.i}" class="bar ${t.status}" aria-label="编辑${safe(t.name)}" onclick="openTask(${t.i})" title="${safe(t.name)} · ${fmt(t.start)} 至 ${fmt(t.end)}" style="left:calc(${l*100/spanDays}% + 4px);width:calc(${(r-l)*100/spanDays}% - 8px);--progress:${t.status==='doing'?t.progress:0}%">${t.status==='done'?icon('check'):t.status==='doing'?t.progress+'%':t.status==='late'?icon('warn')+(t.end<2?' 延期 '+(2-t.end)+' 天':' 已延期'):(t.end-t.start+1)+' 天'}</button>`}
+function progressPicker(button,i){
+  const t=tasks.find(x=>x.i===i),p=id('progressMenu');
+  p.innerHTML=`<div class="inline"><b>完成进度</b><input type="number" min="0" max="100" value="${t.progress}" aria-label="进度百分比" id="pct">%</div>
+    <input id="slider" type="range" min="0" max="100" value="${t.progress}" aria-label="调整进度">
+    <div class="inline presets">${[0,25,50,75,100].map(n=>`<button type="button" onclick="changePct(${n})">${n}%</button>`).join('')}</div>
+    <div class="inline"><small id="result"></small><button class="solid push">保存</button></div>`;
+  const state=n=>n===100?'done':n===0?'todo':t.status==='late'?'late':'doing';
+  window.changePct=n=>{id('slider').value=n;id('pct').value=n;id('result').textContent='状态 · '+states[state(Number(n))]};
+  id('slider').oninput=e=>changePct(e.target.value);
+  id('pct').oninput=e=>{if(e.target.value!==''&&e.target.validity.valid)changePct(e.target.value)};
+  id('pct').required=true;
+  p.onsubmit=e=>{e.preventDefault();const n=id('pct').valueAsNumber;if(n!==t.progress){if(n===100)t.lastProgress=t.progress;t.status=state(n);t.progress=n}p.hidePopover();render()};
+  changePct(t.progress);id('result').textContent='状态 · '+states[t.status];
+  const r=button.getBoundingClientRect();p.showPopover();p.style.left=Math.min(innerWidth-p.offsetWidth-10,Math.max(8,r.left-14))+'px';p.style.top=(r.bottom+p.offsetHeight+10<innerHeight?r.bottom+6:r.top-p.offsetHeight-6)+'px';
+}
+function bar(t){
+  const text=t.status==='late'?'延期':`${t.end-t.start+1} 天`;
+  return `<button id="bar${t.i}" class="bar ${t.status}" aria-label="${safe(t.name)}，点击编辑或拖动改期" onpointerdown="begin(event,${t.i})" onclick="if(!skipClick||!event.detail)openTask(${t.i})" style="${position(t)};--progress:${t.progress}%"><i data-edge="start"></i>${t.status==='done'?icon('check'):text}<i data-edge="end"></i></button>`;
+}
+function position(t){
+  const left=Math.max(t.start-offset,0),right=Math.min(spanDays,t.end-offset+1);
+  return `left:calc(${left*100/spanDays}% + 4px);width:calc(${(right-left)*100/spanDays}% - 8px)`;
+}
+let skipClick=false;
+function begin(e,i,sort=false){
+  if(e.button!==0||!e.isPrimary)return;
+  skipClick=false;
+  const t=tasks.find(x=>x.i===i),row=id('task'+i),bar=id('bar'+i),edge=e.target.dataset.edge;
+  const cell=bar.parentElement.clientWidth/spanDays,tip=id('tip'),handle=e.currentTarget;
+  let moving=false,preview={...t},target,after;
+  handle.setPointerCapture(e.pointerId);
+  function move(a){
+    if(!moving&&Math.hypot(a.clientX-e.clientX,a.clientY-e.clientY)<4)return;
+    moving=true;skipClick=true;row.classList.add('moving');
+    if(sort){
+      document.querySelectorAll('.before,.after').forEach(el=>el.classList.remove('before','after'));
+      const hit=document.elementFromPoint(a.clientX,a.clientY)?.closest('.task');
+      target=hit&&hit!==row&&tasks.find(x=>x.release===t.release&&'task'+x.i===hit.id);
+      if(target){after=a.clientY>hit.getBoundingClientRect().top+hit.clientHeight/2;hit.classList.add(after?'after':'before')}
+      return;
+    }
+    const n=Math.round((a.clientX-e.clientX)/cell);
+    if(edge==='start')preview.start=Math.min(t.end,t.start+n);
+    else if(edge==='end')preview.end=Math.max(t.start,t.end+n);
+    else{const delta=Math.max(offset-t.end,Math.min(n,offset+spanDays-1-t.start));preview.start=t.start+delta;preview.end=t.end+delta}
+    bar.style.cssText=position(preview)+`;--progress:${t.progress}%`;
+    const due=releases[t.release].due;
+    tip.textContent=`${edge==='start'?'调整开始日':edge==='end'?'调整结束日':'移动排期'}　${fmt(preview.start)} – ${fmt(preview.end)}　·　${preview.end-preview.start+1} 天${due!==null&&preview.end>due?'　超出交付日 '+(preview.end-due)+' 天':''}`;
+    tip.hidden=false;const r=bar.getBoundingClientRect();tip.style.left=Math.max(8,Math.min(innerWidth-tip.offsetWidth-10,r.left+(r.width-tip.offsetWidth)/2))+'px';tip.style.top=r.top-47+'px';
+  }
+  function finish(commit){
+    window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',drop);window.removeEventListener('pointercancel',cancel);window.removeEventListener('keydown',escape);window.removeEventListener('blur',cancel);
+    if(handle.hasPointerCapture(e.pointerId))handle.releasePointerCapture(e.pointerId);
+    if(!moving)return;
+    if(commit&&sort&&target){tasks.splice(tasks.indexOf(t),1);tasks.splice(tasks.indexOf(target)+Number(after),0,t)}
+    if(commit&&!sort)Object.assign(t,preview);
+    tip.hidden=true;renderRows();
+  }
+  function cancel(){skipClick=true;finish(false)}function drop(event){move(event);finish(true)}function escape(a){if(a.key==='Escape')cancel()}
+  window.addEventListener('pointermove',move);window.addEventListener('pointerup',drop);window.addEventListener('pointercancel',cancel);window.addEventListener('keydown',escape);window.addEventListener('blur',cancel);
+}
+function manage(index){
+  const r=releases[index],el=id('drawer'),items=tasks.filter(t=>t.release===index);
+  el.hidden=false;
+  el.innerHTML=`<header style="padding:0"><b>管理版本</b><button class="push" aria-label="关闭" onclick="closeTask()">${icon('close')}</button></header>
+    <div class="fields"><label>版本名称<input id="releaseName" value="${safe(r.name)}"></label><label>计划交付日期<input type="date" id="due" value="${iso(r.due)}"></label></div>
+    <div class="inline muted">共 ${items.length} 项任务 <span class="push">已完成 ${items.filter(t=>t.status==='done').length} 项</span></div><div class="summary" id="impact" role="status"></div>
+    <h3>版本操作</h3><div><button class="box" id="archive">${r.archived?'恢复版本':'归档版本'}</button><p class="muted">${r.archived?'恢复后重新显示在全部版本中。':'归档后从看板隐藏，可在版本下拉框中恢复。'}</p></div>
+    <div><button class="box remove" id="deleteVersion">删除版本</button><p class="muted">保留全部任务和日期，移至「未分配」。</p></div>
+    <div class="foot inline"><button class="box" onclick="closeTask()">取消</button><button class="solid" id="updateVersion">保存修改</button></div>`;
+  const date=()=>(id('due').valueAsNumber-stamp(0))/86400000;
+  id('due').oninput=()=>{const risk=items.filter(t=>t.end>date());id('impact').textContent=risk.length?`${risk.length} 项任务超出新的交付日，任务日期保持不变。`:''};
+  id('updateVersion').onclick=()=>{
+    const name=id('releaseName').value.trim();
+    if(!name||!Number.isFinite(date())||releases.some(v=>v!==r&&!v.deleted&&v.name===name)){id('impact').textContent='请填写不重复的版本名称及有效的交付日期。';return}
+    r.name=name;r.due=date();closeTask();render();
+  };
+  id('archive').onclick=()=>{r.archived=!r.archived;closeTask();chooseVersion(r.archived?-1:index)};
+  id('deleteVersion').onclick=()=>{
+    if(!confirm(`删除「${r.name}」？${items.length} 项任务将移至未分配，保留日期和进度。`))return;
+    items.forEach(t=>t.release=2);r.deleted=true;closeTask();chooseVersion(2);
+  };
+}
 function render(){renderVersions();id('period').textContent=fmt(offset)+' – '+fmt(offset+spanDays-1);const all=tasks.filter(t=>inVersion(t)&&t.end>=offset&&t.start<offset+spanDays);id('tabs').innerHTML=Object.entries({'':'全部任务',...states}).map(([key,label])=>`<button class="${filter===key?'active':''}" onclick="filter='${key}';render()">${label}<span class="count">${all.filter(t=>!key||t.status===key).length}</span></button>`).join('')+'<div class="push inline"><input type="search" id="query" aria-label="搜索任务" placeholder="搜索任务" oninput="query=this.value;renderRows()"></div>';id('query').value=query;renderRows()}
-let visibleRows=[];function renderRows(){const rows=visibleRows=tasks.filter(t=>inVersion(t)&&(!filter||filter===t.status)&&t.end>=offset&&t.start<offset+spanDays&&t.name.includes(query));let html=`<div class="line calendar"><div class="name">任务名称<span class="push">状态</span></div><div class="days">${days(true)}</div></div>`;releases.forEach((r,index)=>{
-if(version!==index && (version!==-1||!rows.some(t=>t.release===index)))return;
+let visibleRows=[];function renderRows(){const rows=visibleRows=tasks.filter(t=>inVersion(t)&&(!filter||filter===t.status)&&t.end>=offset&&t.start<offset+spanDays&&t.name.includes(query));let html=`<div class="line calendar"><div class="name">任务名称<span class="push">状态</span><span class="pct-head">进度</span></div><div class="days">${days(true)}</div></div>`;releases.forEach((r,index)=>{
+if(r.deleted||version!==index&&(version!==-1||r.archived||!rows.some(t=>t.release===index)&&tasks.some(t=>t.release===index)))return;
 html+=releaseHeader(index);
-for(const t of rows.filter(t=>t.release===index))html+=`<div class="line task" id="task${t.i}"><div class="name"><button class="task-edit" onclick="openTask(${t.i})"><span class="id">T${t.i+1}</span><b title="${safe(t.name)}">${safe(t.name)}</b></button>${status(t)}</div><div class="days">${days()}${bar(t)}</div></div>`;
+for(const t of rows.filter(t=>t.release===index))html+=`<div class="line task" id="task${t.i}"><div class="name"><button class="grip" onpointerdown="begin(event,${t.i},true)" title="上下拖动排序" aria-label="排序">${icon('grip')}</button><button class="task-edit" onclick="openTask(${t.i})"><span class="id">T${t.i+1}</span><b title="${safe(t.name)}">${safe(t.name)}</b></button>${status(t)}<button class="pct" title="修改完成进度" onclick="progressPicker(this,${t.i})">${t.progress}%</button></div><div class="days">${days()}${bar(t)}</div></div>`;
 });
 id('sheet').innerHTML=html+(rows.length?'':'<div class="empty">当前范围内没有任务'+(version<0?'<button class="box" onclick="openTask()">＋ 新建任务</button>':'')+'</div>');
 }
@@ -117,7 +203,7 @@ function openTask(i=null,release=version<0?2:version){
   panel.innerHTML=`<header style="padding:0"><b>${existing?'编辑任务':'新建任务'}</b><button class="push" aria-label="关闭" onclick="closeTask()">${icon('close')}</button></header>
     <div class="fields">
     <label>任务名称<input id="taskName" placeholder="输入任务名称" maxlength="80"></label>
-    <label>所属版本<select id="targetVersion">${releases.map((r,n)=>`<option value="${n}" ${n===t.release?'selected':''}>${safe(r.name)}${r.due==null?'':`　·　${fmt(r.due)} 交付`}</option>`).join('')}</select></label>
+    <label>所属版本<select id="targetVersion">${releases.map((r,n)=>r.deleted||r.archived&&n!==t.release?'':`<option value="${n}" ${n===t.release?'selected':''}>${safe(r.name)}${r.due==null?'':`　·　${fmt(r.due)} 交付`}</option>`).join('')}</select></label>
     <div class="inline"><label>开始日期<input type="date" id="start" value="${iso(t.start)}"></label><label>结束日期<input type="date" id="end" value="${iso(t.end)}"></label></div>
     <div class="inline"><label>任务状态<select id="state">${Object.entries(states).map(([k,label])=>`<option value="${k}" ${k===t.status?'selected':''}>${label}</option>`).join('')}</select></label><label>完成进度（%）<input type="number" min="0" max="100" id="percent" value="${t.progress}"></label></div>
     <label>备注<textarea id="note" placeholder="补充任务内容或注意事项（选填）"></textarea></label>
@@ -150,5 +236,6 @@ function openTask(i=null,release=version<0?2:version){
   update();if(!existing)id('taskName').focus();
 }
 
-function closeTask(){document.querySelector('.task.selected')?.classList.remove('selected');id('drawer').hidden=true}document.onkeydown=e=>{if(e.key==='Escape')closeTask()};
+function closeTask(){document.querySelector('.task.selected')?.classList.remove('selected');id('drawer').hidden=true}new MutationObserver(()=>{for(const el of document.querySelectorAll('main,aside'))el.inert=!id('drawer').hidden}).observe(id('drawer'),{attributes:true,attributeFilter:['hidden']});
+document.onkeydown=e=>{if(e.key==='Escape')closeTask()};
 </script></html>

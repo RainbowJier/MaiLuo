@@ -7,6 +7,8 @@ import AppSelect from '../AppSelect.vue';
 import ScheduleEditor from './ScheduleEditor.vue';
 import '../../styles/schedule.css';
 
+const props = defineProps({ root: { type: String, default: '' } });
+const projectName = computed(() => props.root.split(/[\\/]/).filter(Boolean).pop() || props.root);
 const board = shallowRef(null);
 const editor = ref(null);
 const error = ref('');
@@ -202,7 +204,7 @@ async function request(action) {
   busy.value = true;
   error.value = '';
   try {
-    const data = await window.api.schedule({ ...action, revision: board.value?.revision });
+    const data = await window.api.schedule({ ...action, root: props.root, revision: board.value?.revision });
     board.value = data;
     editor.value = null;
     if (action.type === 'version') chooseVersion(data.revision);
@@ -220,7 +222,7 @@ async function request(action) {
 }
 let timer;
 onMounted(() => {
-  request({ type: 'load' });
+  if (props.root) request({ type: 'load' });
   timer = setInterval(() => { today.value = localDay(); }, 30000);
 });
 onUnmounted(() => clearInterval(timer));
@@ -237,6 +239,11 @@ onUnmounted(() => clearInterval(timer));
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l12 12M4 16 16 4"/></svg>
       </button>
     </TitleBar>
+    <div v-if="!root" class="sc-empty">
+      <h3>请选择项目</h3>
+      <p>任务排期保存在项目目录下的 .MaiLuo/schedule.json 中。</p>
+      <button class="btn-secondary" data-testid="schedule-config" @click="S.configOpen = true">选择项目</button>
+    </div>
     <div v-if="error && !editor" class="sc-error" role="alert">{{ error }} <button class="btn-ghost" @click="request({ type: 'load' })">重新加载</button></div>
     <template v-if="board">
       <div class="sc-tools">
@@ -300,7 +307,11 @@ onUnmounted(() => clearInterval(timer));
         <button v-if="outside.earlier" class="btn-ghost" @click="setPeriod(outside.earlier.end)">‹ 更早的任务 · {{ outside.earlier.end }}</button>
         <button v-if="outside.later" class="btn-ghost" @click="setPeriod(outside.later.start)">后续任务 · {{ outside.later.start }} ›</button>
       </div>
-      <footer class="sc-legend"><span v-for="s in states" :key="s.value" :class="s.value">{{ s.label }}</span><time>{{ today }}</time></footer>
+      <footer class="sc-legend">
+        <span v-for="s in states" :key="s.value" :class="s.value">{{ s.label }}</span>
+        <span class="sc-project" :title="root">{{ projectName }}</span>
+        <time>{{ today }}</time>
+      </footer>
       <ScheduleEditor v-if="editor" :editor="editor" :versions="versions" :busy="busy" :error="error" @close="closeEditor" @save="request" />
     </template>
   </main>

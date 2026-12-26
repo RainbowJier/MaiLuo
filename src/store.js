@@ -971,8 +971,8 @@ export async function saveConfigFlow(cfg) {
       if (!next.backend && det?.backend) next.backend = det.backend;
     } catch { /* 探测失败不影响保存 */ }
   }
+  await api.saveConfig(plain(next));
   S.config = next;
-  await api.saveConfig(plain(S.config));
   S.configOpen = false;
   showToast('配置已保存');
 }

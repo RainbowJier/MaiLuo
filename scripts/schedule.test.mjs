@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { addDays, daysBetween, weekStart, validDay, withStatus, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
 import { createScheduleStore } from '../electron/main/schedule-store.mjs';
-import { createJsonStore } from '../electron/main/json-store.mjs';
 
 const task = { name: '准备发布说明', start: '2026-12-31', end: '2027-01-02', note: '手动排期', versionId: 0, status: 'doing', progress: 45 };
 
@@ -40,7 +39,10 @@ test('无效日期、进度、归属和重复版本不写入', () => {
 test('独立排期存储支持跨版本、超期保存、重载及删除，拒绝过期修改和损坏数据', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'mailuo-schedule-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const open = () => createScheduleStore(createJsonStore(dir));
+  const open = () => {
+    const request = createScheduleStore(() => dir);
+    return action => request({ ...action, root: dir });
+  };
   const save = open();
   const create = { revision: 0, type: 'task', value: task };
   const [one, two] = await Promise.allSettled([save(create), save(create)]);
@@ -56,7 +58,7 @@ test('独立排期存储支持跨版本、超期保存、重载及删除，拒�
   assert.equal(data.tasks[0].progress, 100);
   assert.equal(data.tasks[0].note, task.note);
   assert.equal((await save({ revision: 4, type: 'delete', id: 1 })).tasks.length, 0);
-  const file = path.join(dir, 'schedule.json');
+  const file = path.join(dir, '.MaiLuo', 'schedule.json');
   await writeFile(file, '{');
   await assert.rejects(save(create));
   assert.equal(await readFile(file, 'utf8'), '{');
@@ -77,4 +79,24 @@ test('拖动仅移动同版本的指定任务，保留编号、日期和其他�
   for (const targetId of [1, 2, 100]) {
     assert.throws(() => apply({ type: 'reorder', id: 1, value: { targetId, after: false } }), /同一版本/);
   }
+});
+
+test('按当前项目隔离，切换时拒绝旧项目请求，不读写全局排期', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mailuo-projects-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const a = path.join(dir, 'a'), b = path.join(dir, 'b');
+  await Promise.all([mkdir(a), mkdir(b)]);
+  let root = '';
+  const request = createScheduleStore(() => root);
+  await assert.rejects(request({ type: 'load', root }), /选择项目/);
+  root = a;
+  await request({ type: 'task', root, revision: 0, value: task });
+  root = b;
+  assert.deepEqual(await request({ type: 'load', root }), emptySchedule());
+  await request({ type: 'version', root, revision: 0, value: { name: '项目 B', due: task.end } });
+  await assert.rejects(request({ type: 'delete', root: a, id: 1, revision: 1 }), /项目已切换/);
+  assert.equal((await request({ type: 'load', root })).versions[0].name, '项目 B');
+  root = a;
+  assert.equal((await request({ type: 'load', root })).tasks[0].name, task.name);
+  await assert.rejects(readFile(path.join(dir, 'schedule.json')), { code: 'ENOENT' });
 });

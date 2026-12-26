@@ -776,7 +776,12 @@ async function testSchedule() {
     await click(byId('schedule-save'));
     await waitFor(() => evalJs(`!document.querySelector('.sc-drawer')`), 'save schedule');
   };
-  await open();
+  await click(byId('schedule-open'));
+  await waitVisible('schedule-config');
+  await click(byId('schedule-config'));
+  await click('#cfg-root');
+  await typeText(PROJECT_ROOT);
+  await click('.modal-footer .btn-primary');
   await waitVisible('schedule-empty-add');
   await pick(byId('schedule-version'), 'new');
   await waitVisible('schedule-name');

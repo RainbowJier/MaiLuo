@@ -16,7 +16,6 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createScheduleStore } from '../../electron/main/schedule-store.mjs';
-import { createJsonStore } from '../../electron/main/json-store.mjs';
 import { createRollbackService } from '../../electron/main/requirement-rollback.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -168,7 +167,7 @@ ipcMain.on('sessions:save-sync', (event, data) => {
   event.returnValue = true;
 });
 
-const schedule = createScheduleStore(createJsonStore(MOCK_DIR));
+const schedule = createScheduleStore(() => state.config.root);
 ipcMain.handle('schedule:request', (_event, action) => schedule(action));
 ipcMain.handle('layouts:load', async () => state.layouts);
 ipcMain.handle('layouts:save', async (_e, data) => {

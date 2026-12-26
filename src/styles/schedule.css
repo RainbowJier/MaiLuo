@@ -67,7 +67,8 @@ html[data-theme="dark"] .schedule .sc-task { --sc-ink: color-mix(in srgb,var(--s
 .sc-jump button:last-child:not(:first-child) { margin-left: auto; }
 .sc-legend { padding: 14px var(--rail-x); font-size: 12px; color: var(--text-secondary); border-top: 1px solid var(--sc-line); gap: 18px; }
 .sc-legend span { display: flex; gap: 6px; align-items: center; }
-.sc-legend time { margin-left: auto; }
+.sc-legend .sc-project { margin-left: auto; max-width: 32%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; }
+.sc-legend .sc-project::before { display: none; }
 .sc-empty { text-align: center; padding: 76px 16px; }
 .sc-empty p { color: var(--text-secondary); margin-top: 8px; font-size: 13px; }
 .sc-empty button { margin-top: 18px; }
