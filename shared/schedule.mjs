@@ -20,6 +20,18 @@ export function withStatus(task, status) {
   return { ...task, status, progress, lastProgress };
 }
 
+function checkProgress(progress) {
+  check(Number.isInteger(progress) && progress >= 0 && progress <= 100, '进度须为 0 到 100 的整数');
+}
+
+export function withProgress(task, progress) {
+  checkProgress(progress);
+  if (progress === task.progress) return { ...task };
+  if (progress === 100) return withStatus(task, 'done');
+  if (progress === 0) return withStatus(task, 'todo');
+  return { ...task, progress, status: task.status === 'late' ? 'late' : 'doing' };
+}
+
 function check(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -36,10 +48,11 @@ export function validateSchedule(data) {
   for (const v of data.versions) {
     checkId(v.id);
     check(typeof v.name === 'string' && v.name.trim(), '请填写版本号');
-    check(!names.has(v.name), '版本号已存在');
+    check(!names.has(v.name.trim()), '版本号已存在');
     check(validDay(v.due), '请选择计划交付日期');
+    check(v.archived === undefined || typeof v.archived === 'boolean', '版本归档状态无效');
     versions.add(v.id);
-    names.add(v.name);
+    names.add(v.name.trim());
   }
   ids.clear();
   for (const t of data.tasks) {
@@ -50,11 +63,19 @@ export function validateSchedule(data) {
     check(typeof t.note === 'string' && t.note.length <= 10000, '备注最多 10000 字');
     check(validDay(t.start) && validDay(t.end) && t.start <= t.end, '请选择有效日期，结束日期不能早于开始日期');
     check(Object.hasOwn(taskStates, t.status), '请选择任务状态');
-    check(Number.isInteger(t.progress) && t.progress >= 0 && t.progress <= 100, '进度须为 0 到 100 的整数');
+    checkProgress(t.progress);
     check((t.status === 'done') === (t.progress === 100) && (t.status !== 'todo' || t.progress === 0), '待开始的进度为 0%，只有已完成的进度为 100%');
     check(Number.isInteger(t.lastProgress) && t.lastProgress >= 0 && t.lastProgress < 100, '历史进度无效');
   }
+  if (data.versions.some(v => v.archived === undefined)) {
+    return { ...data, versions: data.versions.map(v => v.archived === undefined ? { ...v, archived: false } : v) };
+  }
   return data;
+}
+
+function versionFields(value) {
+  check(typeof value?.name === 'string', '请填写版本号');
+  return { name: value.name.trim(), due: value.due };
 }
 
 export function changeSchedule(data, action) {
@@ -62,8 +83,17 @@ export function changeSchedule(data, action) {
   const next = { ...data, revision: data.revision + 1 };
   const { type, id, value } = action;
   if (type === 'version') {
-    const name = String(value.name || '').trim();
-    next.versions = [...data.versions, { id: next.revision, name, due: value.due }];
+    next.versions = [...data.versions, { id: next.revision, ...versionFields(value), archived: false }];
+  } else if (['versionEdit', 'versionArchive', 'versionDelete'].includes(type)) {
+    check(data.versions.some(v => v.id === id), '版本不存在');
+    if (type === 'versionDelete') {
+      next.versions = data.versions.filter(v => v.id !== id);
+      next.tasks = data.tasks.map(t => t.versionId === id ? { ...t, versionId: 0 } : t);
+    } else {
+      if (type === 'versionArchive') check(typeof value === 'boolean', '版本归档状态无效');
+      const fields = type === 'versionEdit' ? versionFields(value) : { archived: value };
+      next.versions = data.versions.map(v => v.id === id ? { ...v, ...fields } : v);
+    }
   } else {
     const current = data.tasks.find(t => t.id === id);
     check(current || (id == null && type === 'task'), '任务不存在');
@@ -75,12 +105,21 @@ export function changeSchedule(data, action) {
       next.tasks.splice(next.tasks.indexOf(target) + Number(value.after), 0, current);
     } else if (type === 'delete') next.tasks = data.tasks.filter(t => t !== current);
     else {
-      check(type === 'task' || type === 'status', '未知排期操作');
-      const task = type === 'status' ? withStatus(current, value) : {
-        id: current?.id ?? ++next.taskSeq, name: value.name.trim(), versionId: value.versionId,
-        start: value.start, end: value.end, status: value.status, progress: value.progress,
-        note: value.note, lastProgress: value.lastProgress ?? 0,
-      };
+      let task;
+      if (type === 'status') task = withStatus(current, value);
+      else if (type === 'progress') task = withProgress(current, value);
+      else if (type === 'dates') task = { ...current, start: value?.start, end: value?.end };
+      else {
+        check(type === 'task', '未知排期操作');
+        if (value.versionId !== current?.versionId) {
+          check(!data.versions.some(v => v.id === value.versionId && v.archived), '不能分配到已归档版本');
+        }
+        task = {
+          id: current?.id ?? ++next.taskSeq, name: value.name.trim(), versionId: value.versionId,
+          start: value.start, end: value.end, status: value.status, progress: value.progress,
+          note: value.note, lastProgress: value.lastProgress ?? 0,
+        };
+      }
       next.tasks = current ? data.tasks.map(t => t === current ? task : t) : [...data.tasks, task];
     }
   }

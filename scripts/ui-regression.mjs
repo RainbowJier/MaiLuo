@@ -811,6 +811,46 @@ async function testSchedule() {
   await rpc.call('drag', { selector: '.sc-grip', dx: 0, dy: 108, steps: 10 });
   const sorted = () => evalJs(`[...document.querySelectorAll('.sc-task')].map(el => el.dataset.task).join(',') === '2,3,1'`);
   await waitFor(sorted, 'drag first task below third task');
+  const task = '[data-task="2"]';
+  const bar = `${task} .sc-bar`;
+  const progress = `${task} ${byId('schedule-progress')}`;
+  const dates = () => evalJs(`(() => {const {start,end}=document.querySelector('${bar}').dataset;return [Date.parse(start),Date.parse(end)]})()`);
+  const [start, end] = await dates();
+  const day = 86400000;
+  const width = await evalJs(`document.querySelector('.sc-calendar .sc-day').getBoundingClientRect().width`);
+  const drag = async (edge, delta, a, b, cancel = false) => {
+    await rpc.call('drag', { selector: bar + (edge ? ` [data-edge="${edge}"]` : ''), dx: width * delta, cancel });
+    await waitFor(async () => {
+      const [left, right] = await dates();
+      return left === start + a * day && right === end + b * day;
+    }, `drag ${edge || 'bar'} by ${delta} days`, 2000);
+    assert(await evalJs(`!document.querySelector('.sc-drawer,.sc-date-tip')`), 'drag should not open editor or leave a tooltip');
+  };
+  await drag('', 1, 1, 1);
+  await drag('start', -1, 0, 1);
+  await drag('end', 1, 0, 2);
+  await drag('', -1, 0, 2, true);
+  await click(progress);
+  await waitFor(() => evalJs(`!!document.querySelector('form:popover-open')`), 'progress popover');
+  await click('form:popover-open .presets button', { text: '75%' });
+  await shot('schedule-progress');
+  await click(`form:popover-open ${byId('schedule-progress-save')}`);
+  await waitFor(() => evalJs(`${textOf(progress)} === '75%'`), 'save inline progress');
+  await click(byId('schedule-manage'));
+  await waitVisible('schedule-archive');
+  await fill('schedule-name', '春节版');
+  await evalJs(`(() => {const input=document.querySelector('#sc-dialog-title').closest('form').querySelector('input[type=date]');input.valueAsNumber=${start};input.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+  await shot('schedule-version-edit');
+  await save();
+  await waitFor(() => evalJs(`document.querySelector('.sc-release').textContent.includes('春节版') && !!document.querySelector('.sc-risk')`), 'version rename and impact');
+  await click(byId('schedule-manage'));
+  await click(byId('schedule-archive'));
+  await waitFor(() => evalJs(`!document.querySelector('.sc-task,.sc-drawer')`), 'archive hides tasks');
+  await pick(byId('schedule-version'), '1');
+  await waitFor(() => evalJs(`!!document.querySelector('.sc-task') && !document.querySelector('.sc-add')`), 'inspect archived tasks');
+  await click(byId('schedule-manage'));
+  await click(byId('schedule-archive'));
+  await waitVisible('schedule-add');
   await shot('schedule-board');
   await rpc.call('reload');
   await waitRenderer();
@@ -818,6 +858,7 @@ async function testSchedule() {
   await open();
   assert(await evalJs(`document.querySelectorAll('.sc-task').length === 3 && !!document.querySelector('.sc-task.done')`), 'schedule persisted after reload');
   assert(await sorted(), 'manual order survived reload');
+  assert((await dates())[1] === end + 2 * day && await evalJs(`${textOf(progress)} === '75%'`), 'date and progress persisted');
   await click('.sc-task.doing .sc-edit');
   await waitVisible('schedule-name');
   await fill('schedule-name', '演示准备');
@@ -833,6 +874,11 @@ async function testSchedule() {
   await waitVisible('schedule-delete');
   await click(byId('schedule-delete'));
   await waitFor(() => evalJs(`!document.querySelector('.sc-task') && !document.querySelector('.sc-drawer')`), 'deleted task');
+  await pick(byId('schedule-version'), '1');
+  await click(byId('schedule-manage'));
+  await waitVisible('schedule-version-delete');
+  await click(byId('schedule-version-delete'));
+  await waitFor(() => evalJs(`!document.querySelector('.sc-drawer') && document.querySelectorAll('.sc-task').length === 2 && document.querySelector('.sc-release').textContent.includes('未分配')`), 'delete version keeps tasks');
   assert(!(await getState()).calls.some(c => c.channel === 'terminal:start'), 'standalone schedule started a terminal');
   await click(byId('schedule-open'));
 }

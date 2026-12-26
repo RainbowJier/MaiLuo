@@ -652,6 +652,10 @@ async function handle(cmd) {
         });
         await sleep(16);
       }
+      if (cmd.cancel) {
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+      }
       wc.sendInputEvent({ type: 'mouseUp', x: Math.round(point.x + dx), y: Math.round(point.y + dy), button: 'left', clickCount: 1 });
       await sleep(120);
       return true;

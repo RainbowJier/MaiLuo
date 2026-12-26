@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addDays, daysBetween, weekStart, validDay, withStatus, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
+import { addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
 import { createScheduleStore } from '../electron/main/schedule-store.mjs';
 
 const task = { name: '准备发布说明', start: '2026-12-31', end: '2027-01-02', note: '手动排期', versionId: 0, status: 'doing', progress: 45 };
@@ -23,6 +23,42 @@ test('状态快捷操作恢复上次进度，不修改原任务', () => {
   assert.equal(withStatus(task, 'late').progress, 45);
   assert.equal(withStatus(task, 'todo').progress, 0);
   assert.equal(task.progress, 45);
+});
+
+test('快捷进度预览和保存一致，未修改时保留状态，完成后可恢复进度', () => {
+  const late = Object.freeze({ ...task, status: 'late', progress: 0 });
+  assert.deepEqual(withProgress(late, 0), late);
+  assert.equal(withProgress(task, 0).status, 'todo');
+  assert.equal(withProgress(withStatus(task, 'todo'), 1).status, 'doing');
+  const data = changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: late });
+  const update = (schedule, value) => changeSchedule(schedule, { type: 'progress', id: 1, revision: schedule.revision, value });
+  const preview = withProgress(data.tasks[0], 75);
+  assert.equal(data.tasks[0].progress, 0);
+  assert.equal(preview.status, 'late');
+  const partial = update(data, 75);
+  assert.deepEqual(partial.tasks[0], preview);
+  const done = update(partial, 100).tasks[0];
+  assert.equal(done.status, 'done');
+  assert.equal(withStatus(done, 'late').progress, 75);
+  assert.equal(withProgress(done, 99).status, 'doing');
+  for (const bad of [-1, 101, 2.5, '50', null]) assert.throws(() => update(data, bad), /整数/);
+});
+
+test('改期只更新指定任务的起止日，允许跨月、同日和超期', () => {
+  let data = changeSchedule(emptySchedule(), { revision: 0, type: 'version', value: { name: '一期', due: task.end } });
+  for (const value of [task, { ...withStatus(task, 'done'), versionId: 1 }]) {
+    data = changeSchedule(data, { revision: data.revision, type: 'task', value });
+  }
+  const move = value => changeSchedule(data, { revision: 3, type: 'dates', id: 2, value });
+  for (const start of ['2028-01-31', '2028-02-29']) {
+    const end = '2028-02-29';
+    const next = move({ start, end, status: 'todo', versionId: 0 });
+    assert.deepEqual(next.tasks, [data.tasks[0], { ...data.tasks[1], start, end }]);
+    assert.equal(data.tasks[1].start, task.start);
+  }
+  for (const bad of [{ start: task.end, end: task.start }, { start: task.start }, { start: task.start, end: '2027-02-29' }]) {
+    assert.throws(() => move(bad), /日期/);
+  }
 });
 
 test('无效日期、进度、归属和重复版本不写入', () => {
@@ -62,6 +98,49 @@ test('独立排期存储支持跨版本、超期保存、重载及删除，拒�
   await writeFile(file, '{');
   await assert.rejects(save(create));
   assert.equal(await readFile(file, 'utf8'), '{');
+});
+
+test('旧版本可更名、改交付日、归档和恢复，删除时一次迁移全部任务', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'mailuo-versions-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = path.join(root, '.MaiLuo');
+  await mkdir(dir);
+  const legacy = { ...emptySchedule(), revision: 1, versions: [{ id: 1, name: '旧版', due: task.end }] };
+  await writeFile(path.join(dir, 'schedule.json'), JSON.stringify(legacy));
+  const load = () => createScheduleStore(() => root)({ root, type: 'load' });
+  let data = await load();
+  assert.equal(data.versions[0].archived, false);
+  const request = createScheduleStore(() => root);
+  async function save(type, id, value) {
+    data = await request({ root, type, id, value, revision: data.revision });
+  }
+  await save('version', null, { name: '二期', due: task.end });
+  assert.equal(data.versions[1].archived, false);
+  for (const versionId of [1, 0, 1, 2]) await save('task', null, { ...task, versionId });
+  await save('progress', 3, 100);
+  await save('dates', 1, { start: task.end, end: task.end });
+  const original = data.tasks;
+  for (const name of ['  ', ' 二期 ']) await assert.rejects(save('versionEdit', 1, { name, due: task.end }), /版本号/);
+  await assert.rejects(save('versionEdit', 1, { name: '一期', due: '2027-02-29' }), /交付日期/);
+  await assert.rejects(save('versionArchive', 1, 'false'), /归档/);
+  for (const id of [0, 999]) await assert.rejects(save('versionDelete', id), /版本不存在/);
+  await save('versionEdit', 1, { name: ' 春节版 ', due: task.start });
+  await save('versionArchive', 1, true);
+  assert.deepEqual(data.versions[0], { id: 1, name: '春节版', due: task.start, archived: true });
+  assert.deepEqual(data.tasks, original);
+  await assert.rejects(save('task', null, { ...task, versionId: 1 }), /已归档/);
+  await assert.rejects(save('task', 2, { ...task, versionId: 1 }), /已归档/);
+  assert.deepEqual(await load(), data);
+  await save('task', 1, { ...original[0], note: '更新备注' });
+  await save('versionArchive', 1, false);
+  assert.equal(data.versions[0].archived, false);
+  assert.deepEqual(data.tasks, original.map(t => t.id === 1 ? { ...t, note: '更新备注' } : t));
+  const before = data;
+  await save('versionDelete', 1);
+  assert.deepEqual(await load(), {
+    ...before, revision: before.revision + 1, versions: [before.versions[1]],
+    tasks: before.tasks.map(t => t.versionId === 1 ? { ...t, versionId: 0 } : t),
+  });
 });
 
 test('拖动仅移动同版本的指定任务，保留编号、日期和其他任务的相对位置', () => {

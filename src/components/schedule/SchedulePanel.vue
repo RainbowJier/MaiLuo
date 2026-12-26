@@ -4,6 +4,8 @@ import { addDays, daysBetween, localDay, taskStates, weekStart } from '../../../
 import { S } from '../../store.js';
 import TitleBar from '../TitleBar.vue';
 import AppSelect from '../AppSelect.vue';
+import ScheduleBar from './ScheduleBar.vue';
+import ScheduleProgress from './ScheduleProgress.vue';
 import ScheduleEditor from './ScheduleEditor.vue';
 import '../../styles/schedule.css';
 
@@ -25,11 +27,15 @@ const tabs = [{ value: '', label: '全部任务' }, ...states];
 const ranges = [{ value: 14, label: '双周' }, { value: 7, label: '单周' }];
 const unassigned = { id: 0, name: '未分配', due: null };
 const versions = computed(() => [...board.value.versions, unassigned]);
-const versionOptions = computed(() => [
-  { value: -1, label: '全部版本', desc: `${board.value.tasks.length} 项` },
-  ...groups.value.map(g => ({ value: g.id, label: g.name, desc: `${g.tasks.length} 项` })),
-  { value: 'new', label: '＋ 新建版本' },
-]);
+const versionOptions = computed(() => {
+  const active = groups.value.filter(g => !g.archived);
+  const archived = groups.value.filter(g => g.archived);
+  return [
+    { value: -1, label: '全部版本', desc: `${active.reduce((count, g) => count + g.tasks.length, 0)} 项` },
+    ...[...active, ...archived].map(g => ({ value: g.id, label: (g.archived ? '已归档 · ' : '') + g.name, desc: `${g.tasks.length} 项` })),
+    { value: 'new', label: '＋ 新建版本' },
+  ];
+});
 const selected = computed(() => versions.value.find(v => v.id === version.value));
 const last = computed(() => addDays(first.value, span.value - 1));
 const dateLabel = day => `${Number(day.slice(5, 7))}月${Number(day.slice(8))}日`;
@@ -56,7 +62,7 @@ const groups = computed(() => {
 const inRange = t => t.end >= first.value && t.start <= last.value;
 const matching = computed(() => {
   const search = query.value.trim().toLowerCase();
-  return groups.value.filter(g => version.value === -1 || g.id === version.value).map(g => ({
+  return groups.value.filter(g => version.value === -1 ? !g.archived : g.id === version.value).map(g => ({
     ...g, matches: g.tasks.filter(t => t.name.toLowerCase().includes(search)),
   }));
 });
@@ -76,12 +82,6 @@ const outside = computed(() => {
     later: tasks.filter(t => t.start > last.value).sort((a,b) => a.start.localeCompare(b.start))[0],
   };
 });
-function dayLabel(t) {
-  const full = barLabel(t);
-  const singleDay = t.start === t.end || t.end === first.value || t.start === last.value;
-  if (span.value === 14 && singleDay && full.length > 4) return t.status === 'late' ? '延期' : '…';
-  return full;
-}
 const moving = ref(null);
 const insertion = ref(null);
 let stopDrag;
@@ -156,19 +156,10 @@ function moveByKey(rows, index, step) {
   const target = rows[index + step];
   if (target && !moving.value) request({ type: 'reorder', id: rows[index].id, value: { targetId: target.id, after: step > 0 } });
 }
-function barStyle(task) {
-  const from = Math.max(0, daysBetween(first.value, task.start));
-  const to = Math.min(span.value, daysBetween(first.value, task.end) + 1);
-  return { gridColumn: `${from + 1} / ${to + 1}`, '--progress': task.progress + '%' };
-}
-function barLabel(task) {
-  if (task.status === 'done') return '✓';
-  if (task.status === 'doing') return `${task.progress}%`;
-  if (task.status === 'late') {
-    const late = daysBetween(task.end, today.value);
-    return late > 0 ? `延期 ${late} 天` : '已延期';
-  }
-  return `${daysBetween(task.start, task.end) + 1} 天`;
+function manageVersion(group) {
+  if (busy.value) return;
+  const { id, name, due, archived, tasks } = group;
+  editor.value = { type: 'versionEdit', id, value: { name, due, archived }, tasks };
 }
 function setPeriod(day) {
   first.value = weekStart(day);
@@ -181,7 +172,7 @@ function chooseVersion(value) {
   }
   version.value = value;
   filter.value = query.value = '';
-  const tasks = value === -1 ? board.value.tasks : groups.value.find(g => g.id === value).tasks;
+  const tasks = matching.value.flatMap(g => g.tasks);
   setPeriod(today.value);
   if (tasks.length && !tasks.some(t => t.end >= first.value && t.start <= last.value)) {
     const distance = t => Math.abs(daysBetween(today.value, t.start));
@@ -189,6 +180,7 @@ function chooseVersion(value) {
   }
 }
 function openTask(versionId, task) {
+  if (busy.value) return;
   const day = today.value >= first.value && today.value <= last.value ? today.value : first.value;
   editor.value = { type: 'task', id: task?.id, value: task ? { ...task } : {
     name: '', versionId, start: day, end: day, status: 'todo', progress: 0, note: '',
@@ -208,6 +200,9 @@ async function request(action) {
     board.value = data;
     editor.value = null;
     if (action.type === 'version') chooseVersion(data.revision);
+    if (action.type === 'versionArchive') chooseVersion(action.value ? -1 : action.id);
+    if (action.type === 'versionDelete') chooseVersion(0);
+    if (action.type === 'load' && version.value !== -1 && !selected.value) chooseVersion(-1);
     if (action.type === 'task') {
       const t = data.tasks.find(t => t.id === (action.id ?? data.taskSeq));
       if (version.value !== -1) version.value = t.versionId;
@@ -253,7 +248,7 @@ onUnmounted(() => clearInterval(timer));
         </button>
         <button class="btn-secondary" @click="setPeriod(today)">今天</button>
         <AppSelect v-model="span" size="sm" aria-label="时间范围" :options="ranges" @change="setPeriod(first)" />
-        <AppSelect class="sc-version" size="sm" test-id="schedule-version" aria-label="切换版本" placement="bottom-end" :menu-min-width="200" :model-value="version" :options="versionOptions" @change="chooseVersion" />
+        <AppSelect class="sc-version" :disabled="busy" size="sm" test-id="schedule-version" aria-label="切换版本" placement="bottom-end" :menu-min-width="200" :model-value="version" :options="versionOptions" @change="chooseVersion" />
       </div>
       <div class="sc-tabs">
         <button v-for="tab in tabs" :key="tab.value" :aria-pressed="filter === tab.value" @click="filter = tab.value">{{ tab.label }} <span>{{ counts[tab.value] }}</span></button>
@@ -262,7 +257,7 @@ onUnmounted(() => clearInterval(timer));
       <div ref="viewport" class="sc-viewport">
         <div class="sc-sheet" :style="{ '--days': span }">
           <div class="sc-line sc-calendar">
-            <div class="sc-name">任务名称<span>状态</span></div>
+            <div class="sc-name">任务名称<span>状态</span><span>进度</span></div>
             <div class="sc-days">
               <div v-for="d in days" :key="d.day" class="sc-day" :class="d.classes" :title="d.day"><span>{{ d.label }}</span><b>{{ d.number }}</b></div>
             </div>
@@ -274,10 +269,14 @@ onUnmounted(() => clearInterval(timer));
               <span>已完成 {{ g.done }} / {{ g.tasks.length }}</span>
               <span v-if="g.risk" class="sc-risk">{{ g.risk }} 项超出交付日</span>
               <span class="sc-due" :title="g.due">{{ g.due ? `计划交付　${dateLabel(g.due)}` : '待确定版本' }}</span>
-              <button class="sc-add" data-testid="schedule-add" @click="openTask(g.id)">＋ 新建任务</button>
+              <span v-if="g.archived">已归档</span>
+              <button v-else class="sc-add" data-testid="schedule-add" @click="openTask(g.id)">＋ 新建任务</button>
+              <button v-if="g.id" class="sc-manage" title="管理版本" :aria-label="`管理版本 ${g.name}`" data-testid="schedule-manage" @click="manageVersion(g)">
+                <svg width="18" height="16" viewBox="0 0 18 16" fill="currentColor" aria-hidden="true"><circle v-for="x in [3,9,15]" :key="x" :cx="x" cy="8" r="1.3"/></svg>
+              </button>
             </div>
             <div v-for="(t, index) in g.rows" :key="t.id" class="sc-line sc-task" :data-task="t.id"
-                 :class="[t.status, { selected: editor?.id === t.id, moving: moving === t.id },
+                 :class="[t.status, { selected: editor?.type === 'task' && editor.id === t.id, moving: moving === t.id },
                           insertion?.targetId === t.id && (insertion.after ? 'insert-after' : 'insert-before')]">
               <div class="sc-name">
                 <button class="sc-grip" title="拖动排序，或按 ↑ ↓ 调整位置" :aria-label="`调整${t.name}的顺序`"
@@ -289,10 +288,12 @@ onUnmounted(() => clearInterval(timer));
                 </button>
                 <button class="sc-edit" :title="t.name" @click="openTask(g.id, t)"><small>T{{ t.id }}</small><span>{{ t.name }}</span></button>
                 <AppSelect class="sc-status" size="sm" :aria-label="`${t.name}，修改状态`" :model-value="t.status" :options="states" :disabled="busy" @change="request({ type: 'status', id: t.id, value: $event })" />
+                <ScheduleProgress :task="t" :busy="busy" @save="request({ type: 'progress', id: t.id, value: $event })" />
               </div>
               <div class="sc-days">
                 <div v-for="(d, i) in days" :key="d.day" class="sc-day" :class="d.classes" :style="{ gridArea: `1 / ${i + 1}` }" />
-                <button class="sc-bar" :style="barStyle(t)" :title="`${t.name} · ${t.start} 至 ${t.end} · ${barLabel(t)}`" @click="openTask(g.id,t)">{{ dayLabel(t) }}</button>
+                <ScheduleBar :task="t" :first="first" :last="last" :today="today" :due="g.due" :busy="busy"
+                             @edit="openTask(g.id, t)" @save="request({ type: 'dates', id: t.id, value: $event })" />
               </div>
             </div>
           </section>
