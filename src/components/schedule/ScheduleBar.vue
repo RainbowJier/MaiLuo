@@ -10,8 +10,8 @@ const length = computed(() => daysBetween(dates.value.start, dates.value.end) + 
 const overdue = computed(() => props.due ? daysBetween(props.due, dates.value.end) : 0);
 const span = computed(() => daysBetween(props.first, props.last) + 1);
 const range = computed(() => {
-  const from = Math.max(0, daysBetween(props.first, dates.value.start));
-  const to = Math.min(span.value, daysBetween(props.first, dates.value.end) + 1);
+  const from = Math.max(0, Math.min(span.value - 1, daysBetween(props.first, dates.value.start)));
+  const to = Math.max(from + 1, Math.min(span.value, daysBetween(props.first, dates.value.end) + 1));
   return { gridColumn: `${from + 1} / ${to + 1}`, '--progress': props.task.progress + '%' };
 });
 const label = computed(() => {
@@ -19,7 +19,8 @@ const label = computed(() => {
   if (props.task.status === 'done') return '✓';
   if (props.task.status === 'late') {
     const days = daysBetween(props.task.end, props.today);
-    if (props.task.start === props.task.end || props.task.end === props.first || props.task.start === props.last) return '延期';
+    const singleDay = props.task.start === props.task.end || props.task.end === props.first || props.task.start === props.last;
+    if (span.value >= 14 && singleDay) return '延期';
     return days > 0 ? `延期 ${days} 天` : '已延期';
   }
   return `${length.value} 天`;
@@ -39,7 +40,7 @@ function begin(event) {
   const edge = event.target.dataset.edge;
   const { start, end } = props.task;
   const pointer = event.pointerId;
-  bar.setPointerCapture(pointer);
+  try { bar.setPointerCapture(pointer); } catch { /* synthetic or inactive pointer */ }
 
   function move(e) {
     if (e.pointerId !== pointer) return;
@@ -49,18 +50,27 @@ function begin(event) {
     const delta = Math.round(dx / width);
     const duration = daysBetween(start, end);
     const next = { start, end };
-    if (edge === 'start') next.start = addDays(start, Math.max(daysBetween(start, props.first), Math.min(duration, delta)));
-    else if (edge === 'end') next.end = addDays(end, Math.min(daysBetween(end, props.last), Math.max(-duration, delta)));
-    else {
+    if (edge === 'start') {
+      const minDelta = daysBetween(start, props.first);
+      const maxDelta = Math.min(duration, daysBetween(start, props.last));
+      next.start = addDays(start, Math.max(minDelta, Math.min(maxDelta, delta)));
+    } else if (edge === 'end') {
+      const minDelta = Math.max(-duration, daysBetween(end, props.first));
+      const maxDelta = daysBetween(end, props.last);
+      next.end = addDays(end, Math.min(maxDelta, Math.max(minDelta, delta)));
+    } else {
       // 跨周期任务允许部分留在视图外，保留完整工期。
       const shift = Math.max(daysBetween(end, props.first), Math.min(delta, daysBetween(start, props.last)));
       next.start = addDays(start, shift);
       next.end = addDays(end, shift);
     }
     preview.value = next;
+    const barRect = bar.getBoundingClientRect();
+    const flipBelow = barRect.top < 64;
     tip.value = {
       left: `${Math.min(window.innerWidth - 180, Math.max(180, e.clientX))}px`,
-      top: `${bar.getBoundingClientRect().top - 9}px`,
+      top: `${flipBelow ? barRect.bottom + 9 : barRect.top - 9}px`,
+      transform: flipBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
     };
   }
   function cancel() {
@@ -70,7 +80,9 @@ function begin(event) {
   function escape(e) { if (e.key === 'Escape') cancel(); }
   function finish() {
     listeners.abort();
-    if (bar.hasPointerCapture(pointer)) bar.releasePointerCapture(pointer);
+    try {
+      if (bar.hasPointerCapture(pointer)) bar.releasePointerCapture(pointer);
+    } catch { /* ignore */ }
     preview.value = null;
     stop = null;
   }
@@ -93,7 +105,7 @@ function begin(event) {
   bar.addEventListener('lostpointercapture', cancel, options);
   track.closest('.sc-viewport').addEventListener('scroll', cancel, options);
 }
-watch([() => props.first, () => props.last, () => props.task], () => stop?.());
+watch([() => props.first, () => props.last, () => props.task, () => props.busy], () => stop?.());
 onBeforeUnmount(() => stop?.());
 </script>
 

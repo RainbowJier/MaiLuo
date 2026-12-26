@@ -16,8 +16,9 @@
 .sc-viewport { flex: 1; min-height: 0; overflow: auto; }
 .sc-sheet { min-width: 720px; --sc-left: clamp(300px, 31cqw, 368px); }
 .sc-line { display: grid; grid-template-columns: var(--sc-left) minmax(0,1fr); height: 49px; border-bottom: 1px solid var(--sc-line); }
-.sc-calendar { position: sticky; top: 0; z-index: 2; height: 70px; background: var(--bg-card-2); color: var(--text-secondary); font-weight: 600; }
-.sc-name { min-width: 0; padding: 0 12px 0 var(--rail-x); border-right: 1px solid var(--border); font-size: 13px; justify-content: space-between; gap: 5px; }
+.sc-calendar { position: sticky; top: 0; z-index: 3; height: 70px; background: var(--bg-card-2); color: var(--text-secondary); font-weight: 600; }
+.sc-name { position: sticky; left: 0; z-index: 1; min-width: 0; padding: 0 12px 0 var(--rail-x); border-right: 1px solid var(--border); font-size: 13px; justify-content: space-between; gap: 5px; background: var(--bg-main); }
+.sc-calendar .sc-name { z-index: 4; background: var(--bg-card-2); }
 .sc-calendar .sc-name span:first-child { margin-left: auto; margin-right: 42px; }
 .sc-calendar .sc-name span:last-child { margin-right: 8px; }
 .sc-days { display: grid; grid-template-columns: repeat(var(--days),minmax(0,1fr)); grid-template-rows: 100%; min-width: 0; }
@@ -26,11 +27,13 @@
 .sc-day.weekend { background: color-mix(in srgb,var(--bg-sidebar) 65%,transparent); }
 .sc-day.due { background: var(--selected); color: var(--accent-dark); }
 .sc-day.today { color: var(--accent-dark); background: color-mix(in srgb,var(--accent-soft) 48%,transparent); }
+.sc-day.today.due { box-shadow: inset 0 -2px var(--accent); }
 .sc-day.today b { background: var(--accent); color: var(--bg-main); border-radius: 50%; min-width: 26px; line-height: 26px; text-align: center; }
 .sc-task .today::before { content: ''; position: absolute; inset: 0 auto 0 50%; border-left: 1px solid var(--brand); opacity: .7; }
 .sc-release { background: var(--bg-sidebar); min-height: 42px; padding: 0 var(--rail-x); font-size: 13px; border-bottom: 1px solid var(--sc-line); }
-.sc-release button { font-size: 14px; font-weight: 600; padding-block: 8px; }
-.sc-release button:first-child { max-width: 28%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-release button, .sc-release-name { font-size: 14px; font-weight: 600; padding-block: 8px; }
+.sc-release button:first-child, .sc-release-name { max-width: 28%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-version-empty { padding: 14px var(--rail-x); font-size: 13px; color: var(--text-secondary); border-bottom: 1px solid var(--sc-line); }
 .sc-warning { overflow-wrap: anywhere; }
 .sc-release button:hover { color: var(--accent-dark); }
 .sc-release button span { margin-left: 10px; }
@@ -42,13 +45,14 @@
 .sc-grip:disabled { visibility: hidden; }
 .sc-grip:hover, .sc-grip:focus-visible { background: var(--bg-hover); opacity: 1; }
 .sc-grip:active { cursor: grabbing; }
-.sc-task.moving { background: var(--accent-soft); opacity: .65; }
+.sc-task.moving, .sc-task.moving .sc-name { background: var(--accent-soft); opacity: .65; }
 .sc-task:is(.insert-before,.insert-after) { position: relative; }
-.sc-task:is(.insert-before,.insert-after)::after { content: ''; position: absolute; inset-inline: 5px; height: 2px; pointer-events: none; background: var(--accent); z-index: 1; }
+.sc-task:is(.insert-before,.insert-after)::after { content: ''; position: absolute; inset-inline: 5px; height: 2px; pointer-events: none; background: var(--accent); z-index: 2; }
 .sc-task.insert-before::after { top: 0; }
 .sc-task.insert-after::after { bottom: 0; }
-.sc-task:hover { background: color-mix(in srgb,var(--bg-sidebar) 40%,transparent); }
-.sc-task.selected { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
+.sc-task:hover, .sc-task:hover .sc-name { background: color-mix(in srgb,var(--bg-sidebar) 40%, var(--bg-main)); }
+.sc-task.selected, .sc-task.selected .sc-name { background: color-mix(in srgb, var(--accent-soft) 100%, var(--bg-main)); }
+.sc-task.selected { box-shadow: inset 3px 0 var(--accent); }
 .sc-edit { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; text-align: left; height: 100%; font-size: 13px; }
 .sc-edit small { color: var(--text-secondary); font-size: 12px; min-width: 25px; }
 .sc-edit span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -66,13 +70,13 @@ html[data-theme="dark"] .schedule .sc-task { --sc-ink: color-mix(in srgb,var(--s
 .sc-release .sc-manage:hover { background: var(--selected); }
 .sc-task .sc-bar { cursor: grab; touch-action: none; user-select: none; }
 .sc-bar.dragging { cursor: grabbing; box-shadow: inset 0 0 0 1px var(--sc-tone); }
-.sc-task:has(.dragging) { background: var(--accent-soft); }
+.sc-task:has(.dragging), .sc-task:has(.dragging) .sc-name { background: color-mix(in srgb, var(--accent-soft) 100%, var(--bg-main)); }
 .sc-bar i { position: absolute; inset-block: 0; width: min(10px, 24%); display: grid; place-items: center; cursor: ew-resize; }
 .sc-bar i[data-edge=start] { left: 0; }
 .sc-bar i[data-edge=end] { right: 0; }
 .sc-bar i::before { content: ''; width: 2px; height: 13px; background: currentColor; border-radius: 1px; opacity: 0; }
 .sc-bar:is(:hover,.dragging) i::before { opacity: .7; }
-.sc-date-tip { position: fixed; z-index: 80; transform: translate(-50%,-100%); background: var(--text-primary); color: var(--bg-main); padding: 8px 14px; font-size: 13px; border-radius: 7px; pointer-events: none; text-align: center; }
+.sc-date-tip { position: fixed; z-index: 80; background: var(--text-primary); color: var(--bg-main); padding: 8px 14px; font-size: 13px; border-radius: 7px; pointer-events: none; text-align: center; }
 .sc-date-tip span { display: block; font-size: 12px; }
 .sc-bar:hover { background: color-mix(in srgb,var(--sc-tone) 32%,var(--bg-main)); }
 .sc-bar::before { content: ''; position: absolute; bottom: 0; left: 0; width: var(--progress); height: 3px; background: var(--sc-tone); }

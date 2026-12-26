@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
+import { MAX_DAY, MIN_DAY, addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
+import { buildScheduleFileName, formatScheduleCsv, formatScheduleJson, formatScheduleMarkdown, sanitizeFileName } from '../shared/schedule-export.mjs';
 import { createScheduleStore } from '../electron/main/schedule-store.mjs';
 
 const task = { name: '准备发布说明', start: '2026-12-31', end: '2027-01-02', note: '手动排期', versionId: 0, status: 'doing', progress: 45 };
@@ -178,4 +179,93 @@ test('按当前项目隔离，切换时拒绝旧项目请求，不读写全局�
   root = a;
   assert.equal((await request({ type: 'load', root })).tasks[0].name, task.name);
   await assert.rejects(readFile(path.join(dir, 'schedule.json')), { code: 'ENOENT' });
+});
+
+test('状态来回切换保留历史进度，日期边界与非法入参有明确校验', () => {
+  const start = { ...task, status: 'doing', progress: 75, lastProgress: 0 };
+  const todo = withStatus(start, 'todo');
+  assert.equal(todo.lastProgress, 75);
+  const back = withStatus(todo, 'doing');
+  assert.equal(back.progress, 75);
+  const done = withStatus(back, 'done');
+  assert.equal(done.lastProgress, 75);
+
+  const lateZero = withProgress({ ...task, status: 'late', progress: 80, lastProgress: 0 }, 0);
+  assert.equal(lateZero.status, 'todo');
+  assert.equal(lateZero.lastProgress, 80);
+  assert.equal(withStatus(lateZero, 'late').progress, 80);
+
+  assert.equal(validDay('0000-01-01'), false);
+  assert.equal(addDays(MAX_DAY, 5), MAX_DAY);
+  assert.equal(addDays(MIN_DAY, -5), MIN_DAY);
+
+  assert.throws(() => changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: null }), /任务数据无效/);
+  assert.throws(() => changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: { ...task, name: 123 } }), /任务名称/);
+  assert.throws(() => changeSchedule(emptySchedule(), { revision: 0, type: 'version', value: { name: '\u200b', due: task.start } }), /版本号/);
+  assert.throws(() => changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: { ...task, status: 'done', progress: 50 } }), /已完成的进度须为 100%/);
+  assert.throws(() => changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: { ...task, status: 'doing', progress: 100 } }), /进度为 100% 时状态须为已完成/);
+  assert.throws(() => changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: { ...task, status: 'todo', progress: 20 } }), /待开始的进度须为 0%/);
+});
+
+test('损坏文件重复加载只保留一份备份，且路径归一化与切换项目不误拒在途保存', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mailuo-edges-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const a = path.join(dir, 'a');
+  const b = path.join(dir, 'b');
+  await Promise.all([mkdir(path.join(a, '.mailuo'), { recursive: true }), mkdir(b)]);
+  await writeFile(path.join(a, '.mailuo', 'schedule.json'), '{broken');
+
+  let root = `${a}${path.sep}`;
+  const request = createScheduleStore(() => root);
+  await assert.rejects(request({ type: 'load', root: a }), /已备份/);
+  await assert.rejects(request({ type: 'load', root: a }), /已备份/);
+  const backups = (await readdir(path.join(a, '.mailuo'))).filter(n => n.startsWith('schedule.json.corrupt-'));
+  assert.equal(backups.length, 1);
+
+  await writeFile(path.join(a, '.mailuo', 'schedule.json'), JSON.stringify(emptySchedule()));
+  const first = request({ type: 'task', root: a, revision: 0, value: task });
+  root = b;
+  const second = request({ type: 'version', root: b, revision: 0, value: { name: 'B1', due: task.end } });
+  const [resA, resB] = await Promise.all([first, second]);
+  assert.equal(resA.tasks[0].name, task.name);
+  assert.equal(resB.versions[0].name, 'B1');
+  await request.flush(500);
+});
+
+test('排期导出支持 CSV/Markdown/JSON，处理公式转义、归档过滤、已完成不计超期与文件名安全', () => {
+  let data = emptySchedule();
+  const apply = action => { data = changeSchedule(data, { ...action, revision: data.revision }); };
+  apply({ type: 'version', value: { name: '春节/版:1', due: '2026-12-31' } });
+  apply({ type: 'version', value: { name: '旧归档', due: '2026-12-20' } });
+  apply({ type: 'task', value: { ...task, versionId: 1, name: '=SUM(A1:A2)', note: '第一行\n带|竖线,引号"测"' } });
+  apply({ type: 'task', value: { ...task, versionId: 1, status: 'done', progress: 100, note: '' } });
+  apply({ type: 'task', value: { ...task, versionId: 2, name: '归档任务' } });
+  apply({ type: 'versionArchive', id: 2, value: true });
+  apply({ type: 'task', value: { ...task, versionId: 0, name: '未分配任务' } });
+
+  assert.equal(sanitizeFileName('春节/版:1*?"<>|'), '春节-版-1');
+  assert.equal(buildScheduleFileName({ projectName: 'demo', scopeName: '春节/版:1', ext: 'csv', day: '2026-12-26' }), 'demo-春节-版-1-排期-2026-12-26.csv');
+
+  const csvDefault = formatScheduleCsv(data, { versionId: -1, includeArchived: false });
+  assert.ok(csvDefault.startsWith('\uFEFF'), 'CSV must include UTF-8 BOM');
+  assert.ok(csvDefault.includes("'=SUM(A1:A2)"), 'CSV must neutralize formula injection');
+  assert.ok(csvDefault.includes('"第一行\n带|竖线,引号""测"""'), 'CSV must escape quotes and newlines');
+  assert.ok(csvDefault.includes(',是,,'), 'unfinished task past due should be overdue');
+  assert.ok(csvDefault.includes(',否,,'), 'done task past due should not be overdue');
+  assert.ok(!csvDefault.includes('归档任务'), 'archived version excluded by default');
+  assert.ok(csvDefault.includes('未分配任务'), 'unassigned tasks included in all-versions export');
+
+  const csvAll = formatScheduleCsv(data, { versionId: -1, includeArchived: true });
+  assert.ok(csvAll.includes('归档任务') && csvAll.includes('已归档'));
+
+  const md = formatScheduleMarkdown(data, { projectName: 'demo', versionId: 1, day: '2026-12-26' });
+  assert.ok(md.includes('# demo · 任务排期') && md.includes('## 春节/版:1') && md.includes('1 项超期'));
+  assert.ok(md.includes('第一行<br>带\\|竖线,引号"测"'));
+  assert.ok(!md.includes('归档任务') && !md.includes('未分配任务'));
+
+  const jsonBackup = JSON.parse(formatScheduleJson(data, { versionId: -1, includeArchived: true }));
+  assert.deepEqual(jsonBackup, data);
+  const jsonSingle = JSON.parse(formatScheduleJson(data, { versionId: 1, day: '2026-12-26' }));
+  assert.equal(jsonSingle.versions.length, 1);
+  assert.equal(jsonSingle.tasks.length, 2);
 });

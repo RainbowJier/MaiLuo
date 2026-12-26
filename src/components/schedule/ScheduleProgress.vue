@@ -15,13 +15,16 @@ const preview = computed(() => {
 });
 
 function beforeToggle(event) {
+  const panel = menu.value;
   if (event.newState !== 'open') {
     removeListeners();
+    if (panel) panel.style.visibility = '';
     return;
   }
   window.addEventListener('resize', positionMenu);
   window.addEventListener('scroll', positionMenu, true);
   draft.value = props.task.progress;
+  if (panel) panel.style.visibility = 'hidden';
   requestAnimationFrame(positionMenu);
 }
 
@@ -36,7 +39,9 @@ function positionMenu() {
   if (!panel?.matches(':popover-open')) return;
   const rect = trigger.value.getBoundingClientRect();
   const viewport = trigger.value.closest('.sc-viewport');
-  if (rect.bottom < viewport.querySelector('.sc-calendar').getBoundingClientRect().bottom || rect.top > viewport.getBoundingClientRect().bottom) {
+  const vpRect = viewport.getBoundingClientRect();
+  const calBottom = viewport.querySelector('.sc-calendar').getBoundingClientRect().bottom;
+  if (rect.bottom < calBottom || rect.top > vpRect.bottom || rect.right < vpRect.left || rect.left > vpRect.right) {
     panel.hidePopover();
     return;
   }
@@ -44,6 +49,7 @@ function positionMenu() {
     ? rect.bottom + 6 : rect.top - panel.offsetHeight - 6;
   panel.style.left = `${Math.max(8, Math.min(rect.left - 14, window.innerWidth - panel.offsetWidth - 8))}px`;
   panel.style.top = `${Math.max(8, top)}px`;
+  panel.style.visibility = 'visible';
 }
 
 function save() {
@@ -64,7 +70,8 @@ function save() {
       <input v-model.number="draft" type="number" min="0" max="100" step="1" required autofocus
              aria-label="进度百分比" data-testid="schedule-percent" />%
     </div>
-    <input v-model.number="draft" type="range" min="0" max="100" step="1" aria-label="调整进度" />
+    <input :value="valid ? draft : task.progress" type="range" min="0" max="100" step="1" aria-label="调整进度"
+           @input="draft = Number($event.target.value)" />
     <div class="row presets">
       <button v-for="n in [0, 25, 50, 75, 100]" :key="n" type="button" @click="draft = n">{{ n }}%</button>
     </div>
