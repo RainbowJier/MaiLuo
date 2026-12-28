@@ -1,13 +1,25 @@
-.schedule { --sc-line: var(--border-soft); font-variant-numeric: tabular-nums; }
+.schedule {
+  --sc-line: var(--border-soft); font-variant-numeric: tabular-nums;
+  --sc-rest: color-mix(in srgb, var(--text-secondary) 6%, transparent);
+  --sc-holiday: color-mix(in srgb, var(--accent) 10%, transparent);
+  --sc-makeup: color-mix(in srgb, var(--green) 8%, transparent);
+}
 .sc-tools, .sc-tabs, .sc-release-inner, .sc-name, .sc-legend, .sc-drawer form header, .sc-drawer form footer { display: flex; align-items: center; gap: 12px; }
-.sc-tools { flex: none; padding: 14px var(--rail-x) 10px; gap: 6px; flex-wrap: nowrap; }
+.sc-tools { flex: none; padding: 14px var(--rail-x) 10px; gap: 6px; flex-wrap: wrap; }
+.sc-range-short { display: none; }
 .sc-tools h2 { font-size: 20px; letter-spacing: -0.02em; margin-right: 4px; white-space: nowrap; }
 .sc-span-meta { flex: none; font-size: 12px; color: var(--text-secondary); padding: 2px 8px; border-radius: 999px; background: var(--bg-card-2); margin-right: 4px; white-space: nowrap; }
 .sc-tools .btn-secondary { padding: 7px 12px; }
 .sc-tools .sc-version { margin-left: auto; min-width: 145px; max-width: 230px; }
-.sc-tabs { position: relative; flex: none; padding: 0 var(--rail-x); gap: 20px; border-bottom: 1px solid var(--sc-line); }
+.sc-tabs { position: relative; flex-wrap: wrap; row-gap: 0; flex: none; padding: 0 var(--rail-x); column-gap: 20px; border-bottom: 1px solid var(--sc-line); }
 .sc-tabs-right { margin-left: auto; display: flex; align-items: center; gap: 8px; padding-bottom: 6px; flex: none; }
 .sc-tabs-right .app-select-trigger { min-width: 82px; font-size: 12.5px; }
+.sc-tabs-right .sc-person { max-width: 126px; }
+.sc-tabs-right .sc-person.filtered { color: var(--accent-dark); background: var(--accent-soft); border-color: var(--accent); }
+@container workspace (max-width: 960px) {
+  .sc-tabs-right { order: -1; flex-basis: 100%; padding: 4px 0; }
+  .sc-tabs-right input { margin-left: auto; }
+}
 .sc-tabs-indicator {
   position: absolute; bottom: -1px; left: 0; height: 2px; border-radius: 2px 2px 0 0;
   background: var(--accent); pointer-events: none;
@@ -41,7 +53,7 @@
 .sc-sheet.is-dense .sc-day b { font-size: 12.5px; }
 .sc-day.week-start { border-left: 1.5px solid var(--border); }
 .sc-line { display: grid; grid-template-columns: var(--sc-left) minmax(0,1fr); height: 49px; border-bottom: 1px solid var(--sc-line); }
-.sc-calendar { position: sticky; top: 0; z-index: 3; height: 64px; background: var(--bg-main); border-bottom: 1px solid var(--border); color: var(--text-secondary); font-weight: 600; }
+.sc-calendar { position: sticky; top: 0; z-index: 3; height: 76px; background: var(--bg-main); border-bottom: 1px solid var(--border); color: var(--text-secondary); font-weight: 600; }
 .sc-name { position: sticky; left: 0; z-index: 1; min-width: 0; padding: 0 12px 0 var(--rail-x); border-right: 1px solid var(--border); font-size: 13px; justify-content: space-between; gap: 5px; background: var(--bg-main); }
 .sc-calendar .sc-name { z-index: 4; background: var(--bg-main); font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
 .sc-calendar .sc-h-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -57,9 +69,25 @@
 }
 .sc-calendar .sc-name-resizer::after { top: 18px; bottom: 18px; background: var(--border); opacity: .85; }
 .sc-days { display: grid; grid-template-columns: repeat(var(--days),minmax(0,1fr)); grid-template-rows: 100%; min-width: 0; }
-.sc-day { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--text-secondary); font-size: 12px; font-weight: 400; border-right: 1px solid color-mix(in srgb,var(--border) 42%, transparent); position: relative; transition: background-color var(--dur-fast) var(--ease-out); }
+.sc-day { font-family: inherit; border: 0; padding: 0; min-width: 0; background: transparent; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--text-secondary); font-size: 12px; font-weight: 400; border-right: 1px solid color-mix(in srgb,var(--border) 42%, transparent); position: relative; transition: background-color var(--dur-fast) var(--ease-out); }
+.sc-day:enabled { cursor: pointer; }
+.sc-day:enabled:is(:hover, :focus-visible) {
+  color: var(--accent-dark); background: var(--accent-soft); box-shadow: inset 0 -2px var(--accent); outline-offset: -2px;
+}
+.sc-day:enabled:is(:hover, :focus-visible) span { font-size: 0; }
+.sc-day:enabled:is(:hover, :focus-visible) span::before { content: '＋'; font-size: 15px; font-weight: 600; line-height: 1; }
 .sc-day b { font-weight: 500; color: var(--text-primary); font-size: 13.5px; white-space: nowrap; }
-.sc-day.weekend { background: color-mix(in srgb,var(--bg-card-2) 72%,transparent); }
+.sc-calendar .sc-day { padding-bottom: 15px; }
+.sc-day.rest { background: var(--sc-rest); }
+.sc-day.holiday { background: var(--sc-holiday); color: var(--accent-dark); }
+.sc-day.makeup { background: var(--sc-makeup); color: var(--green); }
+.sc-day small {
+  position: absolute; bottom: 4px; border-radius: 4px; padding: 0 4px;
+  font-size: 10px; line-height: 15px; font-weight: 600; background: var(--sc-rest); color: var(--text-secondary);
+}
+.sc-day.holiday small { background: var(--accent); color: var(--bg-main); }
+.sc-day.makeup small { background: var(--green); color: var(--bg-main); }
+.sc-working-days { white-space: nowrap; color: var(--text-primary); font-weight: 500; }
 .sc-day.due { background: var(--amber-soft); color: var(--amber); }
 .sc-day.today { color: var(--accent-dark); background: color-mix(in srgb,var(--accent-soft) 58%,transparent); }
 .sc-calendar .sc-day.today.due { box-shadow: inset 0 -2px var(--accent); }
@@ -69,15 +97,13 @@
 .sc-task .sc-days {
   --day: calc(100% / var(--days));
   --grid-line: color-mix(in srgb, var(--border) 42%, transparent);
-  --weekend: color-mix(in srgb, var(--bg-card-2) 72%, transparent);
   background-image: var(--sc-markers),
-    repeating-linear-gradient(to right, transparent 0 calc(var(--day) - 1px), var(--grid-line) 0 var(--day)),
-    repeating-linear-gradient(to right, transparent 0 calc(5 * var(--day)), var(--weekend) 0 calc(7 * var(--day)));
+    repeating-linear-gradient(to right, transparent 0 calc(var(--day) - 1px), var(--grid-line) 0 var(--day));
 }
-.sc-release { background: var(--bg-card-2); min-height: 41px; font-size: 13px; border-bottom: 1px solid var(--sc-line); }
-.sc-release-inner { position: sticky; left: 0; width: 100cqw; max-width: 100%; min-height: 41px; padding: 0 var(--rail-x); box-sizing: border-box; }
+.sc-release { background: var(--bg-card-2); min-height: 46px; font-size: 13px; border-bottom: 1px solid var(--sc-line); }
+.sc-release-inner { position: sticky; left: 0; width: 100cqw; max-width: 100%; min-height: 46px; padding: 0 var(--rail-x); box-sizing: border-box; }
 .sc-release button, .sc-release-name { font-size: 14px; font-weight: 600; padding-block: 8px; }
-.sc-release button:first-child, .sc-release-name { max-width: 32%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-release-link, .sc-release-name { max-width: 32%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sc-release-name.has-dot { display: inline-flex; align-items: center; gap: 7px; }
 .sc-group-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--sc-tone, var(--text-secondary)); }
 .sc-week-badge { margin-left: 6px; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-dark); font-size: 11px; font-weight: 600; font-style: normal; }
@@ -88,7 +114,31 @@
 .sc-release button span { margin-left: 10px; }
 .sc-release progress { width: 86px; height: 5px; accent-color: var(--green); }
 .sc-due { margin-left: auto; color: var(--text-secondary); }
-.sc-release .sc-add, .sc-risk { color: var(--accent-dark); font-size: 13px; }
+.sc-risk { color: var(--accent-dark); font-size: 13px; }
+.sc-release .sc-fold { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 6px; margin-right: -5px; }
+.sc-release .sc-fold:hover { background: var(--selected); }
+.sc-fold svg { transition: transform var(--dur-base) var(--ease-out); }
+.sc-fold[aria-expanded=false] svg { transform: rotate(-90deg); }
+.sc-create, .sc-release .sc-add { flex: none; white-space: nowrap; }
+.sc-create { margin-right: 6px; }
+.sc-plus { position: relative; width: 14px; height: 14px; transition: transform var(--dur-base) var(--ease-out); }
+.sc-plus::before, .sc-plus::after { content: ''; position: absolute; inset: 6px 1px; border-radius: 2px; background: currentColor; }
+.sc-plus::after { transform: rotate(90deg); }
+.sc-release .sc-add {
+  display: inline-flex; align-items: center; gap: 5px; padding: 6px 10px; font-size: 12.5px;
+  border-radius: var(--radius-control); color: var(--accent-dark); background: var(--bg-main);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-soft));
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), transform var(--dur-fast), box-shadow var(--dur-fast);
+}
+.sc-release .sc-add:enabled:is(:hover, :focus-visible) {
+  background: var(--accent-soft); border-color: var(--accent); box-shadow: var(--shadow-soft);
+}
+.sc-release .sc-add:disabled { opacity: .5; cursor: not-allowed; }
+@media (prefers-reduced-motion: no-preference) {
+  :is(.sc-create, .sc-add):enabled:hover .sc-plus { transform: rotate(90deg); }
+  .sc-release .sc-add:enabled:hover { transform: translateY(-1px); }
+  .sc-release .sc-add:enabled:active { transform: scale(.96); box-shadow: none; }
+}
 .sc-task .sc-name { padding-left: 4px; }
 .sc-sheet.is-auto-order .sc-task .sc-name { padding-left: var(--rail-x); }
 .sc-sheet.is-auto-order .sc-grip { display: none; }
@@ -144,7 +194,7 @@ html[data-theme="dark"] .sc-task .sc-status.app-select-trigger {
 .sc-task .sc-status.app-select-trigger .app-select-chevron { width: 12px; height: 12px; stroke: currentColor; opacity: .68; }
 .sc-task .sc-status.app-select-trigger.is-open .app-select-chevron { stroke: currentColor; opacity: .9; }
 .sc-status::before, .sc-legend span::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--sc-tone); }
-.sc-task { scroll-margin-top: 70px; }
+.sc-task { scroll-margin-top: 82px; }
 .sc-bar {
   grid-row: 1; align-self: center; height: 30px; margin: 0 3px; min-width: 0; border-radius: 8px;
   position: relative; overflow: hidden; white-space: nowrap; font-size: 12px; font-weight: 600;
@@ -173,7 +223,7 @@ html[data-theme="dark"] .sc-bar {
 .sc-bar::before { content: ''; position: absolute; bottom: 0; left: 0; width: var(--progress); height: 3px; background: var(--sc-tone); transition: width var(--dur-base) var(--ease-out); }
 .sc-jump { display: flex; padding: 4px var(--rail-x); }
 .sc-jump button:last-child:not(:first-child) { margin-left: auto; }
-.sc-legend { padding: 14px var(--rail-x); font-size: 12px; color: var(--text-secondary); border-top: 1px solid var(--sc-line); gap: 18px; }
+.sc-legend { flex-wrap: wrap; row-gap: 6px; padding: 12px var(--rail-x); font-size: 12px; color: var(--text-secondary); border-top: 1px solid var(--sc-line); gap: 18px; }
 .sc-legend span { display: flex; gap: 6px; align-items: center; }
 .sc-legend .sc-project { margin-left: auto; max-width: 32%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; }
 .sc-legend .sc-project::before { display: none; }
@@ -274,7 +324,16 @@ html[data-theme="dark"] .sc-bar {
   .sc-ai-shortcut { display: none; }
 }
 @container workspace (max-width: 900px) {
-  .sc-tabs, .sc-release-inner { gap: 9px; }
+  .sc-tabs, .sc-release-inner { column-gap: 9px; }
+  .sc-tools h2 { font-size: 16px; }
+  .sc-range-full { display: none; }
+  .sc-range-short { display: inline; }
+  .sc-tools, .sc-tabs { padding-inline: 14px; }
+  .sc-calendar .sc-day { font-size: 11px; }
+  .sc-calendar .sc-day.today.due span { font-size: 0; }
+  .sc-calendar .sc-day.today.due:not(:hover, :focus-visible) span::before { content: '交付'; font-size: 11px; }
+  .sc-tools .sc-version { min-width: 110px; max-width: 140px; }
+  .sc-release-inner { padding-inline: 12px; }
   .sc-tabs input { width: 112px; }
   .sc-day b { font-size: 12px; }
   .sc-release progress { width: 56px; }

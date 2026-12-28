@@ -1,12 +1,12 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { addDays, daysBetween } from '../../../shared/schedule.mjs';
+import { addDays, daysBetween, workdaysBetween } from '../../../shared/schedule.mjs';
 
 const props = defineProps({ task: Object, first: String, last: String, today: String, due: String, busy: Boolean });
 const emit = defineEmits(['edit', 'save', 'preview']);
 const preview = ref(null);
 const dates = computed(() => preview.value || props.task);
-const length = computed(() => daysBetween(dates.value.start, dates.value.end) + 1);
+const length = computed(() => workdaysBetween(dates.value.start, dates.value.end));
 const overdue = computed(() => props.due ? daysBetween(props.due, dates.value.end) : 0);
 const span = computed(() => daysBetween(props.first, props.last) + 1);
 const range = computed(() => {
@@ -16,6 +16,7 @@ const range = computed(() => {
 });
 const label = computed(() => {
   if (preview.value) return `${length.value} 天`;
+  if (!length.value && props.task.status === 'todo') return '休';
   if (props.task.status === 'done') return '✓';
   if (props.task.status === 'late') {
     const days = daysBetween(props.task.end, props.today);
@@ -59,7 +60,7 @@ function begin(event) {
       const maxDelta = daysBetween(end, props.last);
       next.end = addDays(end, Math.min(maxDelta, Math.max(minDelta, delta)));
     } else {
-      // 跨周期任务允许部分留在视图外，保留完整工期。
+      // 跨周期任务允许部分留在视图外，保留自然日跨度，工作日数随日期重算。
       const shift = Math.max(daysBetween(end, props.first), Math.min(delta, daysBetween(start, props.last)));
       next.start = addDays(start, shift);
       next.end = addDays(end, shift);
@@ -115,7 +116,7 @@ onBeforeUnmount(() => stop?.());
   <button class="sc-bar" :class="{ dragging: preview }" :style="range" :disabled="busy"
           :data-start="task.start" :data-end="task.end"
           :aria-label="`${task.name}，${task.start} 至 ${task.end}，点击编辑或拖动改期`"
-          :title="preview ? '' : `${task.name} · ${task.start} 至 ${task.end} · ${length} 天`"
+          :title="preview ? '' : `${task.name} · ${task.start} 至 ${task.end} · ${length} 个工作日`"
           @pointerdown="begin" @click="edit">
     <i v-if="task.start >= first" data-edge="start" aria-hidden="true"></i>
     {{ label }}
@@ -123,7 +124,7 @@ onBeforeUnmount(() => stop?.());
   </button>
   <Teleport to="body">
     <div v-if="preview" class="sc-date-tip" :style="tip">
-      {{ preview.start }} 至 {{ preview.end }} · {{ length }} 天
+      {{ preview.start }} 至 {{ preview.end }} · {{ length }} 个工作日
       <span v-if="overdue > 0">超出交付日 {{ overdue }} 天</span>
     </div>
   </Teleport>

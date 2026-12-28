@@ -1,4 +1,4 @@
-import { daysBetween, localDay, taskStates } from './schedule.mjs';
+import { daysBetween, localDay, taskStates, workdaysBetween } from './schedule.mjs';
 
 const INVALID_FILE_CHARS = /[\\/:*?"<>|\u0000-\u001f]+/g;
 
@@ -58,11 +58,11 @@ function escapeCsvCell(value, { neutralize = false } = {}) {
 
 export function formatScheduleCsv(board, { versionId = -1, includeArchived = false } = {}) {
   const { groups } = selectExportGroups(board, { versionId, includeArchived });
-  const header = ['编号', '版本', '计划交付日', '任务名称', '分配人', '状态', '进度(%)', '开始日期', '结束日期', '工期(天)', '是否超期', '归档状态', '备注'];
+  const header = ['编号', '版本', '计划交付日', '任务名称', '分配人', '状态', '进度(%)', '开始日期', '结束日期', '工期(工作日)', '是否超期', '归档状态', '备注'];
   const lines = [header.map(cell => escapeCsvCell(cell)).join(',')];
   for (const g of groups) {
     for (const t of g.tasks) {
-      const duration = daysBetween(t.start, t.end) + 1;
+      const duration = workdaysBetween(t.start, t.end);
       const isOverdue = !!(g.due && t.status !== 'done' && t.end > g.due);
       const row = [
         escapeCsvCell(`T${t.id}`),
@@ -133,11 +133,11 @@ export function formatScheduleMarkdown(board, {
       continue;
     }
     lines.push(
-      '| 编号 | 任务名称 | 分配人 | 状态 | 进度 | 开始日期 | 结束日期 | 工期 | 超期 | 备注 |',
+      '| 编号 | 任务名称 | 分配人 | 状态 | 进度 | 开始日期 | 结束日期 | 工期（工作日） | 超期（自然日） | 备注 |',
       '| --- | --- | --- | --- | ---: | --- | --- | ---: | --- | --- |',
     );
     for (const t of g.tasks) {
-      const duration = daysBetween(t.start, t.end) + 1;
+      const duration = workdaysBetween(t.start, t.end);
       const overdue = g.due && t.status !== 'done' && t.end > g.due ? `超出 ${daysBetween(g.due, t.end)} 天` : '';
       lines.push(`| T${t.id} | ${escapeMdCell(t.name)} | ${escapeMdCell(t.assignee)} | ${taskStates[t.status] || t.status} | ${t.progress}% | ${t.start} | ${t.end} | ${duration} 天 | ${overdue} | ${escapeMdCell(t.note)} |`);
     }

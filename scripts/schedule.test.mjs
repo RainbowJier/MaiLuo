@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { MAX_DAY, MIN_DAY, addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule, validateSchedule } from '../shared/schedule.mjs';
+import { MAX_DAY, MIN_DAY, addDays, calendarDay, localDay, workdaysBetween, workdayEnd, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule, validateSchedule } from '../shared/schedule.mjs';
 import { buildScheduleFileName, formatScheduleCsv, formatScheduleJson, formatScheduleMarkdown, sanitizeFileName } from '../shared/schedule-export.mjs';
 import {
   extractJsonObject,
@@ -16,6 +16,34 @@ import { createScheduleStore } from '../electron/main/schedule-store.mjs';
 import { analyzeScheduleImport } from '../electron/main/schedule-import.mjs';
 
 const task = { name: '准备发布说明', start: '2026-12-31', end: '2027-01-02', note: '手动排期', versionId: 0, status: 'doing', progress: 45 };
+
+test('北京时间跨日，假期和周末不计工期，调休补班计入', () => {
+  assert.equal(localDay(new Date('2026-12-31T15:59:59Z')), '2026-12-31');
+  assert.equal(localDay(new Date('2026-12-31T16:00:00Z')), '2027-01-01');
+  assert.equal(calendarDay('2025-02-01').holiday, '春节');
+  assert.equal(calendarDay('2026-10-10').makeup, true);
+  assert.equal(workdaysBetween('2026-10-01', '2026-10-07'), 0);
+  assert.equal(workdaysBetween('2026-10-08', '2026-10-11'), 3);
+  assert.equal(workdaysBetween('2027-02-05', '2027-02-14'), 1);
+  assert.equal(workdaysBetween('2026-12-28', '2027-01-10'), 9);
+  assert.equal(workdayEnd('2026-12-31', 2), '2027-01-04');
+  assert.equal(workdayEnd('2026-10-01', 3), '2026-10-10');
+  assert.equal(calendarDay('2028-01-01').known, false);
+  assert.equal(workdaysBetween('2028-01-01', '2028-01-07'), 5);
+  assert.throws(() => workdayEnd(MAX_DAY, 2), /超出/);
+});
+
+test('按工作日推算导入工期并保留手填日期，导出工期扣除放假日', () => {
+  const plan = normalizeScheduleImportPlan({ tasks: [
+    { name: '跨年', start: task.start, durationWorkdays: 2, end: '' },
+    { ...task, durationWorkdays: 2 },
+  ] }, emptySchedule());
+  assert.equal(plan.tasks[0].end, '2027-01-04');
+  assert.equal(plan.tasks[1].end, task.end);
+  const data = changeSchedule(emptySchedule(), { type: 'task', revision: 0, value: task });
+  assert.match(formatScheduleCsv(data), /2026-12-31,2027-01-02,1,/);
+  assert.ok(formatScheduleMarkdown(data).includes('2027-01-02 | 1 天 |'));
+});
 
 test('排期按自然日计算，跨年与闰日正确', () => {
   assert.equal(weekStart('2027-01-03'), '2026-12-28');

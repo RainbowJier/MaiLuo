@@ -5,10 +5,8 @@ const MIN_DAY_MS = Date.parse(MIN_DAY);
 const MAX_DAY_MS = Date.parse(MAX_DAY);
 export const emptySchedule = () => ({ schema: 1, revision: 0, taskSeq: 0, versions: [], tasks: [] });
 
-// 用本地日期定位今天，日历运算只处理日期，避免夏令时和时区导致日期偏移。
-export function localDay(date = new Date()) {
-  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
-}
+export { localDay, calendarDay, workdaysBetween, workdayEnd } from './schedule-calendar.mjs';
+
 export function validDay(day) {
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
   if (day < MIN_DAY || day > MAX_DAY) return false;

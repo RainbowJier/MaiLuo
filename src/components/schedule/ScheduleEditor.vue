@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { MAX_DAY, MIN_DAY, daysBetween, taskStates, withProgress, withStatus } from '../../../shared/schedule.mjs';
+import {
+  MAX_DAY, MIN_DAY, calendarDay, daysBetween, taskStates, validDay, withProgress, withStatus, workdaysBetween,
+} from '../../../shared/schedule.mjs';
 import { askConfirm, confirmState } from '../../ui/confirm.js';
 import { useDelayedBusy } from '../../ui/waiting.js';
 import AppSelect from '../AppSelect.vue';
@@ -25,6 +27,19 @@ const dirtyVersion = computed(() => editingVersion.value && (
 ));
 const isStaleError = computed(() => !!props.error && props.error.includes('重新加载'));
 const invalidRange = computed(() => !versionForm.value && draft.value.start && draft.value.end && draft.value.end < draft.value.start);
+
+const durationHint = computed(() => {
+  const { start, end } = draft.value;
+  if (!validDay(start) || !validDay(end) || invalidRange.value) return '';
+  const label = `工期 ${workdaysBetween(start, end)} 个工作日`;
+  const endYear = Number(end.slice(0, 4));
+  for (let year = Number(start.slice(0, 4)); year <= endYear; year++) {
+    if (!calendarDay(`${String(year).padStart(4, '0')}-01-01`).known) {
+      return `${label} · 未知年份仅按周末估算`;
+    }
+  }
+  return label;
+});
 
 const taskVersions = computed(() => (props.versions || []).filter(v =>
   !v.archived || (props.editor?.id && v.id === props.editor.value.versionId)
@@ -180,6 +195,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                   <label>结束日期<input v-model="draft.end" type="date" required :min="draft.start || MIN_DAY" :max="MAX_DAY" data-testid="schedule-end" /></label>
                 </div>
                 <p v-if="invalidRange" class="sc-error" role="alert">结束日期不能早于开始日期</p>
+                <p v-else-if="durationHint" class="duration-hint" role="status">{{ durationHint }}</p>
                 <div class="sc-pair">
                   <label>任务状态
                     <AppSelect block aria-label="任务状态" :model-value="draft.status" :options="stateOptions" :disabled="busy"
@@ -213,6 +229,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 </template>
 
 <style scoped>
+.duration-hint { margin: -11px 0 0; color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .version-counts, .version-actions { color: var(--text-secondary); font-size: 13px; }
 .version-counts { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 .version-actions { display: grid; justify-items: start; gap: 10px; margin-top: 12px; padding-top: 20px; border-top: 1px solid var(--border-soft); }

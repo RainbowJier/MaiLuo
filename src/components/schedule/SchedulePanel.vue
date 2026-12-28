@@ -11,12 +11,12 @@ function loadLeftWidth() {
     return null;
   }
 }
-const savedView = { root: '', version: -1, first: '', span: 14, filter: '', query: '', groupBy: 'version', sortBy: 'manual', leftWidth: null };
+const savedView = { root: '', version: -1, first: '', span: 14, filter: '', person: '', query: '', groupBy: 'version', sortBy: 'manual', leftWidth: null };
 </script>
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
-import { MAX_DAY, MIN_DAY, addDays, changeSchedule, daysBetween, localDay, taskStates, weekStart } from '../../../shared/schedule.mjs';
+import { MAX_DAY, MIN_DAY, addDays, calendarDay, changeSchedule, daysBetween, localDay, workdaysBetween, taskStates, weekStart } from '../../../shared/schedule.mjs';
 import { S, showToast } from '../../store.js';
 import { useDelayedBusy, useSpinnerTurn } from '../../ui/waiting.js';
 import { useSlidingIndicator } from '../../ui/sliding-indicator.js';
@@ -53,6 +53,7 @@ const first = ref(restore && savedView.first ? savedView.first : weekStart(today
 const span = ref(restore ? savedView.span : 14);
 const version = ref(restore ? savedView.version : -1);
 const filter = ref(restore ? savedView.filter : '');
+const person = ref(restore ? savedView.person : '');
 const query = ref(restore ? savedView.query : '');
 const groupBy = ref(restore ? savedView.groupBy : 'version');
 const sortBy = ref(restore ? savedView.sortBy : 'manual');
@@ -111,10 +112,30 @@ const groups = computed(() => {
   }
   return [...map.values()];
 });
+const scopedGroups = computed(() => groups.value.filter(g => version.value === -1 ? !g.archived : g.id === version.value));
+// 人员选项不随搜索、状态和日期变化，避免筛选后丢失切换入口。
+const people = computed(() => {
+  const names = new Set();
+  for (const group of scopedGroups.value) {
+    for (const task of group.tasks) if (task.assignee) names.add(task.assignee);
+  }
+  return [
+    { value: '', label: '全部人员' },
+    { value: 'unassigned', label: '未指派' },
+    ...[...names].sort((a, b) => a.localeCompare(b, 'zh-CN')).map(name => ({ value: `person:${name}`, label: name })),
+  ];
+});
+watch(people, options => {
+  if (board.value && !options.some(option => option.value === person.value)) person.value = '';
+});
+const selectedName = computed(() => person.value.startsWith('person:') ? person.value.slice(7) : '');
+const matchesPerson = task => !person.value || (task.assignee || '') === selectedName.value;
 const matching = computed(() => {
   const search = query.value.trim().toLowerCase();
-  return groups.value.filter(g => version.value === -1 ? !g.archived : g.id === version.value).map(g => ({
-    ...g, matches: g.tasks.filter(t => t.name.toLowerCase().includes(search) || (t.assignee || '未指派').toLowerCase().includes(search)),
+  return scopedGroups.value.map(g => ({
+    ...g, matches: g.tasks.filter(t => matchesPerson(t) && (
+      !search || t.name.toLowerCase().includes(search) || (t.assignee || '未指派').toLowerCase().includes(search)
+    )),
   }));
 });
 const allBounds = computed(() => {
@@ -156,6 +177,11 @@ const rangeHeading = computed(() => {
     ? `${dateLabel(viewFirst.value)} – ${dateLabel(viewLast.value)}`
     : `${fullDateLabel(viewFirst.value)} – ${fullDateLabel(viewLast.value)}`;
 });
+const calendarDays = computed(() => {
+  const count = daysBetween(viewFirst.value, viewLast.value) + 1;
+  return Array.from({ length: count }, (_, i) => calendarDay(addDays(viewFirst.value, i)));
+});
+const estimated = computed(() => calendarDays.value.some(d => !d.known));
 const days = computed(() => {
   const list = [];
   const drag = dragRange.value;
@@ -165,13 +191,16 @@ const days = computed(() => {
     const day = addDays(viewFirst.value, index);
     if (index > 0 && day === list[index - 1].day) break;
     const dow = new Date(day).getUTCDay();
+    const { rest, holiday, makeup, known } = calendarDays.value[index];
+    const kind = holiday ? `${holiday}放假` : makeup ? '调休补班' : rest ? '周末休息' : '工作日';
     const isToday = day === today.value;
     const due = day === selected.value?.due;
     const inDrag = !!(drag && day >= drag.start && day <= drag.end);
     list.push({
-      day,
+      day, holiday, badge: makeup ? '班' : rest ? '休' : '',
+      description: `${day} 周${'日一二三四五六'[dow]} · ${kind}${known ? '' : '（仅按周末估算）'}${due ? ' · 交付' : ''}`,
       classes: {
-        weekend: dow === 0 || dow === 6,
+        rest, holiday: !!holiday, makeup,
         due,
         today: isToday,
         'in-drag': inDrag,
@@ -218,7 +247,7 @@ const displayed = computed(() => {
       key: `v:${g.id}`,
       kind: 'version',
       rows: sortTasks(g.matches.filter(t => inRange(t) && (!filter.value || t.status === filter.value))),
-    })).filter(g => g.rows.length || version.value !== -1 || (!g.tasks.length && g.id && !filter.value && !query.value));
+    })).filter(g => g.rows.length || version.value !== -1 || (!g.tasks.length && g.id && !person.value && !filter.value && !query.value));
   }
   const visible = matching.value.flatMap(g => g.matches.filter(t => inRange(t) && (!filter.value || t.status === filter.value)));
   if (!visible.length) return [];
@@ -274,6 +303,7 @@ const displayed = computed(() => {
       key: `w:${wk}`,
       id: version.value === -1 ? 0 : version.value,
       kind: 'week',
+      week: wk,
       isCurrentWeek: wk === currentWeek,
       name: label,
       due: null,
@@ -298,7 +328,7 @@ const outside = computed(() => {
 const { indicatorStyle: tabIndicatorStyle, indicatorReady: tabIndicatorReady } = useSlidingIndicator(
   tabsRef,
   'button[aria-pressed="true"]',
-  () => [filter.value, !!board.value, counts.value[''], version.value, span.value, groupBy.value, sortBy.value],
+  () => [filter.value, !!board.value, counts.value[''], version.value, person.value, span.value, groupBy.value, sortBy.value],
 );
 
 const effectiveLeftWidth = computed(() => {
@@ -314,7 +344,7 @@ const sheetStyle = computed(() => {
 });
 // 每行复用同一组背景，避免为每个任务重复创建整套日期节点。
 const trackStyle = computed(() => {
-  const count = days.value.length;
+  const count = calendarDays.value.length;
   const layers = [];
   const markers = [[today.value, 'color-mix(in srgb, var(--accent-soft) 58%, transparent)'], [selected.value?.due, 'var(--amber-soft)']];
   for (const [date, color] of markers) {
@@ -328,7 +358,20 @@ const trackStyle = computed(() => {
     }
     layers.push(`linear-gradient(to right, transparent ${start}%, ${color} ${start}% ${end}%, transparent 0)`);
   }
-  return { '--sc-markers': layers.join(', ') || 'none' };
+  const stops = [];
+  let previous;
+  calendarDays.value.forEach(({ holiday, makeup, rest }, index) => {
+    const color = holiday ? 'var(--sc-holiday)' : makeup ? 'var(--sc-makeup)' : rest ? 'var(--sc-rest)' : 'transparent';
+    if (color !== previous) {
+      const edge = `${index * 100 / count}%`;
+      if (previous) stops.push(`${previous} ${edge}`);
+      stops.push(`${color} ${edge}`);
+      previous = color;
+    }
+  });
+  stops.push(`${previous} 100%`);
+  layers.push(`linear-gradient(to right, ${stops.join(', ')})`);
+  return { '--sc-markers': layers.join(', ') };
 });
 const moving = ref(null);
 const insertion = ref(null);
@@ -554,7 +597,7 @@ function changeSpan(value) {
     });
     return;
   }
-  const tasks = matching.value.flatMap(g => g.tasks);
+  const tasks = matching.value.flatMap(g => g.matches);
   if (tasks.length && !tasks.some(t => t.end >= first.value && t.start <= addDays(first.value, Number(value) - 1))) {
     const target = (today.value >= viewFirst.value && today.value <= viewLast.value) ? today.value : tasks[0].start;
     first.value = weekStart(target);
@@ -572,7 +615,7 @@ function chooseVersion(value, keepPeriod = false) {
     if (!keepPeriod && isAllSpan.value) nextTick(() => viewport.value?.scrollTo(0, 0));
     return;
   }
-  const tasks = matching.value.flatMap(g => g.tasks);
+  const tasks = matching.value.flatMap(g => g.matches);
   setPeriod(today.value);
   if (tasks.length && !tasks.some(t => t.end >= viewFirst.value && t.start <= viewLast.value)) {
     const distance = t => today.value < t.start
@@ -582,12 +625,40 @@ function chooseVersion(value, keepPeriod = false) {
     setPeriod(today.value > nearest.end ? nearest.end : nearest.start);
   }
 }
-function openTask(versionId, task, defaultStatus = 'todo') {
-  if (busy.value) return;
-  const day = today.value >= viewFirst.value && today.value <= viewLast.value ? today.value : viewFirst.value;
-  editor.value = { type: 'task', id: task?.id, value: task ? { ...task } : {
-    name: '', assignee: '', versionId: versionId ?? 0, start: day, end: day, status: defaultStatus, progress: defaultStatus === 'done' ? 100 : 0, note: '',
+const collapsed = ref(new Set());
+watch([version, groupBy, person, query, filter, span, first], () => collapsed.value.clear());
+function toggleGroup(key) {
+  if (collapsed.value.has(key)) collapsed.value.delete(key);
+  else collapsed.value.add(key);
+}
+function createTask(group, date) {
+  if (busy.value || selected.value?.archived || group?.archived) return;
+  const inView = today.value >= viewFirst.value && today.value <= viewLast.value;
+  const start = date ?? (group?.week && !group.isCurrentWeek ? group.week : inView ? today.value : viewFirst.value);
+  const status = group?.status || filter.value || 'todo';
+  const versionId = group?.id ?? selected.value?.id ?? 0;
+  editor.value = { type: 'task', value: {
+    name: '', assignee: selectedName.value, versionId, start, end: start, status, progress: status === 'done' ? 100 : 0, note: '',
   } };
+}
+function editTask(task) {
+  if (!busy.value) editor.value = { type: 'task', id: task.id, value: { ...task } };
+}
+async function revealTask(task) {
+  if (!inRange(task)) setPeriod(task.start, { exitAll: true });
+  const group = displayed.value.find(g => g.rows.some(row => row.id === task.id));
+  if (group) collapsed.value.delete(group.key);
+  await nextTick();
+  const row = viewport.value?.querySelector(`[data-task="${task.id}"]`);
+  if (!row) return;
+  row.querySelector('.sc-edit')?.focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (isAllSpan.value) scrollToDay(task.start, 'center');
+  if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    for (const cell of row.children) {
+      cell.animate([{ backgroundColor: 'var(--accent-soft)' }, { backgroundColor: 'var(--accent-soft)', offset: 0.35 }, {}], { duration: 1400 });
+    }
+  }
 }
 function closeEditor() {
   if (busy.value) return;
@@ -678,9 +749,9 @@ async function request(action) {
       const t = data.tasks.find(t => t.id === (action.id ?? data.taskSeq));
       if (version.value !== -1) version.value = t.versionId;
       filter.value = query.value = '';
-      if (t.end < viewFirst.value || t.start > viewLast.value) setPeriod(t.start);
-      await nextTick();
-      viewport.value?.querySelector(`[data-task="${t.id}"]`)?.scrollIntoView({ block: 'nearest' });
+      if (!matchesPerson(t)) person.value = '';
+      freshLoad.value = false;
+      await revealTask(t);
     }
   } catch (e) {
     error.value = cleanError(e);
@@ -719,14 +790,8 @@ async function commitAiImport({ payload, warnings = [], onSuccess, onFailure }) 
       version.value = targetVersions.length === 1 ? targetVersions[0] : -1;
     }
     filter.value = query.value = '';
-    if (addedTasks.length && !addedTasks.some(t => t.end >= viewFirst.value && t.start <= viewLast.value)) {
-      const earliest = addedTasks.reduce((min, t) => (t.start < min ? t.start : min), addedTasks[0].start);
-      setPeriod(earliest);
-    }
-    await nextTick();
-    if (addedTasks[0]) {
-      viewport.value?.querySelector(`[data-task="${addedTasks[0].id}"]`)?.scrollIntoView({ block: 'nearest' });
-    }
+    if (addedTasks.some(t => !matchesPerson(t))) person.value = '';
+    if (addedTasks.length) await revealTask(addedTasks[0]);
 
     let message;
     if (addedVersions.length) {
@@ -765,7 +830,7 @@ onUnmounted(() => {
   clearTimeout(shakeTimer);
   Object.assign(savedView, {
     root: props.root, version: version.value, first: first.value,
-    span: span.value, filter: filter.value, query: query.value,
+    span: span.value, filter: filter.value, person: person.value, query: query.value,
     groupBy: groupBy.value, sortBy: sortBy.value, leftWidth: leftWidth.value,
   });
 });
@@ -784,6 +849,10 @@ onUnmounted(() => {
         <span class="crumb-tag">项目排期</span>
       </div>
       <div class="detail-actions">
+        <button v-if="board && !selected?.archived" class="btn-primary sc-create" data-testid="schedule-create"
+                :disabled="busy" aria-haspopup="dialog" @click="createTask()">
+          <i class="sc-plus" aria-hidden="true" />新建任务
+        </button>
         <button v-if="board" class="btn-icon" title="重新加载排期" aria-label="重新加载排期" :disabled="busy" @click="request({ type: 'load' })">
           <svg :class="{ 'spin-icon': reloadSpinning }" width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M16.5 8A6.5 6.5 0 1 0 17 12" /><path d="M17 4v4h-4" />
@@ -823,9 +892,12 @@ onUnmounted(() => {
 
     <template v-else-if="board">
       <div class="sc-tools">
-        <h2 :title="isAllSpan ? `全部时间 · 共 ${days.length} 天` : undefined">{{ rangeHeading }}</h2>
+        <h2 :title="rangeHeading">
+          <span class="sc-range-full">{{ rangeHeading }}</span>
+          <span class="sc-range-short">{{ viewFirst.slice(5).replace('-', '/') }} – {{ viewLast.slice(5).replace('-', '/') }}</span>
+        </h2>
         <small v-if="isAllSpan" class="sc-span-meta">共 {{ days.length }} 天<template v-if="allBounds.clipped"> · 已截取前 {{ MAX_ALL_DAYS }} 天</template></small>
-        <button v-for="dir in [-1, 1]" :key="dir" class="btn-icon" :disabled="dir < 0 ? !canPrev : !canNext" :title="isAllSpan ? '全部时间模式下自动覆盖所有任务' : (dir < 0 ? '上一个周期' : '下一个周期')" @click="setPeriod(addDays(viewFirst, Number(span) * dir))">
+        <button v-for="dir in isAllSpan ? [] : [-1, 1]" :key="dir" class="btn-icon" :disabled="dir < 0 ? !canPrev : !canNext" :title="dir < 0 ? '上一个周期' : '下一个周期'" @click="setPeriod(addDays(viewFirst, Number(span) * dir))">
           <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6" fill="none"><path :d="dir < 0 ? 'M10 3 5 8l5 5' : 'M6 3l5 5-5 5'"/></svg>
         </button>
         <button class="btn-secondary" @click="goToday">今天</button>
@@ -845,9 +917,11 @@ onUnmounted(() => {
         <span class="sc-tabs-indicator" :class="{ 'is-ready': tabIndicatorReady }" :style="tabIndicatorStyle" aria-hidden="true" />
         <button v-for="tab in tabs" :key="tab.value" :aria-pressed="filter === tab.value" @click="filter = tab.value">{{ tab.label }} <span>{{ counts[tab.value] }}</span></button>
         <div class="sc-tabs-right">
+          <AppSelect v-model="person" size="sm" test-id="schedule-person" aria-label="按分配人筛选"
+                     class="sc-person" :class="{ filtered: person }" :menu-min-width="160" :options="people" />
           <AppSelect v-model="groupBy" size="sm" test-id="schedule-group" aria-label="分组方式" :menu-min-width="112" :options="groupOptions" />
           <AppSelect v-model="sortBy" size="sm" test-id="schedule-sort" aria-label="排序方式" :menu-min-width="124" :options="sortOptions" />
-          <input v-model="query" type="search" aria-label="搜索任务或分配人" placeholder="搜索任务或分配人" />
+          <input v-model="query" type="search" aria-label="搜索任务或分配人" placeholder="任务或分配人" />
         </div>
       </div>
       <div ref="viewport" class="sc-viewport">
@@ -867,13 +941,22 @@ onUnmounted(() => {
               <span class="sc-h-progress">进度</span>
             </div>
             <div class="sc-days">
-              <div v-for="d in days" :key="d.day" class="sc-day" :class="d.classes" :data-day="d.day" :title="d.day"><span>{{ d.label }}</span><b>{{ d.number }}</b></div>
+              <button v-for="d in days" :key="d.day" class="sc-day" :class="d.classes" :data-day="d.day"
+                      :disabled="busy || selected?.archived" :title="selected?.archived ? d.description : `${d.description} · 新建任务`"
+                      :aria-label="selected?.archived ? d.description : `${d.description}，新建任务`" @click="createTask(null, d.day)">
+                <span>{{ d.label }}</span><b>{{ d.number }}</b>
+                <small v-if="d.badge" aria-hidden="true">{{ d.badge }}</small>
+              </button>
             </div>
           </div>
           <section v-for="g in displayed" :key="g.key">
             <div class="sc-release">
               <div class="sc-release-inner">
-                <button v-if="g.kind === 'version' && version === -1" :title="g.name" :disabled="busy" @click="chooseVersion(g.id)">{{ g.name }}<span>›</span></button>
+                <button v-if="g.rows.length" class="sc-fold" :aria-expanded="!collapsed.has(g.key)"
+                        :aria-label="`${collapsed.has(g.key) ? '展开' : '收起'}${g.name}`" @click="toggleGroup(g.key)">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+                </button>
+                <button v-if="g.kind === 'version' && version === -1" class="sc-release-link" :title="g.name" :disabled="busy" @click="chooseVersion(g.id)">{{ g.name }}<span>›</span></button>
                 <strong v-else class="sc-release-name" :class="{ 'has-dot': g.kind === 'status' }" :title="g.name">
                   <i v-if="g.kind === 'status'" class="sc-group-dot" :class="g.status" aria-hidden="true" />
                   {{ g.name }}
@@ -890,8 +973,11 @@ onUnmounted(() => {
                   <template v-else-if="g.kind === 'status'">按状态自动分组</template>
                   <template v-else>平铺视图</template>
                 </span>
-                <span v-if="g.archived">已归档</span>
-                <button v-else-if="g.kind === 'version' || g.kind === 'none' || g.kind === 'status'" class="sc-add" :disabled="busy" data-testid="schedule-add" @click="openTask(g.id, null, g.kind === 'status' ? g.status : 'todo')">＋ 新建任务</button>
+                <span v-if="g.archived || selected?.archived">已归档</span>
+                <button v-else class="sc-add" :disabled="busy" data-testid="schedule-add" aria-haspopup="dialog"
+                        :title="`在「${g.name}」中新建任务`" @click="createTask(g)">
+                  <i class="sc-plus" aria-hidden="true" />新建任务
+                </button>
                 <button v-if="g.kind === 'version' && g.id" class="sc-manage" :disabled="busy" title="管理版本" :aria-label="`管理版本 ${g.name}`" data-testid="schedule-manage" @click="manageVersion(g)">
                   <svg width="18" height="16" viewBox="0 0 18 16" fill="currentColor" aria-hidden="true"><circle v-for="x in [3,9,15]" :key="x" :cx="x" cy="8" r="1.3"/></svg>
                 </button>
@@ -900,7 +986,7 @@ onUnmounted(() => {
             <div v-if="!g.rows.length" class="sc-version-empty">
               {{ g.tasks.length ? '当前筛选或日期范围内没有任务' : '当前版本暂无任务' }}
             </div>
-            <TransitionGroup name="list-flip" tag="div">
+            <TransitionGroup v-if="!collapsed.has(g.key)" name="list-flip" tag="div">
               <div v-for="(t, index) in g.rows" :key="t.id" class="sc-line sc-task" :data-task="t.id"
                    :style="freshLoad ? { '--stagger-i': index } : undefined"
                    :class="[
@@ -921,7 +1007,7 @@ onUnmounted(() => {
                       <circle v-for="n in 6" :key="n" :cx="n % 2 ? 4.5 : 9.5" :cy="4 + Math.floor((n - 1) / 2) * 5" r="1.25" />
                     </svg>
                   </button>
-                  <button class="sc-edit" :title="`${t.name} · ${t.assignee || '未指派'} · ${versionMap.get(t.versionId)?.name || '未分配'}`" @click="openTask(t.versionId, t)">
+                  <button class="sc-edit" :title="`${t.name} · ${t.assignee || '未指派'} · ${versionMap.get(t.versionId)?.name || '未分配'}`" @click="editTask(t)">
                     <small>T{{ t.id }}</small>
                     <span>{{ t.name }}</span>
                     <em class="sc-assignee" :title="t.assignee || '未指派'">
@@ -940,7 +1026,7 @@ onUnmounted(() => {
                 </div>
                 <div class="sc-days" :style="trackStyle">
                   <ScheduleBar :task="t" :first="viewFirst" :last="days[days.length - 1].day" :today="today" :due="g.kind === 'version' ? g.due : versionMap.get(t.versionId)?.due" :busy="busy"
-                               @edit="openTask(t.versionId, t)" @preview="dragRange = $event" @save="optimisticRequest({ type: 'dates', id: t.id, value: $event })" />
+                               @edit="editTask(t)" @preview="dragRange = $event" @save="optimisticRequest({ type: 'dates', id: t.id, value: $event })" />
                 </div>
               </div>
             </TransitionGroup>
@@ -956,8 +1042,8 @@ onUnmounted(() => {
           <h3>{{ board.tasks.length ? '当前范围内没有匹配的任务' : '还没有排期任务' }}</h3>
           <p v-if="!board.tasks.length">可以直接创建任务、在版本下拉框中新建版本，或粘贴计划由 AI 一键导入。</p>
           <div v-if="version === -1" class="sc-empty-actions">
-            <button class="btn-secondary" data-testid="schedule-empty-add" @click="openTask(0)">＋ 新建任务</button>
-            <button class="btn-primary" data-testid="schedule-empty-ai" @click="aiImportOpen = true">AI 一键导入</button>
+            <button class="btn-primary sc-create" data-testid="schedule-empty-add" :disabled="busy" @click="createTask()"><i class="sc-plus" aria-hidden="true" />新建任务</button>
+            <button class="btn-secondary" data-testid="schedule-empty-ai" @click="aiImportOpen = true">AI 一键导入</button>
           </div>
         </div>
       </div>
@@ -968,7 +1054,9 @@ onUnmounted(() => {
       <footer class="sc-legend">
         <span v-for="s in states" :key="s.value" :class="s.value">{{ s.label }}</span>
         <span class="sc-project" :title="root">{{ projectName }}</span>
-        <time>{{ today }}</time>
+        <strong class="sc-working-days">{{ workdaysBetween(viewFirst, viewLast) }} 个工作日</strong>
+        <small v-if="estimated" class="sc-risk">未收录年份仅按周末估算</small>
+        <time>北京时间 {{ today }}</time>
       </footer>
       <ScheduleEditor :editor="editor" :versions="versions" :busy="busy" :error="error" @close="closeEditor" @save="request" @reload="request({ type: 'load' })" />
       <ScheduleAiImport

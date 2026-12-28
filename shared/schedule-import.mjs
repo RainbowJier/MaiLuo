@@ -1,4 +1,4 @@
-import { addDays, localDay, taskStates, validDay } from './schedule.mjs';
+import { MAX_DAY, addDays, localDay, taskStates, validDay, workdayEnd, workdaysBetween } from './schedule.mjs';
 
 export const MAX_IMPORT_TEXT = 20000;
 export const MAX_IMPORT_TASKS = 100;
@@ -267,15 +267,23 @@ export function normalizeScheduleImportPlan(raw, board, options = {}) {
     }
 
     let start = normalizeImportDay(item.start ?? item.startDate, today);
-    let end = normalizeImportDay(item.end ?? item.endDate, today);
+    let end = normalizeImportDay(item.end, today) || normalizeImportDay(item.endDate, today);
     if (!start && !end) {
-      start = today;
-      end = today;
       addWarning(`任务「${name}」未明确日期，已默认排在 ${today}`);
-    } else if (!start) {
-      start = end;
-    } else if (!end) {
-      end = start;
+    }
+    start ||= end || today;
+    if (!end) {
+      const count = item.durationWorkdays;
+      if (Number.isSafeInteger(count) && count > 0) {
+        const limit = workdaysBetween(start, MAX_DAY);
+        if (count > limit) {
+          addWarning(`任务「${name}」工期超出上限，已按 ${limit} 个工作日计算`);
+        }
+        end = limit > 0 ? workdayEnd(start, Math.min(count, limit)) : start;
+      } else {
+        end = start;
+        if (count != null) addWarning(`任务「${name}」工作日工期无效，已将结束日期设为开始日期`);
+      }
     }
     if (end < start) {
       [start, end] = [end, start];
