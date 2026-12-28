@@ -81,7 +81,7 @@
 .sc-release-name.has-dot { display: inline-flex; align-items: center; gap: 7px; }
 .sc-group-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--sc-tone, var(--text-secondary)); }
 .sc-week-badge { margin-left: 6px; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-dark); font-size: 11px; font-weight: 600; font-style: normal; }
-.sc-task-ver { flex: none; font-style: normal; font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--bg-card-2); color: var(--text-secondary); max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-task-ver { grid-column: 3; grid-row: 1 / 3; align-self: center; font-style: normal; font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--bg-card-2); color: var(--text-secondary); max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sc-version-empty { padding: 14px var(--rail-x); font-size: 13px; color: var(--text-secondary); border-bottom: 1px solid var(--sc-line); }
 .sc-warning { overflow-wrap: anywhere; }
 .sc-release button:hover { color: var(--accent-dark); }
@@ -104,9 +104,15 @@
 .sc-task:hover, .sc-task:hover .sc-name { background: color-mix(in srgb,var(--bg-sidebar) 40%, var(--bg-main)); }
 .sc-task.selected, .sc-task.selected .sc-name { background: color-mix(in srgb, var(--accent-soft) 100%, var(--bg-main)); }
 .sc-task.selected { box-shadow: inset 3px 0 var(--accent); }
-.sc-edit { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; text-align: left; height: 100%; font-size: 13px; }
-.sc-edit small { color: var(--text-secondary); font-size: 12px; min-width: 25px; }
-.sc-edit span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-edit {
+  flex: 1; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; container-type: inline-size;
+  gap: 2px 10px; text-align: left; height: 100%; font-size: 13px; line-height: 1.3;
+}
+.sc-edit small { grid-row: 1 / 3; align-self: center; color: var(--text-secondary); font-size: 12px; min-width: 25px; }
+.sc-edit span, .sc-assignee { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-assignee { color: var(--text-secondary); font-size: 11.5px; font-style: normal; }
+.sc-assignee svg { vertical-align: -2px; }
+@container (max-width: 150px) { .sc-edit .sc-task-ver { display: none; } }
 .schedule .todo { --sc-tone: #8d85a7; --sc-ink: #635c78; }
 .schedule .doing { --sc-tone: #5184bc; --sc-ink: #315b86; }
 .schedule .late { --sc-tone: #cb684e; --sc-ink: #9b3923; }

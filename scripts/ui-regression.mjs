@@ -796,6 +796,7 @@ async function testSchedule() {
     await click(byId('schedule-add'));
     await waitDrawer();
     await fill('schedule-name', name);
+    if (name === '准备发布说明') await fill('schedule-assignee', '林晓');
     await evalJs(`(() => {
       const input = document.querySelector('[data-testid="schedule-end"]');
       input.valueAsNumber += 2 * 86400000;
@@ -883,14 +884,21 @@ async function testSchedule() {
   assert(await evalJs(`document.querySelectorAll('.sc-task').length === 3 && !!document.querySelector('.sc-task.done')`), 'schedule persisted after reload');
   assert(await sorted(), 'manual order survived reload');
   assert((await dates())[1] === end + 2 * day && await evalJs(`${textOf(progress)} === '75%'`), 'date and progress persisted');
-  await click('.sc-task.doing .sc-edit');
-  await waitVisible('schedule-name');
+  assert(await evalJs(`document.querySelector('${task} .sc-assignee').textContent.trim() === '林晓'`), 'assignee persists after reload');
+  await click('.sc-tabs input');
+  await typeText('林晓');
+  await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 1 && !!document.querySelector('${task}')`), 'search by assignee');
+  await click(`${task} .sc-edit`);
+  await waitDrawer();
+  assert(await readValue('schedule-assignee') === '林晓', 'edit shows assignee');
+  await fill('schedule-assignee', '周宁');
   await fill('schedule-name', '演示准备');
   await shot('schedule-edit');
   await pick(byId('schedule-target'), '0');
   await save();
   await pick(byId('schedule-version'), '0');
   await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 1 && document.querySelector('.sc-edit').innerText.includes('演示准备')`), 'moved task');
+  assert(await evalJs(`document.querySelector('.sc-assignee').textContent.trim() === '周宁'`), 'changed assignee stays with moved task');
   await click('.sc-edit');
   await waitVisible('schedule-delete');
   await evalJs('window.__useConfirmDialog = true');

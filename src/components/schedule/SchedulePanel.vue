@@ -114,7 +114,7 @@ const groups = computed(() => {
 const matching = computed(() => {
   const search = query.value.trim().toLowerCase();
   return groups.value.filter(g => version.value === -1 ? !g.archived : g.id === version.value).map(g => ({
-    ...g, matches: g.tasks.filter(t => t.name.toLowerCase().includes(search)),
+    ...g, matches: g.tasks.filter(t => t.name.toLowerCase().includes(search) || (t.assignee || '未指派').toLowerCase().includes(search)),
   }));
 });
 const allBounds = computed(() => {
@@ -586,7 +586,7 @@ function openTask(versionId, task, defaultStatus = 'todo') {
   if (busy.value) return;
   const day = today.value >= viewFirst.value && today.value <= viewLast.value ? today.value : viewFirst.value;
   editor.value = { type: 'task', id: task?.id, value: task ? { ...task } : {
-    name: '', versionId: versionId ?? 0, start: day, end: day, status: defaultStatus, progress: defaultStatus === 'done' ? 100 : 0, note: '',
+    name: '', assignee: '', versionId: versionId ?? 0, start: day, end: day, status: defaultStatus, progress: defaultStatus === 'done' ? 100 : 0, note: '',
   } };
 }
 function closeEditor() {
@@ -847,7 +847,7 @@ onUnmounted(() => {
         <div class="sc-tabs-right">
           <AppSelect v-model="groupBy" size="sm" test-id="schedule-group" aria-label="分组方式" :menu-min-width="112" :options="groupOptions" />
           <AppSelect v-model="sortBy" size="sm" test-id="schedule-sort" aria-label="排序方式" :menu-min-width="124" :options="sortOptions" />
-          <input v-model="query" type="search" aria-label="搜索任务" placeholder="搜索任务" />
+          <input v-model="query" type="search" aria-label="搜索任务或分配人" placeholder="搜索任务或分配人" />
         </div>
       </div>
       <div ref="viewport" class="sc-viewport">
@@ -921,9 +921,15 @@ onUnmounted(() => {
                       <circle v-for="n in 6" :key="n" :cx="n % 2 ? 4.5 : 9.5" :cy="4 + Math.floor((n - 1) / 2) * 5" r="1.25" />
                     </svg>
                   </button>
-                  <button class="sc-edit" :title="`${t.name} · ${versionMap.get(t.versionId)?.name || '未分配'}`" @click="openTask(t.versionId, t)">
+                  <button class="sc-edit" :title="`${t.name} · ${t.assignee || '未指派'} · ${versionMap.get(t.versionId)?.name || '未分配'}`" @click="openTask(t.versionId, t)">
                     <small>T{{ t.id }}</small>
                     <span>{{ t.name }}</span>
+                    <em class="sc-assignee" :title="t.assignee || '未指派'">
+                      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+                        <circle cx="8" cy="5" r="2.7" /><path d="M3 14a5 5 0 0 1 10 0" />
+                      </svg>
+                      {{ t.assignee || '未指派' }}
+                    </em>
                     <em v-if="groupBy !== 'version' && version === -1" class="sc-task-ver">{{ versionMap.get(t.versionId)?.name || '未分配' }}</em>
                   </button>
                   <button v-if="failedRow?.id === t.id" type="button" class="sc-row-retry" title="保存失败，点击重试" @click.stop="retryFailedRow">重试</button>

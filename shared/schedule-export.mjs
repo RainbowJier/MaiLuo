@@ -58,7 +58,7 @@ function escapeCsvCell(value, { neutralize = false } = {}) {
 
 export function formatScheduleCsv(board, { versionId = -1, includeArchived = false } = {}) {
   const { groups } = selectExportGroups(board, { versionId, includeArchived });
-  const header = ['编号', '版本', '计划交付日', '任务名称', '状态', '进度(%)', '开始日期', '结束日期', '工期(天)', '是否超期', '归档状态', '备注'];
+  const header = ['编号', '版本', '计划交付日', '任务名称', '分配人', '状态', '进度(%)', '开始日期', '结束日期', '工期(天)', '是否超期', '归档状态', '备注'];
   const lines = [header.map(cell => escapeCsvCell(cell)).join(',')];
   for (const g of groups) {
     for (const t of g.tasks) {
@@ -69,6 +69,7 @@ export function formatScheduleCsv(board, { versionId = -1, includeArchived = fal
         escapeCsvCell(g.name, { neutralize: true }),
         escapeCsvCell(g.due || ''),
         escapeCsvCell(t.name, { neutralize: true }),
+        escapeCsvCell(t.assignee, { neutralize: true }),
         escapeCsvCell(taskStates[t.status] || t.status),
         String(t.progress),
         escapeCsvCell(t.start),
@@ -87,8 +88,9 @@ export function formatScheduleCsv(board, { versionId = -1, includeArchived = fal
 
 function escapeMdCell(value) {
   return String(value ?? '')
+    .replaceAll('\\', '\\\\')
     .replaceAll('|', '\\|')
-    .replace(/\r?\n/g, '<br>');
+    .replace(/\r\n?|\n/g, '<br>');
 }
 
 export function formatScheduleMarkdown(board, {
@@ -131,13 +133,13 @@ export function formatScheduleMarkdown(board, {
       continue;
     }
     lines.push(
-      '| 编号 | 任务名称 | 状态 | 进度 | 开始日期 | 结束日期 | 工期 | 超期 | 备注 |',
-      '| --- | --- | --- | ---: | --- | --- | ---: | --- | --- |',
+      '| 编号 | 任务名称 | 分配人 | 状态 | 进度 | 开始日期 | 结束日期 | 工期 | 超期 | 备注 |',
+      '| --- | --- | --- | --- | ---: | --- | --- | ---: | --- | --- |',
     );
     for (const t of g.tasks) {
       const duration = daysBetween(t.start, t.end) + 1;
       const overdue = g.due && t.status !== 'done' && t.end > g.due ? `超出 ${daysBetween(g.due, t.end)} 天` : '';
-      lines.push(`| T${t.id} | ${escapeMdCell(t.name)} | ${taskStates[t.status] || t.status} | ${t.progress}% | ${t.start} | ${t.end} | ${duration} 天 | ${overdue} | ${escapeMdCell(t.note)} |`);
+      lines.push(`| T${t.id} | ${escapeMdCell(t.name)} | ${escapeMdCell(t.assignee)} | ${taskStates[t.status] || t.status} | ${t.progress}% | ${t.start} | ${t.end} | ${duration} 天 | ${overdue} | ${escapeMdCell(t.note)} |`);
     }
     lines.push('');
   }

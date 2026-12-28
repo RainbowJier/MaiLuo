@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { MAX_DAY, MIN_DAY, addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
+import { MAX_DAY, MIN_DAY, addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule, validateSchedule } from '../shared/schedule.mjs';
 import { buildScheduleFileName, formatScheduleCsv, formatScheduleJson, formatScheduleMarkdown, sanitizeFileName } from '../shared/schedule-export.mjs';
 import {
   extractJsonObject,
@@ -67,6 +67,38 @@ test('改期只更新指定任务的起止日，允许跨月、同日和超期',
   }
   for (const bad of [{ start: task.end, end: task.start }, { start: task.start }, { start: task.start, end: '2027-02-29' }]) {
     assert.throws(() => move(bad), /日期/);
+  }
+});
+
+test('分配人兼容旧任务，去除首尾空白后最多 40 字，编辑可保留、替换或清空', () => {
+  const legacy = { ...emptySchedule(), revision: 1, taskSeq: 1,
+    versions: [{ id: 1, name: '旧版', due: task.end }], tasks: [{ ...task, id: 1, lastProgress: 0 }] };
+  const loaded = validateSchedule(legacy);
+  assert.equal(loaded.tasks[0].assignee, '');
+  assert.equal(loaded.versions[0].archived, false);
+  assert.equal(legacy.tasks[0].assignee, undefined);
+
+  const name = '张'.repeat(40);
+  const board = changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: { ...task, assignee: ` ${name} ` } });
+  const edit = fields => changeSchedule(board, { revision: 1, type: 'task', id: 1, value: { ...task, ...fields } }).tasks[0];
+  assert.equal(board.tasks[0].assignee, name);
+  assert.equal(edit({ note: '修改备注' }).assignee, name);
+  assert.equal(edit({ assignee: ' 李 明 ' }).assignee, '李 明');
+  for (const assignee of ['', ' \t ']) assert.equal(edit({ assignee }).assignee, '');
+  for (const assignee of [null, 123, {}, `${name}张`]) assert.throws(() => edit({ assignee }), /分配人/);
+});
+
+test('导出分配人时防止 CSV 公式、转义表格分隔符和换行，JSON 保留原值', () => {
+  const assignee = '@张,"三"|甲\r\n乙';
+  const board = changeSchedule(emptySchedule(), { revision: 0, type: 'task', value: { ...task, assignee } });
+  const csv = formatScheduleCsv(board);
+  assert.ok(csv.includes('任务名称,分配人,状态'));
+  assert.ok(csv.includes(`准备发布说明,"'@张,""三""|甲\r\n乙",进行中`));
+  const md = formatScheduleMarkdown(board);
+  assert.ok(md.includes('| 任务名称 | 分配人 | 状态 |'));
+  assert.ok(md.includes('| 准备发布说明 | @张,"三"\\|甲<br>乙 | 进行中 |'));
+  for (const options of [{ versionId: 0 }, { includeArchived: true }]) {
+    assert.equal(JSON.parse(formatScheduleJson(board, options)).tasks[0].assignee, assignee);
   }
 });
 

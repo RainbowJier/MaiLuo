@@ -78,12 +78,21 @@ export function validateSchedule(data) {
     names.add(v.name.trim());
   }
   ids.clear();
-  for (const t of data.tasks) {
+  let tasks = data.tasks;
+  for (const [index, t] of data.tasks.entries()) {
     check(isPlainObj(t), '排期数据格式不正确');
     checkId(t.id);
     check(t.id <= data.taskSeq, '任务序号无效');
     check(t.versionId === 0 || versions.has(t.versionId), '所属版本不存在');
     check(hasVisibleText(t.name) && t.name.length <= 80, '请输入 1 至 80 个字符的任务名称');
+    const { assignee = '' } = t;
+    check(typeof assignee === 'string', '分配人须为字符串');
+    const trimmed = assignee.trim();
+    check(trimmed.length <= 40, '分配人最多 40 个字符');
+    if (trimmed !== t.assignee) {
+      if (tasks === data.tasks) tasks = data.tasks.slice();
+      tasks[index] = { ...t, assignee: trimmed };
+    }
     check(typeof t.note === 'string' && t.note.length <= 10000, '备注最多 10000 字');
     check(validDay(t.start) && validDay(t.end) && t.start <= t.end, '请选择有效日期，结束日期不能早于开始日期');
     check(Object.hasOwn(taskStates, t.status), '请选择任务状态');
@@ -94,9 +103,9 @@ export function validateSchedule(data) {
     check(Number.isInteger(t.lastProgress) && t.lastProgress >= 0 && t.lastProgress < 100, '历史进度无效');
   }
   if (data.versions.some(v => v.archived === undefined)) {
-    return { ...data, versions: data.versions.map(v => v.archived === undefined ? { ...v, archived: false } : v) };
+    return { ...data, tasks, versions: data.versions.map(v => v.archived === undefined ? { ...v, archived: false } : v) };
   }
-  return data;
+  return tasks === data.tasks ? data : { ...data, tasks };
 }
 
 function versionFields(value) {
@@ -194,6 +203,7 @@ export function changeSchedule(data, action) {
         task = {
           id: current?.id ?? ++next.taskSeq, name: value.name.trim(), versionId: value.versionId,
           start: value.start, end: value.end, status: value.status, progress: value.progress,
+          assignee: value.assignee === undefined ? (current?.assignee ?? '') : value.assignee,
           note: value.note, lastProgress: value.lastProgress ?? 0,
         };
       }

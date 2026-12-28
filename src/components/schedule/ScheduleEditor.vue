@@ -39,8 +39,11 @@ const stateOptions = Object.entries(taskStates).map(([value, label]) => ({ value
 watch(() => props.editor, (ed) => {
   if (!ed) return;
   const next = { ...ed.value };
-  if (ed.type === 'task' && !ed.id && !taskVersions.value.some(v => v.id === next.versionId)) {
-    next.versionId = 0;
+  if (ed.type === 'task') {
+    next.assignee ??= '';
+    if (!ed.id && !taskVersions.value.some(v => v.id === next.versionId)) {
+      next.versionId = 0;
+    }
   }
   draft.value = next;
   nextTick(() => nameInput.value?.focus());
@@ -163,10 +166,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                 </template>
               </template>
               <template v-else>
-                <label>所属版本
-                  <AppSelect v-model="draft.versionId" block test-id="schedule-target" aria-label="所属版本"
-                             :options="versionOptions" :disabled="busy" />
-                </label>
+                <div class="sc-pair">
+                  <label>所属版本
+                    <AppSelect v-model="draft.versionId" block test-id="schedule-target" aria-label="所属版本"
+                               :options="versionOptions" :disabled="busy" />
+                  </label>
+                  <label>分配人
+                    <input v-model="draft.assignee" type="text" maxlength="40" placeholder="选填" data-testid="schedule-assignee" />
+                  </label>
+                </div>
                 <div class="sc-pair">
                   <label>开始日期<input v-model="draft.start" type="date" required :min="MIN_DAY" :max="MAX_DAY" data-testid="schedule-start" /></label>
                   <label>结束日期<input v-model="draft.end" type="date" required :min="draft.start || MIN_DAY" :max="MAX_DAY" data-testid="schedule-end" /></label>
