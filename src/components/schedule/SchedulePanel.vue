@@ -1015,6 +1015,11 @@ onUnmounted(() => {
                         <circle cx="8" cy="5" r="2.7" /><path d="M3 14a5 5 0 0 1 10 0" />
                       </svg>
                       {{ t.assignee || '未指派' }}
+                      <i v-if="t.images?.length" class="sc-image-count" :title="`${t.images.length} 张图片`" :aria-label="`${t.images.length} 张图片`">
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                          <rect x="1.5" y="2" width="13" height="12" rx="2" /><circle cx="5.5" cy="6" r="1" /><path d="m2 12 4-3 2 2 3-4 3 4" />
+                        </svg>{{ t.images.length }}
+                      </i>
                     </em>
                     <em v-if="groupBy !== 'version' && version === -1" class="sc-task-ver">{{ versionMap.get(t.versionId)?.name || '未分配' }}</em>
                   </button>
@@ -1058,7 +1063,7 @@ onUnmounted(() => {
         <small v-if="estimated" class="sc-risk">未收录年份仅按周末估算</small>
         <time>北京时间 {{ today }}</time>
       </footer>
-      <ScheduleEditor :editor="editor" :versions="versions" :busy="busy" :error="error" @close="closeEditor" @save="request" @reload="request({ type: 'load' })" />
+      <ScheduleEditor :root="root" :editor="editor" :versions="versions" :busy="busy" :error="error" @close="closeEditor" @save="request" @reload="request({ type: 'load' })" />
       <ScheduleAiImport
         :open="aiImportOpen"
         :root="root"

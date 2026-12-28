@@ -128,6 +128,7 @@ async function runExport(fmt) {
     <div class="sc-export-head">
       <strong>导出排期</strong>
       <small>{{ scopeText }}</small>
+      <small v-if="preview.tasks.some(task => task.images?.length)">导出不含图片文件，请另行备份项目中的图片目录。</small>
     </div>
     <label v-if="canToggleArchived" class="sc-export-check">
       <input v-model="includeArchived" type="checkbox" data-testid="schedule-export-archived" />

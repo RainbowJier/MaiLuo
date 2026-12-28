@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile, readFile } from 'node:fs/promises';
+import { MAX_IMAGES, MAX_IMAGE_BYTES } from '../shared/schedule-images.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MAX_DAY, MIN_DAY, addDays, calendarDay, localDay, workdaysBetween, workdayEnd, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule, validateSchedule } from '../shared/schedule.mjs';
@@ -167,6 +168,91 @@ test('独立排期存储支持跨版本、超期保存、重载及删除，拒�
   await writeFile(file, '{');
   await assert.rejects(save(create));
   assert.equal(await readFile(file, 'utf8'), '{');
+});
+
+const png = { name: '../截图.png', type: 'image/png', bytes: Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10) };
+const jpeg = { name: '照片.jpg', type: 'image/jpeg', bytes: Uint8Array.of(255, 216, 255, 224) };
+const webp = { name: '图.webp', type: 'image/webp', bytes: new TextEncoder().encode('RIFF0000WEBP') };
+
+async function imageStore(t) {
+  const root = await mkdtemp(path.join(tmpdir(), 'mailuo-images-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = path.join(root, '.MaiLuo');
+  const folder = path.join(dir, 'schedule-images');
+  const store = createScheduleStore(() => root);
+  const request = action => store({ root, ...action });
+  const save = (revision, images, id) => request({ type: 'task', revision, id, value: { ...task, images } });
+  const read = (id, imageId) => request({ type: 'image', id, imageId });
+  return { root, dir, folder, request, save, read };
+}
+
+test('任务图片独立存储，重载、混排、保留、清空和删除只影响本任务', async t => {
+  const { root, folder, save, read, request } = await imageStore(t);
+  const first = await save(0, [png, jpeg]);
+  const [a, b] = first.tasks[0].images;
+  assert.deepEqual(a, { id: a.id, name: png.name, type: png.type });
+  assert.deepEqual(await createScheduleStore(() => root)({ root, type: 'load' }), first);
+  assert.deepEqual(await read(1, a.id), png.bytes);
+  const other = (await save(1, [png])).tasks[1].images[0];
+  await assert.rejects(read(1, other.id), /不存在/);
+  await assert.rejects(read(1, '../schedule.json'), /不存在/);
+  await assert.rejects(save(2, [{ id: other.id }], 1), /图片/);
+  await assert.rejects(save(2, [{ id: a.id }, { id: a.id }], 1), /重复/);
+  const mixed = (await save(2, [{ id: b.id }, webp, { id: a.id }], 1)).tasks[0].images;
+  assert.deepEqual(mixed.map(i => i.name), [jpeg.name, webp.name, png.name]);
+  assert.deepEqual(await read(1, mixed[1].id), webp.bytes);
+  assert.deepEqual((await save(3, undefined, 1)).tasks[0].images, mixed);
+  await save(4, [{ id: b.id }], 1);
+  assert.deepEqual((await readdir(folder)).sort(), [b.id, other.id].sort());
+  assert.deepEqual(await read(1, b.id), jpeg.bytes);
+  await request({ type: 'delete', revision: 5, id: 1 });
+  assert.deepEqual(await readdir(folder), [other.id]);
+  assert.deepEqual(await read(2, other.id), png.bytes);
+  await save(6, [], 2);
+  assert.deepEqual(await readdir(folder), []);
+});
+
+test('图片校验和排期写入失败均不遗留新图，不破坏旧图', async t => {
+  const { dir, folder, save, read, request } = await imageStore(t);
+  const first = await save(0, [png]);
+  const [image] = first.tasks[0].images;
+  const oversized = new Uint8Array(MAX_IMAGE_BYTES + 1);
+  oversized.set(png.bytes);
+  for (const invalid of [null, {}, new Array(MAX_IMAGES + 1).fill(png), [jpeg, { ...png, name: ' ' }],
+    [jpeg, { ...png, type: jpeg.type }], [{ ...png, bytes: oversized }], [{ ...png, bytes: [...png.bytes] }],
+    [{ ...png, id: image.id }], [{ ...png, type: 'image/gif' }]]) {
+    await assert.rejects(save(1, invalid, 1), /图片/);
+  }
+  await assert.rejects(save(0, [webp], 1), /重新加载/);
+  for (const bad of [{ ...image, id: '../schedule.json' }, { ...image, bytes: [] }, { ...image, type: 'text/html' }]) {
+    assert.throws(() => validateSchedule({ ...first, tasks: [{ ...first.tasks[0], images: [bad] }] }), /图片/);
+  }
+  // 占用 JSON 存储的第二个临时文件路径，模拟图片已写完、排期提交失败。
+  await mkdir(path.join(dir, `schedule.json.${process.pid}.2.tmp`));
+  await assert.rejects(save(1, [webp, jpeg], 1));
+  assert.deepEqual(await readdir(folder), [image.id]);
+  assert.deepEqual(await request({ type: 'load' }), first);
+  assert.deepEqual(await read(1, image.id), png.bytes);
+  await writeFile(path.join(folder, image.id), jpeg.bytes);
+  await assert.rejects(read(1, image.id), /格式/);
+  await writeFile(path.join(folder, image.id), oversized);
+  await assert.rejects(read(1, image.id), /过大/);
+});
+
+test('拒绝图片硬链接和目录联接，删除任务不会沿链接清理', async t => {
+  const { root, folder, save, read, request } = await imageStore(t);
+  const [{ id }] = (await save(0, [png])).tasks[0].images;
+  const alias = path.join(root, 'alias');
+  await link(path.join(folder, id), alias);
+  await assert.rejects(read(1, id), /链接/);
+  await rm(alias);
+  const outside = path.join(root, 'outside');
+  await rename(folder, outside);
+  await symlink(outside, folder, 'junction');
+  await assert.rejects(read(1, id), /链接/);
+  await assert.rejects(save(1, [jpeg], 1), /链接/);
+  await request({ type: 'delete', revision: 1, id: 1 });
+  assert.deepEqual(await readdir(outside), [id]);
 });
 
 test('旧版本可更名、改交付日、归档和恢复，删除时一次迁移全部任务', async t => {

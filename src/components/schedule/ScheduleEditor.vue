@@ -1,17 +1,21 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import {
   MAX_DAY, MIN_DAY, calendarDay, daysBetween, taskStates, validDay, withProgress, withStatus, workdaysBetween,
 } from '../../../shared/schedule.mjs';
 import { askConfirm, confirmState } from '../../ui/confirm.js';
 import { useDelayedBusy } from '../../ui/waiting.js';
+import ScheduleImages from './ScheduleImages.vue';
 import AppSelect from '../AppSelect.vue';
 
-const props = defineProps({ editor: Object, versions: Array, busy: Boolean, error: String });
+const props = defineProps({ root: String, editor: Object, versions: Array, busy: Boolean, error: String });
 const emit = defineEmits(['close', 'save', 'reload']);
 
 const nameInput = ref(null);
 const draft = ref({});
+const imagePicker = ref(null);
+const pendingImages = shallowRef(null);
+const processingImages = ref(false);
 const showSaveSpinner = useDelayedBusy(() => props.busy, { delayMs: 300, minShowMs: 500 });
 
 const editingVersion = computed(() => props.editor?.type === 'versionEdit');
@@ -52,9 +56,13 @@ const versionOptions = computed(() => taskVersions.value.map(v => ({
 const stateOptions = Object.entries(taskStates).map(([value, label]) => ({ value, label }));
 
 watch(() => props.editor, (ed) => {
+  pendingImages.value = null;
+  processingImages.value = false;
   if (!ed) return;
   const next = { ...ed.value };
   if (ed.type === 'task') {
+    // 附件单独维护，未修改时省略该字段，避免向 IPC 传递响应式对象。
+    delete next.images;
     next.assignee ??= '';
     if (!ed.id && !taskVersions.value.some(v => v.id === next.versionId)) {
       next.versionId = 0;
@@ -90,8 +98,9 @@ function close() {
 }
 
 function save() {
-  if (invalidRange.value || !props.editor) return;
+  if (processingImages.value || props.busy || invalidRange.value || !props.editor) return;
   const value = versionForm.value ? { name: String(draft.value.name || '').trim(), due: draft.value.due } : { ...draft.value };
+  if (!versionForm.value && pendingImages.value) value.images = pendingImages.value;
   emit('save', { type: props.editor.type, id: props.editor.id, value });
 }
 
@@ -125,7 +134,7 @@ async function remove() {
   if (!props.editor) return;
   const ok = await askConfirm({
     title: '删除任务',
-    message: `确定删除任务「${props.editor.value.name}」吗？此操作不可撤销。`,
+    message: `确定删除任务「${props.editor.value.name}」吗？${props.editor.value.images?.length ? '关联图片也将删除。' : ''}此操作不可撤销。`,
     confirmText: '确认删除',
     danger: true,
   });
@@ -136,7 +145,7 @@ function onKeydown(event) {
   if (!props.editor || confirmState.open) return;
   if (event.key === 'Escape') {
     event.preventDefault();
-    close();
+    if (!imagePicker.value?.closePreview()) close();
   }
 }
 
@@ -149,7 +158,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
     <Transition name="sc-drawer-pop">
       <div v-if="editor" class="sc-drawer-overlay" @click.self="close">
         <aside class="sc-drawer" role="dialog" aria-modal="true" aria-labelledby="sc-dialog-title">
-          <form @submit.prevent="save">
+          <form @submit.prevent="save" @paste="imagePicker?.onPaste($event)">
             <header>
               <h2 id="sc-dialog-title">{{ title }}</h2>
               <button type="button" class="btn-icon" aria-label="关闭" @click="close">✕</button>
@@ -203,7 +212,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                   </label>
                   <label>完成进度（%）<input :value="draft.progress" type="number" required min="0" max="100" step="1" @input="onProgressInput" /></label>
                 </div>
-                <label>备注<textarea v-model="draft.note" placeholder="补充任务内容或注意事项（选填）" maxlength="10000" rows="5" /></label>
+                <label>备注<textarea v-model="draft.note" placeholder="补充任务内容或注意事项（选填）" maxlength="10000" rows="3" /></label>
+                <ScheduleImages ref="imagePicker" :key="editor.id ?? 'new'" :root="root" :task-id="editor.id"
+                                :images="editor.value.images || []" :busy="busy"
+                                @change="pendingImages = $event" @processing="processingImages = $event" />
                 <p v-if="warning" role="status" class="sc-warning">{{ warning }}</p>
               </template>
               <p v-if="error" class="sc-error" role="alert">
@@ -214,11 +226,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
             <footer>
               <button v-if="!versionForm && editor.id" class="btn-ghost sc-remove" type="button" data-testid="schedule-delete" :disabled="busy" @click="remove">删除任务</button>
               <button class="btn-tertiary" type="button" :disabled="busy" @click="close">取消</button>
-              <button class="btn-primary" data-testid="schedule-save" :disabled="busy">
+              <button class="btn-primary" data-testid="schedule-save" :disabled="busy || processingImages">
                 <svg v-if="showSaveSpinner" class="spin-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
                   <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
                 </svg>
-                {{ editor.id ? '保存修改' : versionForm ? '创建版本' : '创建任务' }}
+                {{ processingImages ? '正在处理图片…' : editor.id ? '保存修改' : versionForm ? '创建版本' : '创建任务' }}
               </button>
             </footer>
           </form>

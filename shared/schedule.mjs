@@ -1,3 +1,5 @@
+import { IMAGE_TYPES, MAX_IMAGES } from './schedule-images.mjs';
+
 export const taskStates = { todo: '待开始', doing: '进行中', late: '已延期', done: '已完成' };
 export const MIN_DAY = '0001-01-01';
 export const MAX_DAY = '9999-12-31';
@@ -76,6 +78,7 @@ export function validateSchedule(data) {
     names.add(v.name.trim());
   }
   ids.clear();
+  const imageIds = new Set();
   let tasks = data.tasks;
   for (const [index, t] of data.tasks.entries()) {
     check(isPlainObj(t), '排期数据格式不正确');
@@ -83,6 +86,16 @@ export function validateSchedule(data) {
     check(t.id <= data.taskSeq, '任务序号无效');
     check(t.versionId === 0 || versions.has(t.versionId), '所属版本不存在');
     check(hasVisibleText(t.name) && t.name.length <= 80, '请输入 1 至 80 个字符的任务名称');
+    if (t.images !== undefined) {
+      check(Array.isArray(t.images) && t.images.length <= MAX_IMAGES, `每项任务最多 ${MAX_IMAGES} 张图片`);
+      for (const image of t.images) {
+        check(isPlainObj(image) && Object.keys(image).length === 3 && hasVisibleText(image.name)
+          && IMAGE_TYPES.includes(image.type), '任务图片信息无效');
+        check(typeof image.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(image.id)
+          && !imageIds.has(image.id), '任务图片编号无效或重复');
+        imageIds.add(image.id);
+      }
+    }
     const { assignee = '' } = t;
     check(typeof assignee === 'string', '分配人须为字符串');
     const trimmed = assignee.trim();
@@ -204,6 +217,8 @@ export function changeSchedule(data, action) {
           assignee: value.assignee === undefined ? (current?.assignee ?? '') : value.assignee,
           note: value.note, lastProgress: value.lastProgress ?? 0,
         };
+        const images = value.images === undefined ? current?.images : value.images;
+        if (images !== undefined) task.images = images;
       }
       next.tasks = current ? data.tasks.map(t => t === current ? task : t) : [...data.tasks, task];
     }

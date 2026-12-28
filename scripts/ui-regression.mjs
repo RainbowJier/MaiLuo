@@ -804,7 +804,23 @@ async function testSchedule() {
     await click(byId('schedule-add'));
     await waitDrawer();
     await fill('schedule-name', name);
-    if (name === '准备发布说明') await fill('schedule-assignee', '林晓');
+    if (name === '准备发布说明') {
+      await fill('schedule-assignee', '林晓');
+      await evalJs(`(async () => {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#eee5d7'; ctx.fillRect(0, 0, 300, 150);
+        ctx.fillStyle = '#b45233'; ctx.font = 'bold 24px sans-serif'; ctx.fillText('发布清单', 24, 48);
+        ctx.fillRect(24, 78, 250, 6); ctx.fillRect(24, 104, 160, 6);
+        const png = await new Promise(resolve => canvas.toBlob(resolve));
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([png], '清单.png', { type: 'image/png' }));
+        const input = document.querySelector('[data-testid="schedule-image-input"]');
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await waitVisible('schedule-image-thumb');
+    }
     await evalJs(`(() => {
       const input = document.querySelector('[data-testid="schedule-end"]');
       input.valueAsNumber += 2 * 86400000;
@@ -907,7 +923,7 @@ async function testSchedule() {
   assert(await evalJs(`document.querySelectorAll('.sc-task').length === 3 && !!document.querySelector('.sc-task.done')`), 'schedule persisted after reload');
   assert(await sorted(), 'manual order survived reload');
   assert((await dates())[1] === end + 2 * day && await evalJs(`${textOf(progress)} === '75%'`), 'date and progress persisted');
-  assert(await evalJs(`document.querySelector('${task} .sc-assignee').textContent.trim() === '林晓'`), 'assignee persists after reload');
+  assert(await evalJs(`document.querySelector('${task} .sc-assignee').textContent.trim().startsWith('林晓')`), 'assignee persists after reload');
   const person = byId('schedule-person');
   await pick(person, 'unassigned');
   await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 2 && !document.querySelector('${task}')`), 'only unassigned tasks');
@@ -926,6 +942,34 @@ async function testSchedule() {
   await click(`${task} .sc-edit`);
   await waitDrawer();
   assert(await readValue('schedule-assignee') === '林晓', 'edit shows assignee');
+  await waitFor(() => evalJs(`document.querySelector('[data-testid="schedule-image-thumb"] img')?.naturalWidth === 300`), 'attachment reloads from project');
+  await click(byId('schedule-image-thumb'));
+  await waitVisible('schedule-image-preview');
+  await shot('schedule-image-preview');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="schedule-image-preview"]') && !!document.querySelector('.sc-drawer')`), 'Escape only closes image preview');
+  // 在编辑草稿中用真实 PNG 测试粘贴和拖放，再取消，避免影响后续已有附件断言。
+  for (const method of ['paste', 'drop']) {
+    await evalJs(`(async () => {
+      const thumb = document.querySelector('[data-testid="schedule-image-thumb"] img');
+      const canvas = document.createElement('canvas');
+      canvas.getContext('2d').drawImage(thumb, 0, 0);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([blob], '${method}.png', { type: 'image/png' }));
+      if ('${method}' === 'paste') {
+        document.querySelector('.sc-drawer textarea').dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData: transfer }));
+      } else {
+        document.querySelector('.sc-drawer .images').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }));
+      }
+    })()`);
+    await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="schedule-image-thumb"]').length === ${method === 'paste' ? 2 : 3}`), `${method} image into draft`);
+  }
+  await cancelTask();
+  await click(`${task} .sc-edit`);
+  await waitDrawer();
+  await waitVisible('schedule-image-thumb');
+  assert(await evalJs(`document.querySelectorAll('[data-testid="schedule-image-thumb"]').length === 1`), 'discard unsaved additions');
   await fill('schedule-assignee', '周宁');
   await fill('schedule-name', '演示准备');
   await shot('schedule-edit');
@@ -933,8 +977,21 @@ async function testSchedule() {
   await save();
   await pick(byId('schedule-version'), '0');
   await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 1 && document.querySelector('.sc-edit').innerText.includes('演示准备')`), 'moved task');
-  assert(await evalJs(`document.querySelector('.sc-assignee').textContent.trim() === '周宁'`), 'changed assignee stays with moved task');
+  assert(await evalJs(`document.querySelector('.sc-assignee').textContent.trim().startsWith('周宁')`), 'changed assignee stays with moved task');
   await click('.sc-edit');
+  await waitDrawer();
+  await waitVisible('schedule-image-thumb');
+  await click(byId('schedule-image-remove'));
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="schedule-image-thumb"]')`), 'remove image from draft');
+  await cancelTask();
+  await click('.sc-edit');
+  await waitDrawer();
+  await waitVisible('schedule-image-thumb');
+  await click(byId('schedule-image-remove'));
+  await save();
+  assert(await evalJs(`!document.querySelector('.sc-image-count')`), 'saved removal clears attachment count');
+  await click('.sc-edit');
+  await waitDrawer();
   await waitVisible('schedule-delete');
   await evalJs('window.__useConfirmDialog = true');
   await click(byId('schedule-delete'));

@@ -162,6 +162,8 @@
 .sc-edit span, .sc-assignee { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sc-assignee { color: var(--text-secondary); font-size: 11.5px; font-style: normal; }
 .sc-assignee svg { vertical-align: -2px; }
+.sc-image-count { margin-left: 5px; color: var(--accent-dark); font-style: normal; }
+.sc-image-count svg { margin-right: 3px; }
 @container (max-width: 150px) { .sc-edit .sc-task-ver { display: none; } }
 .schedule .todo { --sc-tone: #8d85a7; --sc-ink: #635c78; }
 .schedule .doing { --sc-tone: #5184bc; --sc-ink: #315b86; }
@@ -266,7 +268,7 @@ html[data-theme="dark"] .sc-bar {
 .sc-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .sc-drawer form :is(input,select,textarea) { width: 100%; min-width: 0; font-size: 14px; padding: 9px 10px; resize: vertical; }
 .sc-warning { background: var(--accent-soft); color: var(--accent-dark); padding: 14px; font-size: 13px; border-radius: 8px; }
-.sc-drawer form footer { margin-top: auto; justify-content: flex-end; padding: 18px 0; border-top: 1px solid var(--border-soft); }
+.sc-drawer form footer { position: sticky; bottom: 0; background: var(--bg-main); z-index: 1; margin-top: auto; justify-content: flex-end; padding: 18px 0; border-top: 1px solid var(--border-soft); }
 .sc-drawer form .sc-remove { margin-right: auto; color: var(--red); }
 .sc-empty-actions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
 .sc-empty .sc-empty-actions button { margin-top: 0; }
