@@ -149,8 +149,19 @@ function onKeydown(event) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown));
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
+// 点击抽屉空白处后，粘贴事件会落到 body。
+function onPaste(event) {
+  if (props.editor?.type !== 'task' || confirmState.open || event.defaultPrevented) return;
+  imagePicker.value?.onPaste(event);
+}
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown);
+  window.addEventListener('paste', onPaste);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('paste', onPaste);
+});
 </script>
 
 <template>
@@ -158,7 +169,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
     <Transition name="sc-drawer-pop">
       <div v-if="editor" class="sc-drawer-overlay" @click.self="close">
         <aside class="sc-drawer" role="dialog" aria-modal="true" aria-labelledby="sc-dialog-title">
-          <form @submit.prevent="save" @paste="imagePicker?.onPaste($event)">
+          <form @submit.prevent="save">
             <header>
               <h2 id="sc-dialog-title">{{ title }}</h2>
               <button type="button" class="btn-icon" aria-label="关闭" @click="close">✕</button>

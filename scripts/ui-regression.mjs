@@ -949,7 +949,7 @@ async function testSchedule() {
   await key('Escape');
   await waitFor(() => evalJs(`!document.querySelector('[data-testid="schedule-image-preview"]') && !!document.querySelector('.sc-drawer')`), 'Escape only closes image preview');
   // 在编辑草稿中用真实 PNG 测试粘贴和拖放，再取消，避免影响后续已有附件断言。
-  for (const method of ['paste', 'drop']) {
+  for (const [index, method] of ['paste', 'body', 'button', 'drop'].entries()) {
     await evalJs(`(async () => {
       const thumb = document.querySelector('[data-testid="schedule-image-thumb"] img');
       const canvas = document.createElement('canvas');
@@ -957,13 +957,22 @@ async function testSchedule() {
       const blob = await new Promise(resolve => canvas.toBlob(resolve));
       const transfer = new DataTransfer();
       transfer.items.add(new File([blob], '${method}.png', { type: 'image/png' }));
-      if ('${method}' === 'paste') {
-        document.querySelector('.sc-drawer textarea').dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData: transfer }));
+      if ('${method}' === 'button') {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+          read: async () => [new ClipboardItem({ 'image/png': blob })],
+        } });
+      } else if ('${method}' !== 'drop') {
+        const target = '${method}' === 'body' ? document.body : document.querySelector('.sc-drawer textarea');
+        target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData: transfer }));
       } else {
         document.querySelector('.sc-drawer .images').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }));
       }
     })()`);
-    await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="schedule-image-thumb"]').length === ${method === 'paste' ? 2 : 3}`), `${method} image into draft`);
+    if (method === 'button') {
+      await click(byId('schedule-image-paste'));
+      await evalJs('delete navigator.clipboard');
+    }
+    await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="schedule-image-thumb"]').length === ${index + 2}`), `${method} image into draft`);
   }
   await cancelTask();
   await click(`${task} .sc-edit`);

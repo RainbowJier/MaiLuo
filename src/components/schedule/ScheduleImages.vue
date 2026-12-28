@@ -50,16 +50,31 @@ onBeforeUnmount(() => {
 });
 
 async function addFiles(files) {
-  if (locked.value || !files.length) return;
-  if (items.value.length + files.length > MAX_IMAGES) {
-    error.value = `最多添加 ${MAX_IMAGES} 张图片，当前还可添加 ${MAX_IMAGES - items.value.length} 张。`;
-    return;
-  }
+  if (locked.value || preview.value || disposed) return;
   error.value = '';
   processing.value = true;
   emit('processing', true);
   const additions = [];
   try {
+    if (!files) {
+      // 只有用户主动点击「粘贴图片」才读取系统剪贴板。
+      try {
+        files = [];
+        for (const entry of await navigator.clipboard.read()) {
+          const type = entry.types.find(t => IMAGE_TYPES.includes(t));
+          if (!type) continue;
+          const blob = await entry.getType(type);
+          files.push(new File([blob], `截图-${Date.now()}.${type.split('/')[1]}`, { type }));
+        }
+      } catch {
+        throw new Error('无法读取剪贴板，请在任务详情中按 Ctrl+V 粘贴。');
+      }
+      if (disposed) return;
+      if (!files.length) throw new Error('剪贴板中没有可粘贴的图片。');
+    }
+    if (items.value.length + files.length > MAX_IMAGES) {
+      throw new Error(`最多添加 ${MAX_IMAGES} 张图片，当前还可添加 ${MAX_IMAGES - items.value.length} 张。`);
+    }
     for (const file of files) {
       const { name, type, size } = file;
       if (!IMAGE_TYPES.includes(type)) throw new Error(`“${name}”格式不支持，请选择 PNG、JPEG 或 WebP 图片。`);
@@ -93,12 +108,12 @@ async function addFiles(files) {
 function onSelect(event) {
   const files = Array.from(event.target.files);
   event.target.value = '';
-  addFiles(files);
+  if (files.length) addFiles(files);
 }
 
 function onDrop(event) {
   dragging.value = false;
-  addFiles(Array.from(event.dataTransfer.files));
+  if (event.dataTransfer.files.length) addFiles(Array.from(event.dataTransfer.files));
 }
 
 function onPaste(event) {
@@ -138,6 +153,8 @@ defineExpose({ onPaste, closePreview });
     <div class="heading">
       <span>图片 {{ items.length }}/{{ MAX_IMAGES }}</span>
       <small>每张最多 {{ maxMB }} MB</small>
+      <button type="button" class="paste-image" data-testid="schedule-image-paste" :disabled="locked || items.length >= MAX_IMAGES"
+              @click="addFiles()">粘贴图片 <kbd>Ctrl+V</kbd></button>
     </div>
     <input ref="input" hidden type="file" multiple :accept="IMAGE_TYPES.join(',')" data-testid="schedule-image-input"
       :disabled="locked" @change="onSelect">
@@ -153,7 +170,7 @@ defineExpose({ onPaste, closePreview });
       </div>
     </div>
     <button type="button" class="pick" :disabled="locked || items.length >= MAX_IMAGES" @click="input.click()">
-      {{ processing ? '正在读取图片…' : items.length >= MAX_IMAGES ? '已达图片数量上限' : '选择图片 · 拖放到此处或粘贴截图' }}
+      {{ processing ? '正在读取图片…' : items.length >= MAX_IMAGES ? '已达图片数量上限' : '选择图片或拖放到此处' }}
     </button>
     <div v-for="item in items.filter(entry => entry.failed)" :key="item.key" class="error" role="alert">
       无法加载“{{ item.name }}”，保存时仍会保留这张图片。
@@ -171,11 +188,15 @@ defineExpose({ onPaste, closePreview });
 <style scoped>
 .images { display: grid; gap: 8px; min-width: 0; color: var(--text-secondary); font-size: 13px; }
 .heading { display: flex; align-items: baseline; justify-content: space-between; }
-.heading small { font-size: 12px; }
+.heading small { font-size: 12px; margin: 0 auto 0 8px; }
 .strip { display: flex; flex-wrap: wrap; gap: 9px; }
 .tile { position: relative; }
 .images button { padding: 0; font: inherit; cursor: pointer; }
-.images button:disabled { cursor: default; }
+.images button:disabled { cursor: default; opacity: .6; }
+.images .paste-image { padding: 4px 7px; color: var(--accent-dark); background: var(--accent-soft); border: 1px solid transparent; border-radius: 6px; font-size: 12px; }
+.paste-image kbd { margin-left: 3px; font-size: 11px; }
+.paste-image:enabled:hover { border-color: var(--accent); }
+.paste-image:enabled:active { background: var(--selected); }
 .thumb, .pick { background: var(--bg-main); color: var(--text-secondary); border: 1px solid var(--border); border-radius: var(--radius-control); }
 .images .thumb { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; width: 56px; height: 56px; overflow: hidden; font-size: 11px; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; cursor: zoom-in; }
