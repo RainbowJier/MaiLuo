@@ -8,7 +8,8 @@ import {
   formatScheduleMarkdown,
   selectExportGroups,
 } from '../../../shared/schedule-export.mjs';
-import { saveTextFile, showToast } from '../../store.js';
+import { beginToast, resolveToast, saveTextFile } from '../../store.js';
+import { useSpinnerTurn } from '../../ui/waiting.js';
 
 const props = defineProps({
   board: { type: Object, required: true },
@@ -23,6 +24,7 @@ const trigger = ref(null);
 const menu = ref(null);
 const includeArchived = ref(false);
 const exporting = ref(false);
+const { spinning, start: startSpin, stop: stopSpin } = useSpinnerTurn({ turnMs: 640 });
 
 const hasArchived = computed(() => props.board.versions.some(v => v.archived));
 const canToggleArchived = computed(() => props.versionId === -1 && hasArchived.value);
@@ -78,7 +80,9 @@ function positionMenu() {
 async function runExport(fmt) {
   if (exporting.value || props.disabled) return;
   exporting.value = true;
+  startSpin();
   menu.value?.hidePopover();
+  const toastId = beginToast(`正在导出 ${fmt.filterName}…`);
   try {
     const day = localDay();
     const opts = {
@@ -99,9 +103,11 @@ async function runExport(fmt) {
       content,
       filters: [{ name: fmt.filterName, extensions: [fmt.ext] }],
     });
-    if (ok) showToast(`已导出 ${fmt.filterName}：${name}`, 2800);
+    if (ok) resolveToast(toastId, `已导出 ${fmt.filterName}：${name}`, 'success', 3000);
+    else resolveToast(toastId, '已取消导出', 'info', 1800);
   } finally {
     exporting.value = false;
+    stopSpin();
   }
 }
 </script>
@@ -109,7 +115,10 @@ async function runExport(fmt) {
 <template>
   <button ref="trigger" type="button" class="btn-secondary sc-export-btn" data-testid="schedule-export"
           :popovertarget="menuId" :disabled="disabled || exporting" aria-label="导出排期">
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg v-if="spinning" class="spin-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
+    </svg>
+    <svg v-else width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M8 2.5v7.5M5 7l3 3 3-3M2.5 12.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1" />
     </svg>
     导出
@@ -141,8 +150,11 @@ async function runExport(fmt) {
   position: fixed; inset: auto; margin: 0; width: 248px; max-width: calc(100vw - 16px);
   padding: 6px; border: 1px solid var(--border); border-radius: 10px;
   background: var(--bg-card); color: var(--text-primary);
-  box-shadow: 0 8px 28px rgb(0 0 0 / 16%); font-size: 13px;
+  box-shadow: var(--shadow-panel); font-size: 13px;
+  transform-origin: top right;
+  animation: scPopIn 200ms var(--ease-out);
 }
+@keyframes scPopIn { from { opacity: 0; transform: translateY(-4px) scale(0.96); } }
 .sc-export-head { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px 6px; border-bottom: 1px solid var(--border-soft); }
 .sc-export-head strong { font-size: 13px; font-weight: 600; }
 .sc-export-head small { font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

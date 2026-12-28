@@ -1,0 +1,1 @@
+{"schema":1,"revision":4,"taskSeq":2,"versions":[{"id":1,"name":"v2","due":"2026-12-31"}],"tasks":[{"id":1,"name":"文书管理","versionId":1,"start":"2026-12-23","end":"2026-12-23","status":"done","progress":100,"note":"","lastProgress":0},{"id":2,"name":"CA 证书认证","versionId":1,"start":"2026-12-23","end":"2026-12-25","status":"doing","progress":0,"note":"","lastProgress":0}]}

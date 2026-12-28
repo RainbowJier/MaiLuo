@@ -85,6 +85,7 @@ export const S = reactive({
   toastAction: null,      // 当前提示条上的操作（如删除后的「撤销」），随提示一起清除
   toastDuration: 2600,    // 最近一次提示条的停留毫秒数（供 ToastStack 遵守撤销/长提示时长）
   toastSeq: 0,            // 单调序号：连续相同文案也能触发入栈
+  toastEvent: null,       // 显式类型与原地更新事件：{ op, id, text, type, duration, action }
   // v2 架构状态（多需求/多阶段流式运行态、表设计撤销栈计数、工作区索引缓存）
   runs: {},               // "${sessionId}:${stage}" (兼容旧 [sessionId]) -> runFsmState
   dbUndoRev: 0,           // 撤销/重做栈变更计数（驱动 canUndoDb / canRedoDb 响应式更新）
@@ -849,11 +850,36 @@ function wireEvents() {
 }
 
 let toastT = null;
-export function showToast(msg, ms = 2600, action = null) {
+let toastIdSeq = 0;
+export function showToast(msg, ms = 2600, action = null, type = '') {
   const duration = Math.max(1200, Number(ms) || 2600);
   S.toast = msg;
   S.toastAction = action;
   S.toastDuration = duration;
+  S.toastEvent = { op: 'push', id: `t-${++toastIdSeq}`, text: msg, duration, action, type };
+  S.toastSeq += 1;
+  clearTimeout(toastT);
+  toastT = setTimeout(() => { S.toast = ''; S.toastAction = null; }, duration);
+  return S.toastEvent.id;
+}
+
+/** 推入一条持久进行中的进度 Toast，返回句柄 ID，结束后用 resolveToast 原地态变为成功或失败。 */
+export function beginToast(text) {
+  const id = `t-${++toastIdSeq}`;
+  S.toast = text;
+  S.toastAction = null;
+  S.toastDuration = 0;
+  S.toastEvent = { op: 'push', id, text, type: 'loading', duration: 0, action: null };
+  S.toastSeq += 1;
+  return id;
+}
+
+export function resolveToast(id, text, type = 'success', ms = 2800, action = null) {
+  const duration = Math.max(1200, Number(ms) || 2800);
+  S.toast = text;
+  S.toastAction = action;
+  S.toastDuration = duration;
+  S.toastEvent = { op: 'update', id, text, type, duration, action };
   S.toastSeq += 1;
   clearTimeout(toastT);
   toastT = setTimeout(() => { S.toast = ''; S.toastAction = null; }, duration);

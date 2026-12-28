@@ -40,20 +40,25 @@
     </div>
 
     <!-- 2. 生成中骨架 -->
-    <div v-else-if="generating" class="tk-skeleton" data-testid="tasks-skeleton" aria-busy="true">
+    <div v-else-if="generating" class="tk-skeleton" :class="{ 'is-revealed': showSkeleton }" data-testid="tasks-skeleton" aria-busy="true">
       <div class="gate-bar">
         <div class="gate-info">
           <span class="gate-badge pending">正在拆分任务…</span>
           <span class="gate-summary">Pi 正在分析需求文档、表设计与功能代码设计，实时输出见底部终端</span>
         </div>
         <div class="gate-actions">
-          <button type="button" class="btn-ghost" @click="cancelAnalysis">取消拆分</button>
+          <button type="button" class="btn-secondary" @click="cancelAnalysis">取消拆分</button>
         </div>
       </div>
-      <div class="sk-block sk-graph"></div>
+      <div class="sk-block sk-graph">
+        <div class="sk-line w-35"></div>
+        <div class="sk-line w-70"></div>
+        <div class="sk-line w-55"></div>
+        <div class="sk-line w-85"></div>
+      </div>
       <div class="sk-row">
-        <div class="sk-block sk-card"></div>
-        <div class="sk-block sk-card"></div>
+        <div class="sk-block sk-card"><div class="sk-line w-45"></div><div class="sk-line w-85"></div><div class="sk-line w-65"></div></div>
+        <div class="sk-block sk-card"><div class="sk-line w-50"></div><div class="sk-line w-80"></div><div class="sk-line w-60"></div></div>
       </div>
     </div>
 
@@ -102,7 +107,8 @@
               <span v-else class="tk-stat ok">无并行冲突</span>
             </div>
           </div>
-          <div class="tk-switch" role="tablist" aria-label="视图切换">
+          <div ref="switchRef" class="tk-switch has-pill" role="tablist" aria-label="视图切换">
+            <span class="tk-switch-pill" aria-hidden="true"></span>
             <button type="button" :class="{ active: viewMode === 'board' }" role="tab" :aria-selected="viewMode === 'board'" @click="viewMode = 'board'">执行看板</button>
             <button type="button" :class="{ active: viewMode === 'map' }" role="tab" :aria-selected="viewMode === 'map'" @click="viewMode = 'map'">依赖地图</button>
             <button type="button" :class="{ active: viewMode === 'list' }" role="tab" :aria-selected="viewMode === 'list'" @click="viewMode = 'list'">任务清单</button>
@@ -340,6 +346,9 @@ import {
 } from '../../store.js';
 import { isDiscussionComplete } from '../../session-key.js';
 import { analyzeTaskPlan, normalizeTaskFilePath, tasksToMarkdown } from '../../tasks.js';
+import { askConfirm } from '../../ui/confirm.js';
+import { useDelayedBusy } from '../../ui/waiting.js';
+import { useSlidingIndicator } from '../../ui/sliding-indicator.js';
 import '../../styles/tasks.css';
 
 const session = computed(() => activeSession());
@@ -353,6 +362,7 @@ const codeDesignOk = computed(() => isCodeDesignConfirmed(session.value));
 const confirmed = computed(() => !!session.value?.stages?.tasks?.confirmed);
 const manual = computed(() => !!session.value?.stages?.tasks?.manual);
 const generating = computed(() => S.analyzing && session.value?.runningStage === 'tasks' && !tasksData.value);
+const showSkeleton = useDelayedBusy(() => generating.value, { delay: 220, minShow: 450 });
 const canGenerate = computed(() => !S.analyzing && discussionOk.value && dbOk.value && !!codeDesign.value && codeDesignOk.value && !!S.config.root);
 
 const plan = computed(() => analyzeTaskPlan(tasksData.value));
@@ -384,6 +394,8 @@ const readinessChecks = computed(() => {
 });
 
 const viewMode = ref('board');
+const switchRef = ref(null);
+useSlidingIndicator(switchRef, 'button.active', () => [viewMode.value, !!tasksData.value]);
 const board = ref(null);
 const page = ref({ first: 0, size: 1 });
 function measureBoard() {
@@ -440,9 +452,17 @@ function generate() {
   return runStage('tasks');
 }
 
-function regenerate() {
+async function regenerate() {
   if (!canGenerate.value) return;
-  if ((manual.value || confirmed.value) && !window.confirm('重新拆分将覆盖当前任务清单（含手动修改），继续？')) return;
+  if (manual.value || confirmed.value) {
+    const ok = await askConfirm({
+      title: '重新拆分任务',
+      message: '重新拆分将覆盖当前任务清单（含手动修改），继续？',
+      confirmText: '确认重新拆分',
+      danger: true,
+    });
+    if (!ok) return;
+  }
   editingId.value = '';
   return runStage('tasks');
 }
@@ -509,8 +529,14 @@ function onAddTask() {
   if (added) startEdit(added);
 }
 
-function onRemoveTask(task) {
-  if (!window.confirm(`确定删除任务 ${task.id}「${task.title}」吗？相关前置依赖引用会自动清理。`)) return;
+async function onRemoveTask(task) {
+  const ok = await askConfirm({
+    title: '删除任务',
+    message: `确定删除任务 ${task.id}「${task.title}」吗？相关前置依赖引用会自动清理。`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (!ok) return;
   if (editingId.value === task.id) editingId.value = '';
   removeTask(task.id);
 }

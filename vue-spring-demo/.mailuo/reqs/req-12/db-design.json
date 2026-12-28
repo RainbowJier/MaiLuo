@@ -1,0 +1,330 @@
+{
+  "dialect": "mysql",
+  "summary": "新增树形结构部门表 sys_department（parent_id 自引用表达层级，(parent_id, dept_name) 唯一索引兜底同级同名），现有用户表 sys_user 新增长期可空的 dept_id 字段表达「一名用户归属一个部门」且种子用户保持 NULL，不设内置/根部门保护，全部引用关系不建物理外键、由应用层校验。",
+  "tables": [
+    {
+      "id": "t_sys_department",
+      "name": "sys_department",
+      "comment": "部门表",
+      "purpose": "维护树形部门层级、唯一部门编码、启停状态、排序与备注，作为用户归属的组织单元，支持部门树展示与关键字搜索。",
+      "status": "new",
+      "fields": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "nullable": false,
+          "default": "",
+          "pk": true,
+          "autoIncrement": true,
+          "unique": true,
+          "comment": "主键"
+        },
+        {
+          "name": "dept_code",
+          "type": "VARCHAR(50)",
+          "nullable": false,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": true,
+          "comment": "部门编码（全局唯一），如 sales / sales_east；创建后不可修改，沿用 sys_role.role_code 约定"
+        },
+        {
+          "name": "dept_name",
+          "type": "VARCHAR(50)",
+          "nullable": false,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "部门名称；同一上级部门下不允许同名（uk_dept_parent_name 唯一索引兜底，顶级部门 parent_id 为 NULL 时唯一索引不生效，仍需应用层校验）"
+        },
+        {
+          "name": "parent_id",
+          "type": "BIGINT",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "上级部门 ID，引用 sys_department.id（不建物理外键，应用层保证存在且不形成循环层级）；NULL 表示顶级部门"
+        },
+        {
+          "name": "sort",
+          "type": "INT",
+          "nullable": false,
+          "default": "0",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "排序号，数值越小越靠前"
+        },
+        {
+          "name": "status",
+          "type": "TINYINT",
+          "nullable": false,
+          "default": "1",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "状态：1 启用，0 停用；停用部门及其下级部门不可用于新的用户归属（应用层校验）"
+        },
+        {
+          "name": "remark",
+          "type": "VARCHAR(200)",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "备注"
+        },
+        {
+          "name": "created_at",
+          "type": "DATETIME",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "创建时间（MyBatis-Plus MetaObjectHandler 自动填充）"
+        },
+        {
+          "name": "updated_at",
+          "type": "DATETIME",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "更新时间（MyBatis-Plus MetaObjectHandler 自动填充）"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "uk_dept_code",
+          "columns": [
+            "dept_code"
+          ],
+          "unique": true
+        },
+        {
+          "name": "uk_dept_parent_name",
+          "columns": [
+            "parent_id",
+            "dept_name"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_dept_parent_id",
+          "columns": [
+            "parent_id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_dept_status",
+          "columns": [
+            "status"
+          ],
+          "unique": false
+        }
+      ]
+    },
+    {
+      "id": "t_sys_user",
+      "name": "sys_user",
+      "comment": "用户表",
+      "purpose": "在现有用户表上新增部门归属字段，表达「一名用户归属一个部门」，支持用户列表按部门筛选与展示部门名称。",
+      "status": "modified",
+      "fields": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "nullable": false,
+          "default": "",
+          "pk": true,
+          "autoIncrement": true,
+          "unique": true,
+          "comment": "主键（现有）"
+        },
+        {
+          "name": "username",
+          "type": "VARCHAR(50)",
+          "nullable": false,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": true,
+          "comment": "登录用户名（唯一）（现有）"
+        },
+        {
+          "name": "password",
+          "type": "VARCHAR(100)",
+          "nullable": false,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "密码（BCrypt 哈希），只写不读（现有）"
+        },
+        {
+          "name": "nickname",
+          "type": "VARCHAR(50)",
+          "nullable": false,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "昵称（现有）"
+        },
+        {
+          "name": "email",
+          "type": "VARCHAR(100)",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "邮箱（现有）"
+        },
+        {
+          "name": "phone",
+          "type": "VARCHAR(20)",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "手机号（现有）"
+        },
+        {
+          "name": "role_id",
+          "type": "BIGINT",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "角色 ID，引用 sys_role.id（不建物理外键）（现有）"
+        },
+        {
+          "name": "dept_id",
+          "type": "BIGINT",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "部门 ID，引用 sys_department.id（不建物理外键，应用层保证部门存在且启用后方可新归属）；长期保持可空：种子用户与历史数据保持 NULL，新建用户由应用层要求必选",
+          "change": "added"
+        },
+        {
+          "name": "status",
+          "type": "TINYINT",
+          "nullable": false,
+          "default": "1",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "状态：1 启用，0 停用（现有）"
+        },
+        {
+          "name": "remark",
+          "type": "VARCHAR(200)",
+          "nullable": true,
+          "default": "",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "备注（现有）"
+        },
+        {
+          "name": "created_at",
+          "type": "DATETIME",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "创建时间（现有）"
+        },
+        {
+          "name": "updated_at",
+          "type": "DATETIME",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "pk": false,
+          "autoIncrement": false,
+          "unique": false,
+          "comment": "更新时间（现有）"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "uk_username",
+          "columns": [
+            "username"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_user_role_id",
+          "columns": [
+            "role_id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_user_dept_id",
+          "columns": [
+            "dept_id"
+          ],
+          "unique": false
+        }
+      ]
+    }
+  ],
+  "relations": [
+    {
+      "id": "rel_user_department",
+      "from": {
+        "table": "t_sys_user",
+        "columns": [
+          "dept_id"
+        ]
+      },
+      "to": {
+        "table": "t_sys_department",
+        "columns": [
+          "id"
+        ]
+      },
+      "cardinality": "N:1",
+      "kind": "direct",
+      "onDelete": "restrict",
+      "desc": "一名用户归属一个部门（长期可空：种子用户与历史数据保持 NULL）；部门下仍有用户时由应用层限制删除（restrict），停用部门不自动清空用户归属。"
+    },
+    {
+      "id": "rel_department_parent",
+      "from": {
+        "table": "t_sys_department",
+        "columns": [
+          "parent_id"
+        ]
+      },
+      "to": {
+        "table": "t_sys_department",
+        "columns": [
+          "id"
+        ]
+      },
+      "cardinality": "N:1",
+      "kind": "direct",
+      "onDelete": "restrict",
+      "desc": "部门自引用表达树形层级，parent_id 为 NULL 即顶级部门；存在下级部门时由应用层限制删除，且不允许把自身或自身下级设为上级（防循环）；不设内置/根部门，无内置保护规则。"
+    }
+  ],
+  "openQuestions": []
+}

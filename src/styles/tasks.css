@@ -78,9 +78,25 @@
 
 /* ---------- 骨架屏 ---------- */
 .tk-skeleton { display: flex; flex-direction: column; gap: 12px; padding: 6px 0 0; }
-.tk-skeleton .sk-graph { min-height: 220px; border: 1px solid var(--border-soft); border-radius: var(--radius-panel); }
+.tk-skeleton .sk-block {
+  display: flex; flex-direction: column; gap: 12px; padding: 18px;
+  background: var(--bg-card); border: 1px solid var(--border-soft);
+  opacity: .28; transition: opacity var(--dur-base) var(--ease-out);
+}
+.tk-skeleton.is-revealed .sk-block { opacity: 1; }
+.tk-skeleton .sk-line { height: 12px; }
+.tk-skeleton .sk-line.w-35 { width: 35%; height: 15px; }
+.tk-skeleton .sk-line.w-45 { width: 45%; height: 15px; }
+.tk-skeleton .sk-line.w-50 { width: 50%; height: 15px; }
+.tk-skeleton .sk-line.w-55 { width: 55%; }
+.tk-skeleton .sk-line.w-60 { width: 60%; }
+.tk-skeleton .sk-line.w-65 { width: 65%; }
+.tk-skeleton .sk-line.w-70 { width: 70%; }
+.tk-skeleton .sk-line.w-80 { width: 80%; }
+.tk-skeleton .sk-line.w-85 { width: 85%; }
+.tk-skeleton .sk-graph { min-height: 200px; border-radius: var(--radius-panel); }
 .tk-skeleton .sk-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-.tk-skeleton .sk-card { min-height: 136px; border: 1px solid var(--border-soft); border-radius: var(--radius-card); }
+.tk-skeleton .sk-card { min-height: 136px; border-radius: var(--radius-card); }
 
 /* ---------- 门禁栏 ---------- */
 .tab-tasks .gate-bar {
@@ -125,6 +141,7 @@
 .tk-stat.err { background: var(--red-soft); color: var(--red); border-color: transparent; }
 
 .tk-switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
   background: var(--bg-card-2);
@@ -134,6 +151,8 @@
   gap: 2px;
 }
 .tk-switch button {
+  position: relative;
+  z-index: 1;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
@@ -148,6 +167,24 @@
   background: var(--bg-card);
   color: var(--text-primary);
   box-shadow: var(--shadow-soft);
+}
+.tk-switch.has-pill button.active {
+  background: transparent;
+  box-shadow: none;
+}
+.tk-switch-pill {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 0;
+  border-radius: 999px;
+  background: var(--bg-card);
+  box-shadow: var(--shadow-soft);
+  pointer-events: none;
+  width: var(--ind-w, 0px);
+  opacity: var(--ind-o, 0);
+  transform: translateX(var(--ind-x, 0px));
+  transition: transform var(--dur-base) var(--ease-spring), width var(--dur-base) var(--ease-spring), opacity var(--dur-fast);
 }
 
 .tk-adjust-row {

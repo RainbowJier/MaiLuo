@@ -1,5 +1,11 @@
 <script setup>
 import { ref, watch } from 'vue';
+import AppSelect from '../AppSelect.vue';
+
+const TARGET_OPTIONS = [
+  { value: 'example', label: '示例值' },
+  { value: 'rule', label: '规则整行' },
+];
 
 const props = defineProps({ findings: { type: Array, required: true }, ignored: { type: Array, default: () => [] } });
 const emit = defineEmits(['close', 'locate', 'apply', 'ignore', 'restore']);
@@ -40,9 +46,8 @@ watch(() => props.findings, () => { customId.value = ''; });
       <button v-else type="button" class="dc-tool" data-testid="requirement-check-restore" @click="emit('restore', finding.id)">恢复检查</button>
       <div v-if="customId === finding.id && !ignored.includes(finding.id)" class="custom">
         <label>修改位置
-          <select v-model="customTarget" data-testid="requirement-check-custom-target" @change="editCustom(finding, customTarget)">
-            <option value="example">示例值</option><option value="rule">规则整行</option>
-          </select>
+          <AppSelect v-model="customTarget" block size="sm" test-id="requirement-check-custom-target" aria-label="修改位置"
+                     :options="TARGET_OPTIONS" @change="val => editCustom(finding, val)" />
         </label>
         <label>替换内容<textarea v-model="customText" data-testid="requirement-check-custom-input" rows="2"></textarea></label>
         <div class="actions"><button type="button" class="btn-primary" data-testid="requirement-check-custom-apply" :disabled="!customText.trim()" @click="applyCustom(finding)">应用修改</button><button type="button" class="dc-tool" @click="customId = ''">取消</button></div>

@@ -111,6 +111,52 @@ export function changeSchedule(data, action) {
   const { type, id, value } = action;
   if (type === 'version') {
     next.versions = [...data.versions, { id: next.revision, ...versionFields(value), archived: false }];
+  } else if (type === 'importBatch') {
+    check(isPlainObj(value), '导入数据无效');
+    const newVersions = Array.isArray(value.versions) ? value.versions : [];
+    const newTasks = Array.isArray(value.tasks) ? value.tasks : [];
+    check(newTasks.length > 0 && newTasks.length <= 100, '单次导入需包含 1 至 100 项任务');
+    check(newVersions.length <= 20, '单次最多新建 20 个版本');
+    let rev = data.revision;
+    let seq = data.taskSeq;
+    const keyToId = new Map();
+    const createdVersions = [];
+    for (const nv of newVersions) {
+      check(isPlainObj(nv) && typeof nv.key === 'string' && nv.key.trim() && !keyToId.has(nv.key), '新建版本标识无效');
+      const fields = versionFields(nv);
+      rev += 1;
+      keyToId.set(nv.key, rev);
+      createdVersions.push({ id: rev, ...fields, archived: false });
+    }
+    const createdTasks = [];
+    for (const nt of newTasks) {
+      check(isPlainObj(nt) && typeof nt.name === 'string', '任务数据无效');
+      let versionId;
+      if (nt.newVersionKey != null && nt.newVersionKey !== '') {
+        check(typeof nt.newVersionKey === 'string' && keyToId.has(nt.newVersionKey), '所属新建版本不存在');
+        versionId = keyToId.get(nt.newVersionKey);
+      } else {
+        versionId = nt.versionId ?? 0;
+        check(!data.versions.some(v => v.id === versionId && v.archived), '不能分配到已归档版本');
+      }
+      rev += 1;
+      seq += 1;
+      createdTasks.push({
+        id: seq,
+        name: nt.name.trim(),
+        versionId,
+        start: nt.start,
+        end: nt.end,
+        status: nt.status,
+        progress: nt.progress,
+        note: typeof nt.note === 'string' ? nt.note : '',
+        lastProgress: nt.lastProgress ?? 0,
+      });
+    }
+    next.revision = rev;
+    next.taskSeq = seq;
+    next.versions = [...data.versions, ...createdVersions];
+    next.tasks = [...data.tasks, ...createdTasks];
   } else if (['versionEdit', 'versionArchive', 'versionDelete'].includes(type)) {
     check(data.versions.some(v => v.id === id), '版本不存在');
     if (type === 'versionDelete') {

@@ -453,7 +453,7 @@ async function fill(name, text) {
   await typeText(text);
   assert(await readValue(name) === text, `${name} did not receive the typed text`);
 }
-const STOP_BUTTON = '.detail-header .btn-primary';
+const STOP_BUTTON = '.stage-dock .btn-primary, .detail-header .btn-primary';
 async function busyHasCancel() {
   return evalJs(`!!document.querySelector('.wf-step.running') && ${textOf(STOP_BUTTON)}.includes('取消')
     && !document.querySelector('${STOP_BUTTON}').disabled`);
@@ -883,22 +883,106 @@ async function testSchedule() {
   await waitVisible('schedule-name');
   await fill('schedule-name', '演示准备');
   await shot('schedule-edit');
-  await evalJs(`(() => {
-    const select = document.querySelector('[data-testid="schedule-target"]');
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  await pick(byId('schedule-target'), '0');
   await save();
   await pick(byId('schedule-version'), '0');
   await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 1 && document.querySelector('.sc-edit').innerText.includes('演示准备')`), 'moved task');
   await click('.sc-edit');
   await waitVisible('schedule-delete');
+  await evalJs('window.__useConfirmDialog = true');
   await click(byId('schedule-delete'));
+  await waitVisible('confirm-dialog');
+  await shot('confirm-dialog');
+  await click(byId('confirm-ok'));
+  await evalJs('window.__useConfirmDialog = false');
   await waitFor(() => evalJs(`!document.querySelector('.sc-task') && !document.querySelector('.sc-drawer')`), 'deleted task');
   await pick(byId('schedule-version'), '1');
   await click(byId('schedule-manage'));
   await waitVisible('schedule-version-delete');
   await click(byId('schedule-version-delete'));
   await waitFor(() => evalJs(`!document.querySelector('.sc-drawer') && document.querySelectorAll('.sc-task').length === 2 && document.querySelector('.sc-release').textContent.includes('未分配')`), 'delete version keeps tasks');
+  // AI 导入：先测「解析预览 -> 确认导入」自动新建版本与任务，再测「AI 一键导入」自动匹配已有版本。
+  const setAiInput = async (text) => evalJs(`(() => {
+    const el = document.querySelector('[data-testid="schedule-ai-input"]');
+    el.value = ${json(text)};
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await click(byId('schedule-ai-open'));
+  await waitVisible('schedule-ai-input');
+  await setAiInput('版本：v2.0 交付 2027-01-15\n1. 支付回调联调 3天 (进行中 60%)\n2. 灰度发布验证 2天');
+  await shot('schedule-ai-input');
+  await click(byId('schedule-ai-preview-btn'));
+  await waitVisible('schedule-ai-preview');
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="schedule-ai-task"]').length === 2`), 'ai preview tasks');
+  await shot('schedule-ai-preview');
+  await click(byId('schedule-ai-confirm-btn'));
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="schedule-ai-drawer"]') && document.querySelector('.sc-release').textContent.includes('v2.0') && document.querySelectorAll('.sc-task').length === 2`), 'ai preview import committed');
+  await click(byId('schedule-ai-open'));
+  await waitVisible('schedule-ai-input');
+  await setAiInput('[v2.0] 补充压测验收 2天 (已完成)');
+  await click(byId('schedule-ai-direct-btn'));
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="schedule-ai-drawer"]') && document.querySelector('.sc-release').textContent.includes('v2.0') && document.querySelectorAll('.sc-task').length === 3 && !!document.querySelector('.sc-task.done')`), 'ai direct import matched existing version');
+  await shot('schedule-ai-imported');
+  assert((await getState()).calls.filter(c => c.channel === 'schedule:ai-import').length === 2, 'schedule:ai-import IPC called twice');
+  assert(await evalJs(`parseFloat(getComputedStyle(document.querySelector('.sc-tabs-indicator')).width) > 20`), 'sliding tab indicator measured');
+  // 全部时间线 + 自动分组排序验证：先新增一个跨多周任务，再切到全部时间 / 按状态分组 / 按进度排序。
+  await click(byId('schedule-add'));
+  await waitVisible('schedule-name');
+  await fill('schedule-name', '远期上线回归');
+  await evalJs(`(() => {
+    const startInput = document.querySelector('[data-testid="schedule-start"]');
+    const endInput = document.querySelector('[data-testid="schedule-end"]');
+    startInput.valueAsNumber += 21 * 86400000;
+    endInput.valueAsNumber = startInput.valueAsNumber + 3 * 86400000;
+    startInput.dispatchEvent(new Event('input', { bubbles: true }));
+    endInput.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await save();
+  await pick(byId('schedule-span'), 'all');
+  await waitFor(() => evalJs(`document.querySelector('.sc-sheet')?.classList.contains('is-all') && document.querySelectorAll('.sc-calendar .sc-day').length > 21`), 'all-timeline span active');
+  await waitFor(() => evalJs(`document.querySelectorAll('.sc-task').length === 4`), 'all tasks across weeks visible together');
+  await shot('schedule-all-timeline');
+  await pick(byId('schedule-group'), 'status');
+  await waitFor(() => evalJs(`document.querySelectorAll('.sc-release-name.has-dot').length >= 2 && document.querySelector('.sc-grip').disabled`), 'status auto-grouping active and drag disabled');
+  await shot('schedule-group-status');
+  await pick(byId('schedule-group'), 'week');
+  await waitFor(() => evalJs(`document.querySelectorAll('section').length >= 2 && document.querySelector('.sc-release').textContent.includes('按周自动分组')`), 'week auto-grouping active');
+  await pick(byId('schedule-group'), 'version');
+  await pick(byId('schedule-sort'), 'name-asc');
+  await waitFor(() => evalJs(`document.querySelector('.sc-grip').disabled`), 'auto-sort disables manual grip');
+  const sortedNames = await evalJs(`[...document.querySelectorAll('.sc-task .sc-edit span')].map(el => el.textContent.trim())`);
+  const expectedNames = [...sortedNames].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  assert(sortedNames.join('|') === expectedNames.join('|'), 'tasks sorted by name-asc', { sortedNames, expectedNames });
+  await pick(byId('schedule-sort'), 'manual');
+  // 任务名称列左右伸缩拖拽：验证表头手柄、任务行竖线手柄、双向拖动、任务名区域实际变化与双击重置。
+  const colW = () => evalJs(`Math.round(document.querySelector('.sc-calendar .sc-name').getBoundingClientRect().width)`);
+  const editW = () => evalJs(`Math.round(document.querySelector('.sc-task .sc-edit').getBoundingClientRect().width)`);
+  const beforeColW = await colW();
+  const beforeEditW = await editW();
+  await rpc.call('drag', { selector: byId('schedule-col-resizer'), dx: 120, dy: 0, steps: 6 });
+  await waitFor(async () => (await colW()) >= beforeColW + 100, 'resize task name column wider from header');
+  const widenedColW = await colW();
+  assert(await evalJs(`Math.round(document.querySelector('.sc-task .sc-name').getBoundingClientRect().width) === ${widenedColW}`), 'task row left column matches header width');
+  assert((await editW()) >= beforeEditW + 100, 'task name button width expanded with column resize');
+  assert(await evalJs(`!document.querySelector('.sc-sheet').classList.contains('is-resizing')`), 'resizing state cleared after pointerup');
+  await shot('schedule-col-resized');
+  await rpc.call('drag', { selector: '.sc-task .sc-col-resizer.is-row', dx: -160, dy: 0, steps: 6 });
+  await waitFor(async () => (await colW()) <= widenedColW - 120, 'resize task name column narrower from task row divider');
+  await rpc.call('drag', { selector: '.sc-task .sc-col-resizer.is-row', dx: 140, dy: 0, steps: 6 });
+  await waitFor(async () => (await colW()) >= beforeColW + 80, 'resize task name column wider from task row divider');
+  await dblclick(byId('schedule-col-resizer'));
+  await waitFor(async () => Math.abs((await colW()) - beforeColW) <= 2, 'double click resets task name column width');
+  await pick(byId('schedule-span'), '14');
+  await waitFor(() => evalJs(`!document.querySelector('.sc-sheet')?.classList.contains('is-all')`), 'return to biweekly view');
+  await click(byId('open-palette'));
+  await waitVisible('command-palette');
+  await shot('command-palette');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="command-palette"]')`), 'command palette closes on Escape');
+  await click('.user-info-btn');
+  await waitFor(() => evalJs(`document.querySelector('#env-status-pop')?.matches(':popover-open')`), 'env popover opens');
+  await shot('env-popover');
+  await key('Escape');
   assert(!(await getState()).calls.some(c => c.channel === 'terminal:start'), 'standalone schedule started a terminal');
   await click(byId('schedule-open'));
 }
@@ -2000,7 +2084,7 @@ async function testThemeGradient(record) {
         assert(state.mode === mode && state.saved === mode && !state.transitioning,
           'theme must finish, persist, and release its transition state', state);
         if (mode === 'dark') {
-          assert(state.background === 'none' && state.sidebar === 'rgb(49, 45, 57)'
+          assert(state.background === 'none' && state.sidebar === 'rgb(34, 31, 40)'
             && state.panel === controls.background, 'dark sidebar and workspace use distinct solid surfaces', state);
           await shot(`theme-${preference}-dark`);
         }
@@ -2080,9 +2164,9 @@ async function testWindowControls(record) {
       controls: buttons.map(el => ({ label: el.getAttribute('aria-label'),
         drag: getComputedStyle(el).webkitAppRegion, height: el.getBoundingClientRect().height })) };
   })()`);
-  assert(layout.top === 0 && layout.sidebarTop === 0 && layout.drag === 'drag' && layout.controls.length === 3
+  assert(layout.top <= 10 && layout.sidebarTop <= 10 && layout.drag === 'drag' && layout.controls.length === 3
     && layout.controls.every(b => b.drag === 'no-drag' && b.height === 32),
-    'detail header and sidebar start at the top; header drags and controls stay clickable', layout);
+    'detail header and sidebar sit inside top frame; header drags and controls stay clickable', layout);
   try {
     await click('.window-control[aria-label="最大化"]');
     await waitFor(async () => (await rpc.call('window-state')).maximized
@@ -2522,8 +2606,8 @@ async function testDbDesignTab() {
   await openEmptyDbDesign();
   const steps = await evalJs(`[...document.querySelectorAll('.wf-step .wf-label')].map((n) => n.textContent.trim())`);
   assert(steps.join('/') === '需求讨论/数据库表设计/功能代码设计/拆分任务/功能实现', 'stepper lists all five stages in order', { steps });
-  const primary = String(await evalJs(`(document.querySelector('.detail-header .btn-primary') || {}).textContent || ''`)).trim();
-  assert(primary === '⚙ 生成表设计', 'header primary button should offer generation', { primary });
+  const primary = String(await evalJs(`(document.querySelector('.stage-dock .btn-primary, .detail-header .btn-primary') || {}).textContent || ''`)).trim();
+  assert(primary.includes('生成表设计'), 'stage dock primary button should offer generation', { primary });
   await shot('17-db-design-empty');
 
   // 2. 生成：只读分析请求携带目标方言；骨架屏可见；结果落地后 ER / 关联 / DDL 同步渲染

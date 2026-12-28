@@ -1,36 +1,61 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { MAX_DAY, MIN_DAY, daysBetween, taskStates, withProgress, withStatus } from '../../../shared/schedule.mjs';
+import { askConfirm, confirmState } from '../../ui/confirm.js';
+import { useDelayedBusy } from '../../ui/waiting.js';
+import AppSelect from '../AppSelect.vue';
 
 const props = defineProps({ editor: Object, versions: Array, busy: Boolean, error: String });
 const emit = defineEmits(['close', 'save', 'reload']);
-const dialog = ref(null);
-const draft = ref({ ...props.editor.value });
-const editingVersion = props.editor.type === 'versionEdit';
-const versionForm = editingVersion || props.editor.type === 'version';
-const title = editingVersion ? '管理版本' : versionForm ? '新建版本' : props.editor.id ? '编辑任务' : '新建任务';
-const completed = computed(() => props.editor.tasks.filter(t => t.status === 'done').length);
-const beyondDue = computed(() => props.editor.tasks.filter(t => t.status !== 'done' && t.end > draft.value.due).length);
-const dirtyVersion = computed(() => editingVersion && (
-  draft.value.name.trim() !== props.editor.value.name || draft.value.due !== props.editor.value.due
+
+const nameInput = ref(null);
+const draft = ref({});
+const showSaveSpinner = useDelayedBusy(() => props.busy, { delayMs: 300, minShowMs: 500 });
+
+const editingVersion = computed(() => props.editor?.type === 'versionEdit');
+const versionForm = computed(() => editingVersion.value || props.editor?.type === 'version');
+const title = computed(() => {
+  if (!props.editor) return '';
+  return editingVersion.value ? '管理版本' : versionForm.value ? '新建版本' : props.editor.id ? '编辑任务' : '新建任务';
+});
+const completed = computed(() => (props.editor?.tasks || []).filter(t => t.status === 'done').length);
+const beyondDue = computed(() => (props.editor?.tasks || []).filter(t => t.status !== 'done' && t.end > draft.value.due).length);
+const dirtyVersion = computed(() => editingVersion.value && (
+  String(draft.value.name || '').trim() !== props.editor.value.name || draft.value.due !== props.editor.value.due
 ));
 const isStaleError = computed(() => !!props.error && props.error.includes('重新加载'));
-const invalidRange = computed(() => !versionForm && draft.value.start && draft.value.end && draft.value.end < draft.value.start);
-const taskVersions = computed(() => props.versions.filter(v =>
-  !v.archived || (props.editor.id && v.id === props.editor.value.versionId)
+const invalidRange = computed(() => !versionForm.value && draft.value.start && draft.value.end && draft.value.end < draft.value.start);
+
+const taskVersions = computed(() => (props.versions || []).filter(v =>
+  !v.archived || (props.editor?.id && v.id === props.editor.value.versionId)
 ));
-if (!versionForm && !props.editor.id && !taskVersions.value.some(v => v.id === draft.value.versionId)) {
-  draft.value.versionId = 0;
-}
+const versionOptions = computed(() => taskVersions.value.map(v => ({
+  value: v.id,
+  label: `${v.name}${v.archived ? '（已归档）' : ''}`,
+  desc: v.due ? `${v.due} 交付` : '',
+})));
+const stateOptions = Object.entries(taskStates).map(([value, label]) => ({ value, label }));
+
+watch(() => props.editor, (ed) => {
+  if (!ed) return;
+  const next = { ...ed.value };
+  if (ed.type === 'task' && !ed.id && !taskVersions.value.some(v => v.id === next.versionId)) {
+    next.versionId = 0;
+  }
+  draft.value = next;
+  nextTick(() => nameInput.value?.focus());
+}, { immediate: true });
+
 const warning = computed(() => {
-  if (invalidRange.value) return '';
+  if (versionForm.value || invalidRange.value || !props.editor) return '';
   const t = draft.value;
-  const v = props.versions.find(v => v.id === t.versionId);
+  const v = (props.versions || []).find(v => v.id === t.versionId);
   if (v?.due && t.status !== 'done' && t.end > v.due) {
     return `结束日期超出 ${v.name} 交付日 ${daysBetween(v.due, t.end)} 天，仍可按所选日期保存。`;
   }
   return '';
 });
+
 function onProgressInput(event) {
   const raw = event.target.value;
   if (raw === '') { draft.value = { ...draft.value, progress: '' }; return; }
@@ -41,93 +66,147 @@ function onProgressInput(event) {
     draft.value = { ...draft.value, progress: val };
   }
 }
+
+function close() {
+  if (!props.busy) emit('close');
+}
+
 function save() {
-  if (invalidRange.value) return;
-  const value = versionForm ? { name: draft.value.name.trim(), due: draft.value.due } : { ...draft.value };
+  if (invalidRange.value || !props.editor) return;
+  const value = versionForm.value ? { name: String(draft.value.name || '').trim(), due: draft.value.due } : { ...draft.value };
   emit('save', { type: props.editor.type, id: props.editor.id, value });
 }
-function toggleArchive() {
-  if (dirtyVersion.value && !window.confirm('当前版本名称或交付日期有未保存的修改，继续操作将丢弃这些修改。确定继续吗？')) return;
+
+async function toggleArchive() {
+  if (!props.editor) return;
+  if (dirtyVersion.value) {
+    const ok = await askConfirm({
+      title: '放弃未保存的修改？',
+      message: '当前版本名称或交付日期有未保存的修改，继续操作将丢弃这些修改。确定继续吗？',
+      confirmText: '继续',
+    });
+    if (!ok) return;
+  }
   emit('save', { type: 'versionArchive', id: props.editor.id, value: !props.editor.value.archived });
 }
-function removeVersion() {
+
+async function removeVersion() {
+  if (!props.editor) return;
   const { id, tasks, value } = props.editor;
   const extra = dirtyVersion.value ? '\n（当前未保存的修改将被丢弃）' : '';
-  if (window.confirm(`确定删除版本「${value.name}」吗？\n该版本的 ${tasks.length} 项任务将移至「未分配」，任务内容和日期保持不变。${extra}`)) {
-    emit('save', { type: 'versionDelete', id });
+  const ok = await askConfirm({
+    title: '删除版本',
+    message: `确定删除版本「${value.name}」吗？\n该版本的 ${tasks.length} 项任务将移至「未分配」，任务内容和日期保持不变。${extra}`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (ok) emit('save', { type: 'versionDelete', id });
+}
+
+async function remove() {
+  if (!props.editor) return;
+  const ok = await askConfirm({
+    title: '删除任务',
+    message: `确定删除任务「${props.editor.value.name}」吗？此操作不可撤销。`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (ok) emit('save', { type: 'delete', id: props.editor.id });
+}
+
+function onKeydown(event) {
+  if (!props.editor || confirmState.open) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    close();
   }
 }
-function remove() {
-  if (window.confirm(`确定删除任务「${props.editor.value.name}」吗？`)) emit('save', { type: 'delete', id: props.editor.id });
-}
-onMounted(() => dialog.value.showModal());
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 </script>
 
 <template>
-  <dialog ref="dialog" class="sc-drawer" aria-labelledby="sc-dialog-title" @cancel.prevent="emit('close')">
-    <form @submit.prevent="save">
-      <header><h2 id="sc-dialog-title">{{ title }}</h2><button type="button" class="btn-icon" aria-label="关闭" @click="emit('close')">✕</button></header>
-      <fieldset :disabled="busy">
-        <label>{{ versionForm ? '版本名称' : '任务名称' }}
-          <input v-model="draft.name" autofocus required data-testid="schedule-name" :maxlength="versionForm ? undefined : 80" :placeholder="versionForm ? '例如 春节版、2026-12 或 1.4.3' : '输入任务名称'" />
-        </label>
-        <template v-if="versionForm">
-          <label>计划交付日期<input v-model="draft.due" data-testid="schedule-due" type="date" :min="MIN_DAY" :max="MAX_DAY" required /></label>
-          <template v-if="editingVersion">
-            <div class="version-counts">
-              <span>共 {{ editor.tasks.length }} 项任务</span><span>已完成 {{ completed }} 项</span>
-            </div>
-            <p v-if="draft.due && beyondDue > 0" class="sc-warning" role="status">
-              {{ beyondDue }} 项未完成任务超出{{ draft.due !== editor.value.due ? '新的' : '' }}交付日，任务日期保持不变。
-            </p>
-            <section class="version-actions">
-              <h3>版本操作</h3>
-              <button type="button" class="btn-secondary" data-testid="schedule-archive" @click="toggleArchive">
-                {{ editor.value.archived ? '恢复版本' : '归档版本' }}
+  <Teleport to="body">
+    <Transition name="sc-drawer-pop">
+      <div v-if="editor" class="sc-drawer-overlay" @click.self="close">
+        <aside class="sc-drawer" role="dialog" aria-modal="true" aria-labelledby="sc-dialog-title">
+          <form @submit.prevent="save">
+            <header>
+              <h2 id="sc-dialog-title">{{ title }}</h2>
+              <button type="button" class="btn-icon" aria-label="关闭" @click="close">✕</button>
+            </header>
+            <fieldset :disabled="busy">
+              <label>{{ versionForm ? '版本名称' : '任务名称' }}
+                <input ref="nameInput" v-model="draft.name" required data-testid="schedule-name"
+                       :maxlength="versionForm ? undefined : 80"
+                       :placeholder="versionForm ? '例如 春节版、2026-12 或 1.4.3' : '输入任务名称'" />
+              </label>
+              <template v-if="versionForm">
+                <label>计划交付日期<input v-model="draft.due" data-testid="schedule-due" type="date" :min="MIN_DAY" :max="MAX_DAY" required /></label>
+                <template v-if="editingVersion">
+                  <div class="version-counts">
+                    <span>共 {{ editor.tasks.length }} 项任务</span><span>已完成 {{ completed }} 项</span>
+                  </div>
+                  <p v-if="draft.due && beyondDue > 0" class="sc-warning" role="status">
+                    {{ beyondDue }} 项未完成任务超出{{ draft.due !== editor.value.due ? '新的' : '' }}交付日，任务日期保持不变。
+                  </p>
+                  <section class="version-actions">
+                    <h3>版本操作</h3>
+                    <button type="button" class="btn-secondary" data-testid="schedule-archive" @click="toggleArchive">
+                      {{ editor.value.archived ? '恢复版本' : '归档版本' }}
+                    </button>
+                    <p>{{ editor.value.archived ? '恢复后，版本及任务将按原顺序显示在「全部版本」中。' : '归档后从「全部版本」隐藏，可在版本下拉框中恢复。' }}</p>
+                    <button type="button" class="btn-secondary sc-remove" data-testid="schedule-version-delete" @click="removeVersion">删除版本</button>
+                    <p>保留全部任务和日期，移至「未分配」。</p>
+                  </section>
+                </template>
+              </template>
+              <template v-else>
+                <label>所属版本
+                  <AppSelect v-model="draft.versionId" block test-id="schedule-target" aria-label="所属版本"
+                             :options="versionOptions" :disabled="busy" />
+                </label>
+                <div class="sc-pair">
+                  <label>开始日期<input v-model="draft.start" type="date" required :min="MIN_DAY" :max="MAX_DAY" data-testid="schedule-start" /></label>
+                  <label>结束日期<input v-model="draft.end" type="date" required :min="draft.start || MIN_DAY" :max="MAX_DAY" data-testid="schedule-end" /></label>
+                </div>
+                <p v-if="invalidRange" class="sc-error" role="alert">结束日期不能早于开始日期</p>
+                <div class="sc-pair">
+                  <label>任务状态
+                    <AppSelect block aria-label="任务状态" :model-value="draft.status" :options="stateOptions" :disabled="busy"
+                               @change="draft = withStatus(draft, $event)" />
+                  </label>
+                  <label>完成进度（%）<input :value="draft.progress" type="number" required min="0" max="100" step="1" @input="onProgressInput" /></label>
+                </div>
+                <label>备注<textarea v-model="draft.note" placeholder="补充任务内容或注意事项（选填）" maxlength="10000" rows="5" /></label>
+                <p v-if="warning" role="status" class="sc-warning">{{ warning }}</p>
+              </template>
+              <p v-if="error" class="sc-error" role="alert">
+                {{ error }}
+                <button v-if="isStaleError" type="button" class="btn-ghost" data-testid="schedule-reload" :disabled="busy" @click="emit('reload')">重新加载</button>
+              </p>
+            </fieldset>
+            <footer>
+              <button v-if="!versionForm && editor.id" class="btn-ghost sc-remove" type="button" data-testid="schedule-delete" :disabled="busy" @click="remove">删除任务</button>
+              <button class="btn-tertiary" type="button" :disabled="busy" @click="close">取消</button>
+              <button class="btn-primary" data-testid="schedule-save" :disabled="busy">
+                <svg v-if="showSaveSpinner" class="spin-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
+                </svg>
+                {{ editor.id ? '保存修改' : versionForm ? '创建版本' : '创建任务' }}
               </button>
-              <p>{{ editor.value.archived ? '恢复后，版本及任务将按原顺序显示在「全部版本」中。' : '归档后从「全部版本」隐藏，可在版本下拉框中恢复。' }}</p>
-              <button type="button" class="btn-secondary sc-remove" data-testid="schedule-version-delete" @click="removeVersion">删除版本</button>
-              <p>保留全部任务和日期，移至「未分配」。</p>
-            </section>
-          </template>
-        </template>
-        <template v-else>
-          <label>所属版本
-            <select v-model="draft.versionId" data-testid="schedule-target">
-              <option v-for="v in taskVersions" :key="v.id" :value="v.id">{{ v.name }}{{ v.archived ? '（已归档）' : '' }}{{ v.due ? `　·　${v.due} 交付` : '' }}</option>
-            </select>
-          </label>
-          <div class="sc-pair">
-            <label>开始日期<input v-model="draft.start" type="date" required :min="MIN_DAY" :max="MAX_DAY" data-testid="schedule-start" /></label>
-            <label>结束日期<input v-model="draft.end" type="date" required :min="draft.start || MIN_DAY" :max="MAX_DAY" data-testid="schedule-end" /></label>
-          </div>
-          <p v-if="invalidRange" class="sc-error" role="alert">结束日期不能早于开始日期</p>
-          <div class="sc-pair">
-            <label>任务状态<select :value="draft.status" @change="draft = withStatus(draft, $event.target.value)">
-              <option v-for="(label, key) in taskStates" :key="key" :value="key">{{ label }}</option>
-            </select></label>
-            <label>完成进度（%）<input :value="draft.progress" type="number" required min="0" max="100" step="1" @input="onProgressInput" /></label>
-          </div>
-          <label>备注<textarea v-model="draft.note" placeholder="补充任务内容或注意事项（选填）" maxlength="10000" rows="5" /></label>
-          <p v-if="warning" role="status" class="sc-warning">{{ warning }}</p>
-        </template>
-        <p v-if="error" class="sc-error" role="alert">
-          {{ error }}
-          <button v-if="isStaleError" type="button" class="btn-ghost" data-testid="schedule-reload" :disabled="busy" @click="emit('reload')">重新加载</button>
-        </p>
-      </fieldset>
-      <footer>
-        <button v-if="!versionForm && editor.id" class="btn-ghost sc-remove" type="button" data-testid="schedule-delete" :disabled="busy" @click="remove">删除任务</button>
-        <button class="btn-secondary" type="button" :disabled="busy" @click="emit('close')">取消</button>
-        <button class="btn-primary" data-testid="schedule-save" :disabled="busy">{{ editor.id ? '保存修改' : versionForm ? '创建版本' : '创建任务' }}</button>
-      </footer>
-    </form>
-  </dialog>
+            </footer>
+          </form>
+        </aside>
+      </div>
+    </Transition>
+  </Teleport>
 </template>
 
 <style scoped>
 .version-counts, .version-actions { color: var(--text-secondary); font-size: 13px; }
-.version-counts { display: flex; justify-content: space-between; }
+.version-counts { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 .version-actions { display: grid; justify-items: start; gap: 10px; margin-top: 12px; padding-top: 20px; border-top: 1px solid var(--border-soft); }
 .version-actions h3 { font-size: inherit; color: var(--text-primary); }
 .version-actions .sc-remove { margin-top: 10px; }

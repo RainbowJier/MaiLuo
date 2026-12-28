@@ -5,7 +5,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MAX_DAY, MIN_DAY, addDays, daysBetween, weekStart, validDay, withStatus, withProgress, emptySchedule, changeSchedule } from '../shared/schedule.mjs';
 import { buildScheduleFileName, formatScheduleCsv, formatScheduleJson, formatScheduleMarkdown, sanitizeFileName } from '../shared/schedule-export.mjs';
+import {
+  extractJsonObject,
+  normalizeImportDay,
+  matchBoardVersion,
+  normalizeScheduleImportPlan,
+  buildImportBatchPayload,
+} from '../shared/schedule-import.mjs';
 import { createScheduleStore } from '../electron/main/schedule-store.mjs';
+import { analyzeScheduleImport } from '../electron/main/schedule-import.mjs';
 
 const task = { name: '准备发布说明', start: '2026-12-31', end: '2027-01-02', note: '手动排期', versionId: 0, status: 'doing', progress: 45 };
 
@@ -268,4 +276,186 @@ test('排期导出支持 CSV/Markdown/JSON，处理公式转义、归档过滤�
   const jsonSingle = JSON.parse(formatScheduleJson(data, { versionId: 1, day: '2026-12-26' }));
   assert.equal(jsonSingle.versions.length, 1);
   assert.equal(jsonSingle.tasks.length, 2);
+});
+
+test('importBatch 原子创建多版本与多任务，满足 revision/taskSeq 约束并拒绝非法输入', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mailuo-import-batch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const request = createScheduleStore(() => dir);
+  const run = action => request({ ...action, root: dir });
+
+  let board = await run({ type: 'load' });
+  board = await run({ type: 'version', revision: board.revision, value: { name: 'v1.4.3', due: '2027-01-10' } });
+  board = await run({ type: 'version', revision: board.revision, value: { name: '旧归档', due: '2026-12-20' } });
+  board = await run({ type: 'versionArchive', id: 2, revision: board.revision, value: true });
+
+  const imported = await run({
+    type: 'importBatch',
+    revision: board.revision,
+    value: {
+      versions: [{ key: 'new-1', name: 'v2.0', due: '2027-01-25' }],
+      tasks: [
+        { name: '补齐权限校验', versionId: 1, start: '2027-01-02', end: '2027-01-04', status: 'doing', progress: 40, lastProgress: 40, note: '现有版本' },
+        { name: '看板统计接口', versionId: null, newVersionKey: 'new-1', start: '2027-01-08', end: '2027-01-12', status: 'todo', progress: 0, lastProgress: 0, note: '' },
+        { name: '报表导出联调', versionId: null, newVersionKey: 'new-1', start: '2027-01-13', end: '2027-01-15', status: 'done', progress: 100, lastProgress: 0, note: '' },
+        { name: '临时调研', versionId: 0, start: '2027-01-03', end: '2027-01-03', status: 'late', progress: 25, lastProgress: 25, note: '' },
+      ],
+    },
+  });
+
+  const v2 = imported.versions.find(v => v.name === 'v2.0');
+  assert.ok(v2 && v2.id > 0 && v2.id <= imported.revision, 'created version id must satisfy revision invariant');
+  assert.equal(imported.tasks.length, 4);
+  assert.ok(imported.taskSeq <= imported.revision, 'taskSeq must not exceed revision');
+  assert.deepEqual(
+    imported.tasks.filter(item => item.versionId === v2.id).map(item => item.name),
+    ['看板统计接口', '报表导出联调'],
+  );
+
+  // 重新实例化 store 加载磁盘文件，确保落盘数据完整通过 validateSchedule。
+  const reloaded = await createScheduleStore(() => dir)({ type: 'load', root: dir });
+  assert.deepEqual(reloaded, imported);
+
+  assert.throws(() => changeSchedule(imported, { type: 'importBatch', revision: imported.revision, value: { versions: [], tasks: [] } }), /1 至 100 项任务/);
+  assert.throws(() => changeSchedule(imported, { type: 'importBatch', revision: imported.revision - 1, value: { versions: [], tasks: [task] } }), /重新加载/);
+  assert.throws(() => changeSchedule(imported, { type: 'importBatch', revision: imported.revision, value: { versions: [{ key: 'dup', name: '旧归档', due: '2027-02-01' }], tasks: [{ ...task, versionId: null, newVersionKey: 'dup' }] } }), /已存在/);
+  assert.throws(() => changeSchedule(imported, { type: 'importBatch', revision: imported.revision, value: { versions: [], tasks: [{ ...task, versionId: 2 }] } }), /已归档/);
+  assert.throws(() => changeSchedule(imported, { type: 'importBatch', revision: imported.revision, value: { versions: [], tasks: [{ ...task, versionId: null, newVersionKey: 'missing' }] } }), /所属新建版本不存在/);
+  await request.flush(500);
+});
+
+test('AI 导入解析器支持 JSON 提取、跨年日期、版本模糊匹配、归档拦截、日期进度修复与载荷裁剪', () => {
+  assert.deepEqual(extractJsonObject('结果如下：\n```json\n{"tasks":[{"name":"A"}]}\n```\n请查收'), { tasks: [{ name: 'A' }] });
+  assert.deepEqual(extractJsonObject('前缀 {"summary":"ok","tasks":[]} 后缀'), { summary: 'ok', tasks: [] });
+  assert.equal(extractJsonObject('纯文本无对象'), null);
+
+  assert.equal(normalizeImportDay('2026-12-31', '2026-12-28'), '2026-12-31');
+  assert.equal(normalizeImportDay('2027/1/5', '2026-12-28'), '2027-01-05');
+  assert.equal(normalizeImportDay('1月5日', '2026-12-28'), '2027-01-05');
+  assert.equal(normalizeImportDay('2026-02-29', '2026-12-28'), '');
+
+  const board = {
+    versions: [
+      { id: 1, name: 'v1.4.3', due: '2027-01-10', archived: false },
+      { id: 2, name: '旧归档', due: '2026-12-01', archived: true },
+    ],
+    tasks: [
+      { id: 1, versionId: 1, name: '登录鉴权重构', start: '2026-12-28', end: '2026-12-30', status: 'doing', progress: 50, lastProgress: 50, note: '' },
+    ],
+  };
+
+  assert.equal(matchBoardVersion('1.4.3', board.versions).kind, 'active');
+  assert.equal(matchBoardVersion('V1.4.3', board.versions).version.id, 1);
+  assert.equal(matchBoardVersion('旧归档', board.versions).kind, 'archived');
+  assert.equal(matchBoardVersion('未分配', board.versions).kind, 'unassigned');
+  assert.deepEqual(matchBoardVersion('v2.0', board.versions), { kind: 'new', name: 'v2.0' });
+
+  const autoPlan = normalizeScheduleImportPlan({
+    summary: '自动归属测试',
+    versions: [{ name: 'v2.0', due: '' }],
+    tasks: [
+      { name: '登录鉴权重构', versionName: '1.4.3', start: '2027-01-02', end: '2027-01-01', status: 'done', progress: 20 },
+      { name: '旧版补丁', versionName: '旧归档', start: '', end: '', status: 'todo', progress: 40 },
+      { name: '数据大屏', versionName: 'v2.0', start: '1月5日', end: '1月12日', status: 'doing', progress: 100 },
+      { name: '未指定版本任务', versionName: '', start: '2027-01-03', end: '2027-01-04', status: 'late', progress: '65%' },
+    ],
+    warnings: [],
+  }, board, { today: '2026-12-28', defaultVersionId: 1, versionMode: 'auto' });
+
+  assert.equal(autoPlan.versions.length, 1);
+  assert.deepEqual(autoPlan.versions[0], { key: 'new-1', name: 'v2.0', due: '2027-01-12' });
+
+  const [t1, t2, t3, t4] = autoPlan.tasks;
+  assert.equal(t1.versionId, 1);
+  assert.equal(t1.duplicate, true);
+  assert.equal(t1.start, '2027-01-01');
+  assert.equal(t1.end, '2027-01-02');
+  assert.equal(t1.status, 'done');
+  assert.equal(t1.progress, 100);
+
+  assert.equal(t2.versionId, 0);
+  assert.equal(t2.newVersionKey, null);
+  assert.equal(t2.start, '2026-12-28');
+  assert.equal(t2.end, '2026-12-28');
+  assert.equal(t2.status, 'doing');
+  assert.equal(t2.progress, 40);
+
+  assert.equal(t3.newVersionKey, 'new-1');
+  assert.equal(t3.start, '2027-01-05');
+  assert.equal(t3.end, '2027-01-12');
+  assert.equal(t3.status, 'done');
+  assert.equal(t3.progress, 100);
+
+  assert.equal(t4.versionId, 1);
+  assert.equal(t4.status, 'late');
+  assert.equal(t4.progress, 65);
+  assert.ok(autoPlan.warnings.some(w => w.includes('已归档')));
+  assert.ok(autoPlan.warnings.some(w => w.includes('起止日期倒置')));
+
+  // 取消勾选新建版本的任务后，裁剪后的 payload 不应包含悬空新建版本。
+  const pruned = buildImportBatchPayload(autoPlan, [t1.tempId, t4.tempId]);
+  assert.equal(pruned.versions.length, 0);
+  assert.equal(pruned.tasks.length, 2);
+
+  // force 模式全部归入指定版本，不新建版本。
+  const forcedPlan = normalizeScheduleImportPlan({
+    tasks: [{ name: '强制归入任务', versionName: 'v9.9', start: '2027-01-02', end: '2027-01-03', status: 'todo', progress: 0 }],
+  }, board, { today: '2026-12-28', defaultVersionId: 1, versionMode: 'force' });
+  assert.equal(forcedPlan.versions.length, 0);
+  assert.equal(forcedPlan.tasks[0].versionId, 1);
+});
+
+test('主进程 analyzeScheduleImport 使用无头 ephemeral/none 策略调用 Pi Provider 并支持取消与错误传播', async () => {
+  let capturedSpec = null;
+  const okProvider = {
+    async *execute(spec) {
+      capturedSpec = spec;
+      yield {
+        type: 'result',
+        isError: false,
+        text: '```json\n{"summary":"识别 1 项任务","versions":[{"name":"v2.1","due":"2027-01-20"}],"tasks":[{"name":"接入单点登录","versionName":"v2.1","start":"2027-01-05","end":"2027-01-08","status":"doing","progress":30,"note":"负责人：张三"}]}\n```',
+      };
+    },
+  };
+
+  const plan = await analyzeScheduleImport(okProvider, {
+    text: 'v2.1 接入单点登录 1月5日到1月8日 进行中30%',
+    today: '2026-12-28',
+    model: 'claude-test',
+    board: { versions: [{ id: 1, name: 'v1.4.3', due: '2027-01-10', archived: false }], tasks: [] },
+    defaultVersionId: 0,
+    versionMode: 'auto',
+  });
+
+  assert.equal(capturedSpec.session.mode, 'ephemeral');
+  assert.equal(capturedSpec.toolPolicy.mode, 'none');
+  assert.equal(capturedSpec.model, 'claude-test');
+  assert.ok(capturedSpec.userPrompt.includes('v1.4.3'));
+  assert.equal(plan.versions.length, 1);
+  assert.equal(plan.versions[0].name, 'v2.1');
+  assert.equal(plan.tasks[0].newVersionKey, 'new-1');
+  assert.equal(plan.tasks[0].progress, 30);
+
+  const errProvider = {
+    async *execute() {
+      yield { type: 'result', isError: true, errors: ['模型配额不足'] };
+    },
+  };
+  await assert.rejects(
+    analyzeScheduleImport(errProvider, { text: '测试任务', board: emptySchedule() }),
+    /模型配额不足/,
+  );
+
+  const ac = new AbortController();
+  ac.abort();
+  const abortProvider = {
+    async *execute(_spec, signal) {
+      signal.throwIfAborted();
+      yield { type: 'result', text: '{}' };
+    },
+  };
+  await assert.rejects(
+    analyzeScheduleImport(abortProvider, { text: '测试取消', board: emptySchedule() }, ac.signal),
+    { name: 'AbortError' },
+  );
 });

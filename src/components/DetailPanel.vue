@@ -1,53 +1,31 @@
 <template>
   <main class="detail-panel">
     <TitleBar>
-      <button class="btn-icon menu-btn" :inert="history.open" :class="{ active: S.sidebarOpen }" :aria-expanded="S.sidebarOpen" title="需求列表" @click="S.sidebarOpen = !S.sidebarOpen">
-        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+      <button class="btn-icon menu-btn" :inert="history.open" :class="{ active: S.sidebarOpen }" :aria-expanded="S.sidebarOpen" title="切换侧栏 (Ctrl+\)" @click="S.sidebarOpen = !S.sidebarOpen">
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
           <rect x="2" y="3" width="16" height="14" rx="2.5"/><path d="M7.5 3v14"/>
         </svg>
       </button>
-      <!-- 阶段流程条（仅当开放多个阶段时展示） -->
-      <div v-if="session && !session.freeChat && STEPS.length > 1" class="workflow-stepper" aria-label="需求阶段" role="navigation" :inert="history.open">
-        <template v-for="(st, i) in STEPS" :key="st.key">
-          <button class="wf-step" :aria-current="stage === st.key ? 'step' : undefined"
-                  :class="{
-                    active: stage === st.key,
-                    done: isStepDone(st.key),
-                    running: isStepRunning(st.key),
-                    locked: isStepLocked(st.key)
-                  }"
-                  :title="stepLockTitle(st.key)"
-                  :disabled="isStepLocked(st.key)"
-                  @click="setStage(st.key)">
-            <!-- 等待 AI 回复时徽标换成 …（与 release/v1.2/ui 的 running 态一致），其余时候显示序号 / ✓ -->
-            <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : i + 1) }}</span>
-            <span class="wf-label">{{ st.label }}</span>
-            <span v-if="st.key === 'discuss'" class="wf-count">{{ discussionBadge.text }}</span>
-            <span v-else-if="st.key === 'tasks' && tasksBadge.text" class="wf-count">{{ tasksBadge.text }}</span>
-          </button>
-          <span v-if="i < STEPS.length - 1" class="wf-arrow" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 4l4 4-4 4"/></svg>
-          </span>
+      <div class="crumb" :inert="history.open">
+        <template v-if="session">
+          <span v-if="projectName" class="crumb-proj" :title="S.config.root">{{ projectName }}</span>
+          <span v-if="projectName" class="crumb-sep" aria-hidden="true">/</span>
+          <strong class="crumb-title" :title="session.name">{{ session.name }}</strong>
+          <span v-if="crumbTag.text" class="crumb-tag" :class="crumbTag.cls">{{ crumbTag.text }}</span>
         </template>
+        <strong v-else class="crumb-title">{{ projectName || 'MaiLuo 工作台' }}</strong>
       </div>
       <div v-if="!session?.freeChat" class="detail-actions" :inert="history.open">
         <button v-if="session" type="button" class="btn-ghost btn-sm" data-testid="rollback-open"
                 :disabled="rollbackBlocked(session)" title="选择历史版本，一起回滚当前需求的文档与代码" @click="openHistory">
           <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 8a7 7 0 1 1 1 6M3 3v5h5M10 6v4l3 2" />
-          </svg>全部回滚
+          </svg>历史节点
         </button>
         <button type="button" class="btn-icon" title="清空当前需求全部内容" aria-label="清空当前需求全部内容" :disabled="S.analyzing || !session" @click="onReset">
           <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M16.5 8A6.5 6.5 0 1 0 17 12"/><path d="M17 4v4h-4"/>
           </svg>
-        </button>
-        <button v-if="session && stage !== 'implement' && STEPS.length > 1 && ((stage !== 'discuss' && stage !== 'codeDesign') || S.analyzing)" type="button" class="btn-primary" :disabled="!S.analyzing && (!canRun || (stage === 'dbDesign' && !discussionComplete) || (stage === 'tasks' && (!dbDesignConfirmed || !codeDesignConfirmed || !session.stages.codeDesign?.data)))" @click="S.analyzing ? cancelAnalysis() : runPrimary()">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path v-if="S.analyzing" d="M4 4l8 8M12 4l-8 8"/>
-            <path v-else d="M4 3l9 5-9 5z"/>
-          </svg>
-          {{ primaryLabel }}
         </button>
       </div>
       <span v-else style="flex: 1"></span>
@@ -62,7 +40,20 @@
       <!-- 未配置项目 / 未选中需求 -->
       <div v-if="!session" class="pending-hero" :class="S.config.root ? 'empty-no-session' : 'empty-no-project'">
         <div class="empty-illustration" aria-hidden="true">
-          <span class="shape s1"></span><span class="shape s2"></span><span class="shape s3"></span>
+          <svg v-if="!S.config.root" viewBox="0 0 120 96" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="16" y="24" width="88" height="56" rx="10" stroke="var(--border)" stroke-width="1.5" />
+            <path d="M16 36h30l8-12H26a10 10 0 0 0-10 10v2Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4" />
+            <path d="M36 52h48M36 62h30" stroke="var(--border)" stroke-width="2" />
+            <circle cx="84" cy="62" r="4" fill="var(--accent)" />
+          </svg>
+          <svg v-else viewBox="0 0 120 96" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="20" y="16" width="80" height="64" rx="10" stroke="var(--border)" stroke-width="1.5" />
+            <path d="M20 34h80M52 34v46" stroke="var(--border)" stroke-width="1.2" />
+            <rect x="28" y="44" width="16" height="6" rx="3" fill="var(--bg-hover)" />
+            <rect x="28" y="56" width="16" height="6" rx="3" fill="var(--bg-hover)" />
+            <rect x="62" y="44" width="28" height="8" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.3" />
+            <path d="M62 62h24M62 70h16" stroke="var(--border)" stroke-width="2" />
+          </svg>
         </div>
         <template v-if="!S.config.root">
           <p class="empty-title">未配置项目</p>
@@ -220,6 +211,44 @@
         <ImplementPanel :key="`${session.id}:${session.claudeId}`" />
       </template>
     </div>
+
+    <!-- 底部居中悬浮「阶段星轨 Dock」（共享滑行胶囊 + 唯一阶段主动作） -->
+    <div v-if="session && !session.freeChat && STEPS.length > 1" class="stage-dock-wrap" :inert="history.open">
+      <div class="stage-dock">
+        <div ref="stepperRef" class="workflow-stepper dock-steps" aria-label="需求阶段" role="navigation">
+          <span class="wf-indicator" :class="{ 'is-ready': stepIndicatorReady }" :style="stepIndicatorStyle" aria-hidden="true" />
+          <button v-for="(st, i) in STEPS" :key="st.key"
+                  class="wf-step" :aria-current="stage === st.key ? 'step' : undefined"
+                  :class="{
+                    active: stage === st.key,
+                    done: isStepDone(st.key),
+                    running: isStepRunning(st.key),
+                    locked: isStepLocked(st.key)
+                  }"
+                  :title="stepLockTitle(st.key)"
+                  :disabled="isStepLocked(st.key)"
+                  @click="setStage(st.key)">
+            <!-- 等待 AI 回复时徽标换成 …，完成态展示 ✓，其余展示 01~05 -->
+            <span class="wf-num">{{ isStepRunning(st.key) ? '…' : (isStepDone(st.key) && stage !== st.key ? '✓' : String(i + 1).padStart(2, '0')) }}</span>
+            <span class="wf-label">{{ st.label }}</span>
+            <span v-if="st.key === 'discuss'" class="wf-count">{{ discussionBadge.text }}</span>
+            <span v-else-if="st.key === 'tasks' && tasksBadge.text" class="wf-count">{{ tasksBadge.text }}</span>
+          </button>
+        </div>
+        <template v-if="dockPrimary.visible">
+          <span class="dock-divider" aria-hidden="true" />
+          <button type="button" class="btn-primary dock-cta" :disabled="dockPrimary.disabled" @click="dockPrimary.onClick">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path v-if="S.analyzing" d="M4 4l8 8M12 4l-8 8"/>
+              <path v-else-if="dockPrimary.advance" d="M3.5 8h9M9 4.5 12.5 8 9 11.5"/>
+              <path v-else d="M4 3l9 5-9 5z"/>
+            </svg>
+            {{ dockPrimary.label }}
+          </button>
+        </template>
+      </div>
+    </div>
+
     <PreflightDialog />
     <Teleport to="body">
       <RequirementRollback v-if="session && history.open" :key="session.id" :session="session" v-bind="history"
@@ -252,6 +281,8 @@ import ImplementPanel from './tasks/ImplementPanel.vue';
 import PreflightDialog from './tasks/PreflightDialog.vue';
 import RequirementRollback from './RequirementRollback.vue';
 import RunProgressBar from './RunProgressBar.vue';
+import { askConfirm } from '../ui/confirm.js';
+import { useSlidingIndicator } from '../ui/sliding-indicator.js';
 
 // 阶段图谱按需懒加载（任务 DAG / 接口 / 业务流程），避免启动首屏解析整包渲染引擎
 const ChainGraph = defineAsyncComponent(() => import('./ChainGraph.vue'));
@@ -307,9 +338,14 @@ async function loadHistory(action, options = {}) {
 }
 /** 未开放的阶段一律按需求讨论渲染（历史数据留在槽位里，不展示） */
 const stage = computed(() => ENABLED_STAGES.includes(currentStage()) ? currentStage() : 'discuss');
-
 const discussionBadge = computed(() => getStagePlugin('discuss').badge(session.value));
 const tasksBadge = computed(() => getStagePlugin('tasks').badge(session.value));
+const stepperRef = ref(null);
+const { indicatorStyle: stepIndicatorStyle, indicatorReady: stepIndicatorReady } = useSlidingIndicator(
+  stepperRef,
+  '.wf-step.active',
+  () => [stage.value, session.value?.id, session.value?.freeChat, discussionBadge.value.text, tasksBadge.value.text],
+);
 
 const bizFlow = computed(() => currentBizFlow());
 const apiFlow = computed(() => currentApiFlow());
@@ -363,13 +399,52 @@ function stepLockTitle(key) {
   return '';
 }
 
+const projectName = computed(() => {
+  const root = String(S.config.root || '').replace(/[\\/]+$/, '');
+  return root.split(/[\\/]/).filter(Boolean).pop() || '';
+});
+
+const crumbTag = computed(() => {
+  const s = session.value;
+  if (!s) return { text: '', cls: '' };
+  if (s.freeChat) return { text: '自由会话', cls: '' };
+  const idx = STEPS.findIndex(item => item.key === stage.value);
+  const num = idx >= 0 ? String(idx + 1).padStart(2, '0') : '';
+  const name = STAGE_LABELS[stage.value] || '需求讨论';
+  const prefix = num ? `${num} ${name}` : name;
+  if (isStepRunning(stage.value)) return { text: `${prefix} · 执行中`, cls: 'live' };
+  if (isStepDone(stage.value)) return { text: `${prefix} · 已确认`, cls: 'ok' };
+  return { text: prefix, cls: '' };
+});
+
+/** 底部星轨 Dock 右侧唯一主动作 */
+const dockPrimary = computed(() => {
+  if (!session.value || STEPS.length <= 1) return { visible: false };
+  if (S.analyzing) {
+    return { visible: true, label: '取消执行', disabled: false, advance: false, onClick: cancelAnalysis };
+  }
+  if (stage.value === 'discuss' && discussionComplete.value) {
+    return { visible: true, label: '进入数据库表', disabled: isStepLocked('dbDesign'), advance: true, onClick: () => setStage('dbDesign') };
+  }
+  if (stage.value === 'codeDesign' && codeDesignConfirmed.value) {
+    return { visible: true, label: '进入拆分任务', disabled: isStepLocked('tasks'), advance: true, onClick: () => setStage('tasks') };
+  }
+  if (stage.value === 'implement' || stage.value === 'discuss' || stage.value === 'codeDesign') {
+    return { visible: false };
+  }
+  const disabled = !canRun.value
+    || (stage.value === 'dbDesign' && !discussionComplete.value)
+    || (stage.value === 'tasks' && (!dbDesignConfirmed.value || !codeDesignConfirmed.value || !session.value.stages.codeDesign?.data));
+  return { visible: true, label: primaryLabel.value, disabled, advance: false, onClick: runPrimary };
+});
+
 /** 头部主按钮 */
 const primaryLabel = computed(() => {
   if (S.analyzing) return '取消执行';
   if (stage.value === 'bizFlow') return bizFlow.value ? '重新生成流程' : '生成业务流程';
   if (stage.value === 'apiFlow') return apiFlow.value ? '重新生成接口' : '生成接口流程图';
   if (stage.value === 'tasks') return tasksData.value ? '重新拆分任务' : '拆分任务';
-  if (stage.value === 'dbDesign') return dbDesign.value ? '↻ 重新生成表设计' : '⚙ 生成表设计';
+  if (stage.value === 'dbDesign') return dbDesign.value ? '重新生成表设计' : '生成表设计';
   return implementData.value ? '补充实现' : '开始实现';
 });
 
@@ -406,9 +481,13 @@ const visibleFunctions = computed(() =>
 
 const graphKey = computed(() => `${S.activeId}|${stage.value}|${S.currentFn}|${S.dataRev}`);
 
-function onReset() {
-  if (window.confirm(`确定清空当前需求的全部内容吗？\n\n将清除讨论消息、业务决定、需求文档、版本历史和所有阶段产物，并开启一个全新的 pi 会话。此操作不可撤销。`)) {
-    resetWorkflow();
-  }
+async function onReset() {
+  const ok = await askConfirm({
+    title: '清空当前需求',
+    message: '确定清空当前需求的全部内容吗？\n\n将清除讨论消息、业务决定、需求文档、版本历史和所有阶段产物，并开启一个全新的 pi 会话。此操作不可撤销。',
+    confirmText: '确认清空',
+    danger: true,
+  });
+  if (ok) resetWorkflow();
 }
 </script>

@@ -10,6 +10,7 @@ import DiscussionFlow from './DiscussionFlow.vue';
 import DiscussionMarkdown from './DiscussionMarkdown.vue';
 import RequirementCheck from './RequirementCheck.vue';
 import { checkRequirements, applyRequirementFix } from '../../requirement-check.js';
+import { askConfirm } from '../../ui/confirm.js';
 import AppSelect from '../AppSelect.vue';
 
 const props = defineProps({
@@ -30,9 +31,14 @@ const versionOptions = computed(() => props.discussion.history.map(item => ({ va
 const split = computed(() => extractCodeDesign(props.discussion.document));
 const markdown = computed(() => snapshot.value?.document ?? split.value.requirements);
 const designSections = computed(() => split.value.sections.filter(section => section.hasContent));
-function moveDesign() {
+async function moveDesign() {
   const titles = designSections.value.map(item => item.title).join('、');
-  if (window.confirm(`将「${titles}」移入功能代码设计草稿？原文将保留在历史版本中。`)) {
+  const ok = await askConfirm({
+    title: '移入功能代码设计',
+    message: `将「${titles}」移入功能代码设计草稿？原文将保留在历史版本中。`,
+    confirmText: '确认移入',
+  });
+  if (ok) {
     importLegacyCodeDesign();
   }
 }

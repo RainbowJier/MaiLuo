@@ -5,6 +5,9 @@ import {
   importLegacyCodeDesign, saveTextFile, markStageFresh, updateCodeDesignDraft, setStage,
 } from '../store.js';
 import { extractCodeDesign } from '../code-design.js';
+import { askConfirm } from '../ui/confirm.js';
+import { useDelayedBusy } from '../ui/waiting.js';
+import AppSelect from './AppSelect.vue';
 import DiscussionMarkdown from './discussion/DiscussionMarkdown.vue';
 import '../styles/code-design.css';
 
@@ -17,30 +20,52 @@ const draft = computed({
 });
 const dirty = computed(() => slot.value.edit != null);
 const busy = computed(() => S.analyzing || session.value.status === 'running');
+const generating = computed(() => busy.value && session.value?.runningStage === 'codeDesign');
+const showSkeleton = useDelayedBusy(generating, { delayMs: 300, minShowMs: 500 });
 const stale = computed(() => stageStaleness('codeDesign').status === 'stale');
 const dbStale = computed(() => stageStaleness('dbDesign').status === 'stale');
 const extracted = computed(() => extractCodeDesign(session.value.discussion?.document));
 const legacy = computed(() => extracted.value.sections.filter(item => item.hasContent));
 const locked = computed(() => busy.value || dbStale.value || !!legacy.value.length);
 const status = computed(() => dirty.value ? '未保存' : stale.value ? '待核对' : slot.value.confirmed ? '已确认' : '待确认');
+const historyOptions = computed(() => (slot.value.history || []).map((version, i) => ({
+  value: String(i),
+  label: `v${version.version} · ${version.source === 'manual' ? '手动保存' : '生成'}`,
+})));
 
-function generate() {
+async function generate() {
   if (locked.value || dirty.value) return;
-  if (saved.value && !window.confirm('根据需求和表设计重新生成功能代码设计？当前版本会保留在历史中。')) return;
+  if (saved.value) {
+    const ok = await askConfirm({
+      title: '重新生成功能代码设计',
+      message: '根据需求和表设计重新生成功能代码设计？当前版本会保留在历史中。',
+      confirmText: '重新生成',
+    });
+    if (!ok) return;
+  }
   runStage('codeDesign');
 }
-function restore(event) {
-  if (!event.target.value) return;
-  const previous = slot.value.history?.[Number(event.target.value)];
-  event.target.value = '';
-  if (previous && window.confirm('把这个版本载入编辑器？保存后才会更新设计。')) updateCodeDesignDraft(previous.data.document);
+async function restore(index) {
+  const previous = slot.value.history?.[Number(index)];
+  if (!previous) return;
+  const ok = await askConfirm({
+    title: '载入历史版本',
+    message: '把这个版本载入编辑器？保存后才会更新设计。',
+    confirmText: '载入编辑器',
+  });
+  if (ok) updateCodeDesignDraft(previous.data.document);
 }
 function exportMarkdown() {
   const title = session.value.name.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 90);
   saveTextFile({ name: `${title}-功能代码设计.md`, content: draft.value, filters: [{ name: 'Markdown', extensions: ['md'] }] });
 }
-function migrate() {
-  if (window.confirm('将以下章节从需求文档移到设计草稿，原文保留在需求历史中。\n' + legacy.value.map(item => item.title).join('、'))) importLegacyCodeDesign();
+async function migrate() {
+  const ok = await askConfirm({
+    title: '移入功能代码设计',
+    message: '将以下章节从需求文档移到设计草稿，原文保留在需求历史中。\n' + legacy.value.map(item => item.title).join('、'),
+    confirmText: '确认移入',
+  });
+  if (ok) importLegacyCodeDesign();
 }
 </script>
 
@@ -63,10 +88,8 @@ function migrate() {
       <h2>功能代码设计</h2>
       <span class="code-design-status" :class="{ done: status === '已确认' }" data-testid="code-design-status">{{ status }}</span>
       <div class="code-design-actions">
-        <select v-if="slot.history?.length" class="btn-ghost btn-sm" aria-label="设计历史" :disabled="busy || dirty" @change="restore">
-          <option value="">历史版本</option>
-          <option v-for="(version,i) in slot.history" :key="version.version" :value="i">v{{ version.version }} · {{ version.source === 'manual' ? '手动保存' : '生成' }}</option>
-        </select>
+        <AppSelect v-if="historyOptions.length" size="sm" placeholder="历史版本" aria-label="设计历史"
+                   model-value="" :options="historyOptions" :disabled="busy || dirty" @change="restore" />
         <button class="btn-ghost btn-sm" data-testid="code-design-export-btn" :disabled="!draft.trim()" @click="exportMarkdown">导出 .md</button>
         <template v-if="dirty">
           <button class="btn-ghost btn-sm" :disabled="busy" data-testid="code-design-reset-btn" @click="updateCodeDesignDraft(null)">放弃修改</button>
@@ -86,7 +109,16 @@ function migrate() {
       <div class="code-design-pane">
         <header>文档预览<small>实时更新</small></header>
         <div class="code-design-preview" data-testid="code-design-preview">
-          <DiscussionMarkdown v-if="draft.trim()" :text="draft" />
+          <div v-if="showSkeleton && !draft.trim()" class="code-design-skeleton" aria-busy="true">
+            <span class="sk-line w40" style="height:18px" />
+            <span class="sk-line w90" />
+            <span class="sk-line w75" />
+            <span class="sk-line w50" style="height:16px;margin-top:12px" />
+            <span class="sk-line w95" />
+            <span class="sk-line w85" />
+            <span class="sk-line w70" />
+          </div>
+          <DiscussionMarkdown v-else-if="draft.trim()" :text="draft" />
           <div v-else class="code-design-empty" data-testid="code-design-empty">
             <h3>{{ busy ? '正在生成设计…' : '从需求和表设计开始' }}</h3>
             <p>点击「生成设计」或在左侧直接编写。确认后，任务拆分与功能实现都会使用这份设计。</p>

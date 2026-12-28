@@ -24,6 +24,8 @@ import DbTableDetail from './DbTableDetail.vue';
 import DbDdlPanel from './DbDdlPanel.vue';
 import DbOpenQuestions from './DbOpenQuestions.vue';
 import AppSelect from '../AppSelect.vue';
+import { askConfirm } from '../../ui/confirm.js';
+import { useDelayedBusy } from '../../ui/waiting.js';
 import '../../styles/db-design.css';
 
 const GEN_CAPTIONS = ['正在只读扫描后端实体 / Mapper / SQL，归纳现有库表…', '正在结合需求讨论推导表结构…', '正在整理表关联、索引与待决问题…', '正在抽取 JSON 契约并归一化…'];
@@ -32,6 +34,7 @@ const session = computed(() => activeSession());
 const contract = computed(() => currentDbDesign());
 const slot = computed(() => session.value?.stages?.dbDesign || null);
 const generating = computed(() => !!S.analyzing && session.value?.runningStage === 'dbDesign');
+const showSkeleton = useDelayedBusy(() => generating.value, { delay: 220, minShow: 450 });
 const confirmed = computed(() => !!slot.value?.confirmed);
 const manual = computed(() => !!session.value && !!S.dbManual[session.value.id]);
 const changes = computed(() => (session.value ? S.dbChanges[session.value.id] || null : null));
@@ -137,8 +140,16 @@ const gateSummary = computed(() => {
   return `共 ${stats.value.tables} 张表 · ${stats.value.fields} 个字段 · ${stats.value.relations} 条关联${n}${confirmed.value ? '；可进入功能代码设计' : '；确认后进入功能代码设计'}`;
 });
 function generate() { runStage('dbDesign'); }
-function regenerate() {
-  if ((manual.value || confirmed.value) && !window.confirm('重新生成将从零覆盖当前表设计（含手动修改），继续？')) return;
+async function regenerate() {
+  if (manual.value || confirmed.value) {
+    const ok = await askConfirm({
+      title: '重新生成表设计',
+      message: '重新生成将从零覆盖当前表设计（含手动修改），继续？',
+      confirmText: '确认重新生成',
+      danger: true,
+    });
+    if (!ok) return;
+  }
   highlightedRel.value = null;
   runStage('dbDesign');
 }
@@ -241,7 +252,7 @@ defineExpose({ regenerate, generate });
     </div>
 
     <!-- 生成中骨架（FR-10） -->
-    <div v-else-if="generating" class="skeleton-stage db-skeleton">
+    <div v-else-if="generating" class="skeleton-stage db-skeleton" :class="{ 'is-revealed': showSkeleton }">
       <p class="sk-caption">{{ caption }}</p>
       <div class="sk-row">
         <div class="sk-card sk-list"><div class="sk-line w60"></div><div class="sk-line w90"></div><div class="sk-line w70"></div><div class="sk-line w80"></div><div class="sk-line w50"></div><div class="sk-line w75"></div></div>
@@ -335,7 +346,10 @@ defineExpose({ regenerate, generate });
         <div class="db-adjust">
           <span class="db-adjust-icon" aria-hidden="true">✨</span>
           <input v-model="adjustText" class="db-adjust-input" placeholder="告诉 AI 如何调整设计，例如：给订单表增加退款状态字段，并补充退款单表" aria-label="调整设计指令" @keydown.enter="onAdjustEnter">
-          <button type="button" class="btn-primary" :class="{ 'is-loading': generating }" :disabled="S.analyzing || !adjustText.trim()" title="把指令与当前契约（含手动修改）一并交给 AI，仅应用本次变更（FR-21）" @click="onAdjust">调整设计</button>
+          <button type="button" class="btn-primary" :disabled="S.analyzing || !adjustText.trim()" title="把指令与当前契约（含手动修改）一并交给 AI，仅应用本次变更（FR-21）" @click="onAdjust">
+            <svg v-if="generating" class="spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/></svg>
+            {{ generating ? '调整中…' : '调整设计' }}
+          </button>
         </div>
       </div>
 

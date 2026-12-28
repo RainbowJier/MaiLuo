@@ -36,8 +36,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 20px 22px;
-  background: linear-gradient(120deg, var(--bg-card), color-mix(in srgb, var(--accent-soft) 24%, var(--bg-card)));
+  padding: 18px 22px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-card);
+  box-shadow: var(--inner-top), var(--shadow-soft);
 }
 .im-hero-copy { min-width: 0; }
 .im-hero-copy h2 { margin-top: 9px; }
@@ -78,7 +82,8 @@
 .im-wave-head strong { color: var(--text-primary); font-size: 13px; }
 .im-wave-state { color: var(--text-secondary); font-size: 11.5px; }
 .im-task-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 10px; }
-.im-task-card, .im-result-card { display: flex; min-width: 0; flex-direction: column; gap: 8px; padding: 13px 14px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg-card); box-shadow: var(--shadow-soft); }
+.im-task-card, .im-result-card { display: flex; min-width: 0; flex-direction: column; gap: 8px; padding: 13px 15px; border: 1px solid var(--border-soft); border-radius: var(--radius-card); background: var(--bg-card); box-shadow: var(--inner-top), var(--shadow-soft); transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
+.im-task-card:hover { border-color: var(--border); box-shadow: var(--inner-top), 0 4px 12px -4px rgba(45, 31, 19, 0.08); }
 .im-task-card.critical { border-left: 3px solid var(--accent); }
 .im-task-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .im-task-card h4 { color: var(--text-primary); font-size: 13px; overflow-wrap: anywhere; }

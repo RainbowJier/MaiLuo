@@ -1,6 +1,13 @@
 <script setup>
 import { computed, ref } from 'vue';
 import { diagnoseTask } from '../../task-diagnosis.js';
+import AppSelect from '../AppSelect.vue';
+
+const CHECK_OPTIONS = [
+  { value: 'build', label: 'npm run build' },
+  { value: 'test', label: 'npm test' },
+  { value: 'maven', label: 'mvn verify' },
+];
 
 const props = defineProps({
   task: { type: Object, required: true }, status: { type: String, required: true },
@@ -35,9 +42,7 @@ const check = ref(props.task.files?.some(file => /(?:\.java|pom\.xml)$/i.test(fi
     <template v-if="diagnosis.kind==='dependency' && canRecover">
       <p>已有改动时，安装并验证成功后采纳改动。没有改动时，安装后由 AI 重试。安装和验证会执行项目命令，请先确认项目可信。</p>
       <label>安装后验证命令
-        <select v-model="check" :disabled="disabled" :aria-label="'安装后验证命令 '+task.id">
-          <option value="build">npm run build</option><option value="test">npm test</option><option value="maven">mvn verify</option>
-        </select>
+        <AppSelect v-model="check" size="sm" :disabled="disabled" :aria-label="'安装后验证命令 '+task.id" :options="CHECK_OPTIONS" />
       </label>
       <button class="btn-ghost btn-sm" :disabled="disabled" @click="emit('install', check)">确认并安装依赖</button>
     </template>

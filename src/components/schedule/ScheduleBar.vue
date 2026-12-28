@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { addDays, daysBetween } from '../../../shared/schedule.mjs';
 
 const props = defineProps({ task: Object, first: String, last: String, today: String, due: String, busy: Boolean });
-const emit = defineEmits(['edit', 'save']);
+const emit = defineEmits(['edit', 'save', 'preview']);
 const preview = ref(null);
 const dates = computed(() => preview.value || props.task);
 const length = computed(() => daysBetween(dates.value.start, dates.value.end) + 1);
@@ -65,6 +65,7 @@ function begin(event) {
       next.end = addDays(end, shift);
     }
     preview.value = next;
+    emit('preview', { start: next.start, end: next.end });
     const barRect = bar.getBoundingClientRect();
     const flipBelow = barRect.top < 64;
     tip.value = {
@@ -84,6 +85,7 @@ function begin(event) {
       if (bar.hasPointerCapture(pointer)) bar.releasePointerCapture(pointer);
     } catch { /* ignore */ }
     preview.value = null;
+    emit('preview', null);
     stop = null;
   }
   function drop(e) {

@@ -17,6 +17,8 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createScheduleStore } from '../../electron/main/schedule-store.mjs';
 import { createRollbackService } from '../../electron/main/requirement-rollback.mjs';
+import { addDays, localDay, validDay } from '../../shared/schedule.mjs';
+import { normalizeScheduleImportPlan } from '../../shared/schedule-import.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -169,6 +171,61 @@ ipcMain.on('sessions:save-sync', (event, data) => {
 
 const schedule = createScheduleStore(() => state.config.root);
 ipcMain.handle('schedule:request', (_event, action) => schedule(action));
+ipcMain.handle('schedule:ai-import-cancel', (_event, id) => record('schedule:ai-import-cancel', id));
+ipcMain.handle('schedule:ai-import', async (_event, payload = {}) => {
+  record('schedule:ai-import', payload);
+  await sleep(180);
+  const text = String(payload.text || '').trim();
+  if (!text) return { error: '请输入或粘贴需要导入的排期内容。' };
+  const board = await schedule({ type: 'load', root: payload.root });
+  const today = validDay(payload.today) ? payload.today : localDay();
+  const activeVersions = board.versions.filter(v => !v.archived);
+  const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const rawVersions = [];
+  const rawTasks = [];
+  let currentVersion = '';
+  for (const line of lines) {
+    const verMatch = line.match(/^(?:版本|里程碑|#+\s*)[:：]?\s*([^\s（(：:]+)(?:.*?(?:交付|截止)[日期：:\s]*(\d{4}-\d{2}-\d{2}))?/);
+    if (verMatch && !/^[-*\d]/.test(line)) {
+      currentVersion = verMatch[1].trim();
+      if (verMatch[2]) rawVersions.push({ name: currentVersion, due: verMatch[2] });
+      continue;
+    }
+    const clean = line.replace(/^[-*•\d.)、\s]+/, '').trim();
+    if (!clean) continue;
+    let versionName = currentVersion;
+    const inlineVer = clean.match(/^\[([^\]]+)\]\s*(.+)$/) || clean.match(/^【([^】]+)】\s*(.+)$/);
+    let body = clean;
+    if (inlineVer) {
+      versionName = inlineVer[1].trim();
+      body = inlineVer[2].trim();
+    } else if (!versionName) {
+      const matched = activeVersions.find(v => clean.includes(v.name));
+      if (matched) versionName = matched.name;
+    }
+    const status = /已完成|done/i.test(body) ? 'done' : /延期|late/i.test(body) ? 'late' : /进行中|doing|\d+%/i.test(body) ? 'doing' : 'todo';
+    const pctMatch = body.match(/(\d{1,3})\s*%/);
+    const progress = status === 'done' ? 100 : pctMatch ? Number(pctMatch[1]) : (status === 'doing' ? 50 : 0);
+    const daysMatch = body.match(/(\d+)\s*天/);
+    const span = daysMatch ? Math.max(1, Math.min(14, Number(daysMatch[1]))) : 2;
+    const offset = rawTasks.length;
+    const start = addDays(today, offset);
+    const end = addDays(start, span - 1);
+    const name = body.replace(/[（(][^）)]*[）)]/g, '').replace(/\d+\s*天/g, '').replace(/\d{1,3}\s*%/g, '').trim() || body.slice(0, 40);
+    rawTasks.push({ name, versionName, start, end, status, progress, note: `AI 解析自：${clean}` });
+  }
+  const plan = normalizeScheduleImportPlan({
+    summary: `识别出 ${rawTasks.length} 项排期任务`,
+    versions: rawVersions,
+    tasks: rawTasks,
+    warnings: [],
+  }, board, {
+    today,
+    defaultVersionId: Number.isInteger(payload.defaultVersionId) ? payload.defaultVersionId : 0,
+    versionMode: payload.versionMode === 'force' ? 'force' : 'auto',
+  });
+  return { plan, revision: board.revision };
+});
 ipcMain.handle('layouts:load', async () => state.layouts);
 ipcMain.handle('layouts:save', async (_e, data) => {
   if (resetting) return true;

@@ -7,9 +7,20 @@ import { computed } from 'vue';
 import { activeRun, backgroundRunningCount, cancelRun } from '../store.js';
 import { STAGE_LABELS } from '../session-key.js';
 import { RUN_STATES, isRunActive, normalizeUsage } from '../stores/run-fsm.js';
+import { useProgressTiming } from '../ui/waiting.js';
 
 const run = computed(() => activeRun());
-const visible = computed(() => !!(run.value && isRunActive(run.value)));
+const active = computed(() => !!(run.value && isRunActive(run.value)));
+const { showBar, showEta, elapsedText } = useProgressTiming(active, { showDelayMs: 450, etaDelayMs: 1000 });
+const visible = computed(() => active.value && (showBar.value || run.value?.status === RUN_STATES.CANCELING));
+const etaHint = computed(() => {
+  if (!showEta.value || !run.value) return '';
+  if (run.value.status === RUN_STATES.QUEUED) return '等待队列空闲';
+  if (run.value.status === RUN_STATES.VALIDATING) return '即将完成';
+  if (run.value.status === RUN_STATES.REPAIRING) return '修正格式中，约 10–30s';
+  if (run.value.stage === 'implement') return '并行执行中，视改动规模而定';
+  return '通常需 15–60s';
+});
 const otherRunningCount = computed(() =>
   Math.max(0, Number(backgroundRunningCount.value || 0) - (isRunActive(run.value) ? 1 : 0))
 );
@@ -94,21 +105,27 @@ function onCancel() {
 </script>
 
 <template>
-  <div v-if="visible" class="run-progress-bar" role="status" aria-live="polite">
-    <span class="rpb-dot" :class="phaseInfo.cls" aria-hidden="true"></span>
-    <span class="rpb-badge" :class="phaseInfo.cls">{{ phaseInfo.label }}</span>
-    <span v-if="stageLabel" class="rpb-stage">{{ stageLabel }}</span>
-    <span v-if="toolSummary" class="rpb-tool mono" :title="toolSummary">{{ toolSummary }}</span>
-    <span v-if="otherRunningCount > 0" class="rpb-bg-pill" :title="`其他 ${otherRunningCount} 个后台任务正在运行`">其他需求后台运行中 ({{ otherRunningCount }})</span>
-    <span class="rpb-spacer"></span>
-    <span v-if="tokenText" class="rpb-tokens mono">{{ tokenText }}</span>
-    <button
-      type="button"
-      class="btn-ghost btn-sm rpb-cancel"
-      :disabled="canceling"
-      @click="onCancel"
-    >
-      {{ canceling ? '取消中…' : '取消' }}
-    </button>
+  <div class="rpb-fold" :class="{ 'is-open': visible }">
+    <div>
+      <div v-if="active" class="run-progress-bar" role="status" aria-live="polite">
+        <span class="rpb-dot" :class="phaseInfo.cls" aria-hidden="true"></span>
+        <span class="rpb-badge" :class="phaseInfo.cls">{{ phaseInfo.label }}</span>
+        <span v-if="stageLabel" class="rpb-stage">{{ stageLabel }}</span>
+        <span v-if="toolSummary" class="rpb-tool mono" :title="toolSummary">{{ toolSummary }}</span>
+        <span v-if="showEta" class="rpb-elapsed mono">已用 {{ elapsedText }}</span>
+        <span v-if="etaHint" class="rpb-eta">· {{ etaHint }}</span>
+        <span v-if="otherRunningCount > 0" class="rpb-bg-pill" :title="`其他 ${otherRunningCount} 个后台任务正在运行`">其他需求后台运行中 ({{ otherRunningCount }})</span>
+        <span class="rpb-spacer"></span>
+        <span v-if="tokenText" class="rpb-tokens mono">{{ tokenText }}</span>
+        <button
+          type="button"
+          class="btn-ghost btn-sm rpb-cancel"
+          :disabled="canceling"
+          @click="onCancel"
+        >
+          {{ canceling ? '取消中…' : '取消' }}
+        </button>
+      </div>
+    </div>
   </div>
 </template>

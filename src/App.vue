@@ -1,28 +1,49 @@
 <template>
   <div class="app-shell">
     <Sidebar />
-    <SchedulePanel v-if="S.scheduleOpen" :key="S.config.root" :root="S.config.root" />
-    <div v-show="!S.scheduleOpen" class="main-stack" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
+    <SchedulePanel v-if="S.scheduleOpen" class="canvas-frame" :key="S.config.root" :root="S.config.root" />
+    <div v-show="!S.scheduleOpen" class="main-stack canvas-frame" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
          :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 0) + 'px' }">
       <DetailPanel />
       <AgentTerminal v-if="hasDrawer" />
     </div>
   </div>
   <ConfigModal />
+  <ConfirmDialog />
+  <CommandPalette />
   <ToastStack />
 </template>
 
 <script setup>
-import { computed, onMounted } from 'vue';
+import { computed, onBeforeUnmount, onMounted } from 'vue';
 import SchedulePanel from './components/schedule/SchedulePanel.vue';
 import Sidebar from './components/Sidebar.vue';
 import DetailPanel from './components/DetailPanel.vue';
 import AgentTerminal from './components/AgentTerminal.vue';
 import ConfigModal from './components/ConfigModal.vue';
+import ConfirmDialog from './components/ConfirmDialog.vue';
+import CommandPalette from './components/CommandPalette.vue';
 import ToastStack from './components/ToastStack.vue';
 import { S, activeSession, initApp } from './store.js';
 
 const hasDrawer = computed(() => S.activeId != null && !activeSession()?.freeChat);
 
-onMounted(() => initApp());
+function onGlobalShortcut(ev) {
+  if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+  if (ev.key === '\\') {
+    ev.preventDefault();
+    S.sidebarOpen = !S.sidebarOpen;
+  } else if (ev.key === '`' && !S.scheduleOpen && hasDrawer.value) {
+    ev.preventDefault();
+    S.terminalOpen = !S.terminalOpen;
+  }
+}
+
+onMounted(() => {
+  initApp();
+  window.addEventListener('keydown', onGlobalShortcut);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalShortcut);
+});
 </script>

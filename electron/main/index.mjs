@@ -9,6 +9,9 @@ import { chmod, unlink, writeFile } from 'node:fs/promises';
 import { recordRequirementDelivery } from './requirement-history.mjs';
 import { createRollbackService } from './requirement-rollback.mjs';
 import { createScheduleStore } from './schedule-store.mjs';
+import { analyzeScheduleImport } from './schedule-import.mjs';
+import { MAX_IMPORT_TEXT } from '../../shared/schedule-import.mjs';
+import { localDay, validDay } from '../../shared/schedule.mjs';
 import { readJson, writeJson, flushWrites } from './persist.mjs';
 import { detectProjects } from './project.mjs';
 import { BLOCKED_CHILD_ENV_KEYS, sanitizeChildEnv } from './child-env.mjs';
@@ -578,6 +581,64 @@ if (gotSingleInstanceLock) {
   });
 
   handleTrusted('schedule:request', (_event, action) => schedule(action));
+  const scheduleImports = new Map();
+  handleTrusted('schedule:ai-import-cancel', (e, id) => {
+    const job = scheduleImports.get(e.sender.id);
+    if (job?.id === id) job.controller.abort();
+  });
+  handleTrusted('schedule:ai-import', async (e, p) => {
+    const sender = e.sender;
+    const key = sender.id;
+    if (!UUID_RE.test(p?.requestId) || typeof p?.text !== 'string') {
+      return { error: '导入参数无效。' };
+    }
+    const text = p.text.trim();
+    if (!text) return { error: '请输入或粘贴需要导入的排期内容。' };
+    if (text.length > MAX_IMPORT_TEXT) {
+      return { error: `输入内容不能超过 ${MAX_IMPORT_TEXT.toLocaleString()} 字，请精简后再导入。` };
+    }
+    if (scheduleImports.has(key)) {
+      return { error: '上次 AI 排期分析仍在进行，请稍候或先取消。' };
+    }
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, 90000);
+    scheduleImports.set(key, { id: p.requestId, controller });
+    sender.once('destroyed', abort);
+    sender.once('did-start-navigation', abort);
+    try {
+      const board = await schedule({ type: 'load', root: p.root });
+      controller.signal.throwIfAborted();
+      const cfg = await readJson('config.json', {});
+      const cleanModel = typeof cfg?.model === 'string' ? cfg.model.trim() : '';
+      const model = cleanModel && MODEL_RE.test(cleanModel) ? cleanModel : '';
+      const today = validDay(p.today) ? p.today : localDay();
+      const plan = await analyzeScheduleImport(createPiCliProvider(), {
+        text,
+        board,
+        today,
+        defaultVersionId: Number.isInteger(p.defaultVersionId) ? p.defaultVersionId : 0,
+        versionMode: p.versionMode === 'force' ? 'force' : 'auto',
+        currentPeriod: p.currentPeriod && validDay(p.currentPeriod.first) && validDay(p.currentPeriod.last)
+          ? { first: p.currentPeriod.first, last: p.currentPeriod.last }
+          : null,
+        model,
+      }, controller.signal);
+      return { plan, revision: board.revision };
+    } catch (err) {
+      if (controller.signal.aborted) return { error: 'AI 分析已取消或超时。' };
+      const msg = String(err?.message || '');
+      if (/^(请输入|输入内容|未从输入|模型未返回|Pi |AI 分析|未找到 pi|项目|请先选择)/.test(msg)) {
+        return { error: msg };
+      }
+      return { error: '无法完成 AI 排期分析，请检查 Pi 配置后重试。' };
+    } finally {
+      clearTimeout(timer);
+      sender.off('destroyed', abort);
+      sender.off('did-start-navigation', abort);
+      scheduleImports.delete(key);
+    }
+  });
 
   handleTrusted('layouts:load', async () => readJson('layouts.json', {}));
   handleTrusted('layouts:save', async (_e, data) => { await writeJson('layouts.json', data); return true; });

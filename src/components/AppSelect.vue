@@ -237,6 +237,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', onGlobalScroll, true);
   window.removeEventListener('resize', onGlobalResize);
 });
+
+defineExpose({ focus: () => triggerRef.value?.focus() });
 </script>
 
 <template>

@@ -1,0 +1,12 @@
+{
+  "algorithm": "sha256",
+  "slug": "req-12",
+  "exportedAt": "2026-12-19T10:27:21.357Z",
+  "files": {
+    "spec.json": "65302b977e41e4720a9a50cb1c81cfed4015cc7f1bf66ae5451a4310fde544df",
+    "spec.md": "187a27cd94af0f5f0a9495e105d5efec420754c04020d36dfa0cb9c760925d36",
+    "db-design.json": "90b9d8d6d02ac13cf4577d39e7a40c6de701e831371e6a3e42baffcaf7e5afdd",
+    "schema.sql": "28cf429ce53278f6bb85d4950a1f83500173b8a57724e98ffe3439c1d99f1dfb",
+    "migration.sql": "1a36c0f23ea1829a998960124c135da8a700fdb7ed24666541018be0b22a97cc"
+  }
+}

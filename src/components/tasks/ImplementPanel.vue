@@ -11,6 +11,8 @@ import {
   stageStaleness, copyText, canReconfirmImplementation, reconfirmImplementation,
 } from '../../store.js';
 import { buildTaskExecutionPlan } from '../../task-execution.js';
+import { askConfirm } from '../../ui/confirm.js';
+import { useSlidingIndicator } from '../../ui/sliding-indicator.js';
 import '../../styles/implement.css';
 
 const data = computed(() => currentImplement());
@@ -19,9 +21,14 @@ const recovery = ref(null);
 function openDiagnosisRecovery(task, { files = [], notes = '' } = {}) {
   recovery.value = { id:task.id, files:files.join('\n'), notes, check:'maven' };
 }
-function installDependencies(task, check) {
+async function installDependencies(task, check) {
   if (!['build','test','maven'].includes(check)) return;
-  if (!window.confirm('确认在可信项目中安装依赖并执行所选验证命令？已有改动时，验证成功后将采纳改动。没有改动时由 AI 重试。后续任务可能产生模型费用。')) return;
+  const ok = await askConfirm({
+    title: '安装依赖并验证',
+    message: '确认在可信项目中安装依赖并执行所选验证命令？已有改动时，验证成功后将采纳改动。没有改动时由 AI 重试。后续任务可能产生模型费用。',
+    confirmText: '确认执行',
+  });
+  if (!ok) return;
   startImplementation({retryTaskId:task.id,recovery:{mode:'install',check,extraFiles:[],notes:''}});
 }
 function locateTask(id) {
@@ -29,7 +36,7 @@ function locateTask(id) {
   card?.scrollIntoView({ behavior:'smooth', block:'center' });
   card?.focus({ preventScroll:true });
 }
-function recover(task,mode) {
+async function recover(task,mode) {
   const {files,notes,check} = recovery.value;
   const extraFiles = files.split('\n').map(f=>f.trim().replaceAll('\\','/')).filter(Boolean);
   if (extraFiles.some(f=>/[:*?]/.test(f) || f.split('/').some(x=>['','.','..','.git','.mailuo-worktrees'].includes(x.toLowerCase())))) {
@@ -37,11 +44,17 @@ function recover(task,mode) {
     return;
   }
   const action = mode==='adopt' ? '请确认已完成其他人工验收。将执行所选项目命令，成功后采纳改动' : '将补充说明与上次失败摘要交给 AI 继续修改';
-  if (!window.confirm([action+'，并继续后续任务。',...extraFiles.map(f=>'批准追加文件 '+f),'仅对可信项目执行，后续任务可能产生模型费用。'].join('\n'))) return;
+  const ok = await askConfirm({
+    title: mode === 'adopt' ? '验证并采纳改动' : '继续修复任务',
+    message: [action+'，并继续后续任务。',...extraFiles.map(f=>'批准追加文件 '+f),'仅对可信项目执行，后续任务可能产生模型费用。'].join('\n'),
+    confirmText: '确认继续',
+  });
+  if (!ok) return;
   recovery.value=null;
   startImplementation({retryTaskId:task.id,recovery:{mode,extraFiles,notes,check}});
 }
 const tab = ref('work');
+const tabsRef = ref(null);
 const query = ref('');
 const verifying = ref(false);
 const running = computed(() => implementing());
@@ -55,8 +68,13 @@ watch(running, (active, _, cleanup) => {
 const canceling = computed(() => implementationRun()?.status === 'canceling');
 const stale = computed(() => stageStaleness('implement').status === 'stale');
 const canReconfirm = computed(() => stale.value && canReconfirmImplementation());
-function confirmExistingResult() {
-  if (window.confirm('请确认已核对需求与表设计的变更，现有实现仍满足全部验收条件。沿用结果不会重新执行任务或测试。')) {
+async function confirmExistingResult() {
+  const ok = await askConfirm({
+    title: '沿用现有实现结果',
+    message: '请确认已核对需求与表设计的变更，现有实现仍满足全部验收条件。沿用结果不会重新执行任务或测试。',
+    confirmText: '确认沿用',
+  });
+  if (ok) {
     reconfirmImplementation();
   }
 }
@@ -125,6 +143,7 @@ function headline() {
   if (data.value?.error) return '执行已中断';
   return data.value ? '仍有任务未完成' : '准备执行';
 }
+useSlidingIndicator(tabsRef, '[aria-selected="true"]', () => [tab.value, tabs.value.length, plan.value.counts.done]);
 </script>
 
 <template>
@@ -134,12 +153,13 @@ function headline() {
       <button class="btn-ghost" @click="setStage('tasks')">返回任务拆分</button>
     </div>
     <template v-else>
-      <div class="im-tabs" role="tablist" aria-label="功能实现视图">
+      <div ref="tabsRef" class="im-tabs" role="tablist" aria-label="功能实现视图">
         <button v-for="([id,title,badge],index) in tabs" :key="id" role="tab" :id="'im-tab-'+id"
           :data-testid="'im-tab-'+id" :aria-selected="tab===id" :aria-controls="'im-view-'+id"
           :tabindex="tab===id ? 0 : -1" @keydown="moveTab($event,index)" @click="selectTab(id)">
           {{ title }} <span v-if="badge">{{ badge }}</span>
         </button>
+        <span class="im-tabs-indicator" aria-hidden="true"></span>
       </div>
       <div v-show="tab==='work'" class="im-view" id="im-view-work" role="tabpanel" aria-labelledby="im-tab-work">
         <section class="im-hero card">
@@ -294,13 +314,20 @@ function headline() {
 .im-recovery textarea { width:100%; min-width:0; resize:vertical; padding:9px; border:1px solid var(--border); border-radius:8px; color:inherit; background:var(--bg-card); }
 .im-recovery input { accent-color:var(--accent); }
 .tab-implement { overflow:hidden; padding-top:0; padding-bottom:0; }
-.im-tabs { display:flex; flex:none; gap:clamp(12px,2.5vw,40px); overflow-x:auto; border-bottom:1px solid var(--border); }
-.im-tabs button { display:flex; align-items:center; gap:7px; padding:16px 2px 13px; background:none; color:var(--text-secondary); border:0; border-bottom:2px solid transparent; cursor:pointer; font-size:13px; font-weight:600; white-space:nowrap; }
+.im-tabs { position:relative; display:flex; flex:none; gap:clamp(12px,2.5vw,40px); overflow-x:auto; border-bottom:1px solid var(--border-soft); }
+.im-tabs button { position:relative; display:flex; align-items:center; gap:7px; padding:15px 2px 13px; background:none; color:var(--text-secondary); border:0; cursor:pointer; font-size:13px; font-weight:600; white-space:nowrap; transition:color var(--dur-fast) var(--ease-out); }
 .im-tabs button:focus-visible { outline-offset:-3px; border-radius:7px; }
 .im-tabs button:hover { color:var(--text-primary); }
-.im-tabs button[aria-selected=true] { color:var(--accent-dark); border-color:var(--accent); }
-.im-tabs span { background:var(--bg-card-2); border-radius:8px; padding:2px 7px; font-size:11px; }
+.im-tabs button[aria-selected=true] { color:var(--accent-dark); }
+.im-tabs span { background:var(--bg-card-2); border-radius:8px; padding:2px 7px; font-size:11px; transition:background var(--dur-fast) var(--ease-out); }
 .im-tabs [aria-selected=true] span { background:var(--accent-soft); }
+.im-tabs .im-tabs-indicator {
+  position:absolute; left:0; bottom:0; height:2px; padding:0; border-radius:2px;
+  background:var(--accent); pointer-events:none;
+  width:var(--ind-w, 0px); opacity:var(--ind-o, 0);
+  transform:translateX(var(--ind-x, 0px));
+  transition:transform var(--dur-base) var(--ease-spring), width var(--dur-base) var(--ease-spring), opacity var(--dur-fast);
+}
 .im-view { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:14px; padding:2px 4px 28px; }
 .im-view > * { flex:none; }
 .im-search { flex-wrap:wrap; }

@@ -45,8 +45,9 @@ function positionMenu() {
     panel.hidePopover();
     return;
   }
-  const top = rect.bottom + panel.offsetHeight + 14 <= window.innerHeight
-    ? rect.bottom + 6 : rect.top - panel.offsetHeight - 6;
+  const placeBelow = rect.bottom + panel.offsetHeight + 14 <= window.innerHeight;
+  const top = placeBelow ? rect.bottom + 6 : rect.top - panel.offsetHeight - 6;
+  panel.style.transformOrigin = placeBelow ? 'top left' : 'bottom left';
   panel.style.left = `${Math.max(8, Math.min(rect.left - 14, window.innerWidth - panel.offsetWidth - 8))}px`;
   panel.style.top = `${Math.max(8, top)}px`;
   panel.style.visibility = 'visible';
@@ -95,8 +96,10 @@ function save() {
 form {
   position: fixed; inset: auto; margin: 0; width: 275px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
   padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card);
-  color: var(--text-primary); box-shadow: 0 8px 28px rgb(0 0 0 / 16%); font-size: 14px;
+  color: var(--text-primary); box-shadow: var(--shadow-panel); font-size: 14px;
+  animation: progressPop 200ms var(--ease-out);
 }
+@keyframes progressPop { from { opacity: 0; transform: scale(0.96) translateY(-4px); } }
 .row { display: flex; align-items: center; gap: 8px; }
 input[type=number] {
   margin-left: auto; width: 72px; padding: 7px 8px; border: 1px solid var(--border); border-radius: 7px;

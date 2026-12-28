@@ -15,6 +15,7 @@ import {
   activeSession, dbDialectOf, updateDbTable, updateDbField, addDbField, removeDbField, moveDbField, removeDbTable,
   copyText, showToast,
 } from '../../store.js';
+import { askConfirm } from '../../ui/confirm.js';
 import AppSelect from '../AppSelect.vue';
 
 const NULLABLE_OPTIONS = [
@@ -96,9 +97,15 @@ function onRowKeydown(name, ev) {
   if (ev.key === 'ArrowUp') { ev.preventDefault(); onMoveField(name, -1); }
   else if (ev.key === 'ArrowDown') { ev.preventDefault(); onMoveField(name, 1); }
 }
-function onDeleteTable() {
+async function onDeleteTable() {
   if (!table.value) return;
-  if (!window.confirm(`删除整表「${table.value.name}」？将连带删除其全部关联（FR-19）。`)) return;
+  const ok = await askConfirm({
+    title: '删除数据表',
+    message: `删除整表「${table.value.name}」？将连带删除其全部关联（FR-19）。`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (!ok) return;
   removeDbTable(table.value.id);
   editing.value = false;
 }
