@@ -58,7 +58,6 @@ const groupBy = ref(restore ? savedView.groupBy : 'version');
 const sortBy = ref(restore ? savedView.sortBy : 'manual');
 const leftWidth = ref(savedView.leftWidth ?? loadLeftWidth());
 const viewportWidth = ref(0);
-const resizingCol = ref(false);
 const viewport = ref(null);
 const tabsRef = ref(null);
 
@@ -313,6 +312,24 @@ const sheetStyle = computed(() => {
   }
   return style;
 });
+// 每行复用同一组背景，避免为每个任务重复创建整套日期节点。
+const trackStyle = computed(() => {
+  const count = days.value.length;
+  const layers = [];
+  const markers = [[today.value, 'color-mix(in srgb, var(--accent-soft) 58%, transparent)'], [selected.value?.due, 'var(--amber-soft)']];
+  for (const [date, color] of markers) {
+    if (!date || date < viewFirst.value || date > viewLast.value) continue;
+    const index = daysBetween(viewFirst.value, date);
+    const start = index * 100 / count;
+    const end = (index + 1) * 100 / count;
+    if (date === today.value) {
+      const center = (start + end) / 2;
+      layers.push(`linear-gradient(to right, transparent ${center}%, color-mix(in srgb, var(--accent) 45%, transparent) ${center}% calc(${center}% + 1px), transparent 0)`);
+    }
+    layers.push(`linear-gradient(to right, transparent ${start}%, ${color} ${start}% ${end}%, transparent 0)`);
+  }
+  return { '--sc-markers': layers.join(', ') || 'none' };
+});
 const moving = ref(null);
 const insertion = ref(null);
 let stopDrag;
@@ -354,45 +371,46 @@ function beginColResize(event) {
   if (event.button !== 0 || !event.isPrimary || stopResize) return;
   event.preventDefault();
   event.stopPropagation();
-  const nameCell = event.currentTarget.closest('.sc-name');
-  const startWidth = Math.round(nameCell?.getBoundingClientRect().width || effectiveLeftWidth.value || 320);
-  const startX = event.clientX;
-  const pointer = event.pointerId;
-  viewportWidth.value = viewport.value?.clientWidth || viewportWidth.value;
-  resizingCol.value = true;
+  const handle = event.currentTarget;
+  const sheet = handle.closest('.sc-sheet');
+  const startWidth = handle.closest('.sc-name').offsetWidth;
+  const { clientX: startX, pointerId } = event;
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
+  const guide = sheet.querySelector('.sc-resize-guide');
+  const bounds = viewport.value.getBoundingClientRect();
+  const edge = handle.getBoundingClientRect().right - 3;
+  Object.assign(guide.style, {
+    top: `${bounds.top}px`, left: `${edge}px`, height: `${viewport.value.clientHeight}px`, transform: 'translateX(0)',
+  });
+  handle.setPointerCapture(pointerId);
+  sheet.dataset.resizing = '';
 
+  // 只移动独立指示线，避免高刷新率下每帧重新布局全部任务和日期格。
+  const widthAt = x => clampLeftWidth(startWidth + x - startX);
   function move(e) {
-    if (e.pointerId !== pointer) return;
-    leftWidth.value = clampLeftWidth(startWidth + (e.clientX - startX));
+    if (e.pointerId !== pointerId) return;
+    guide.style.transform = `translateX(${widthAt(e.clientX) - startWidth}px)`;
   }
-  function cleanup() {
-    window.removeEventListener('pointermove', move);
-    window.removeEventListener('pointerup', commit);
-    window.removeEventListener('pointercancel', commit);
-    window.removeEventListener('blur', commit);
-    window.removeEventListener('keydown', escape);
-    resizingCol.value = false;
+  function finish(e) {
+    if (e?.pointerId != null && e.pointerId !== pointerId) return;
+    listeners.abort();
+    delete sheet.dataset.resizing;
     stopResize = null;
+    if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+    if (e?.type !== 'pointerup' || e.clientX === startX) return;
+    const width = widthAt(e.clientX);
+    if (width === startWidth) return;
+    leftWidth.value = width;
+    persistLeftWidth(width);
   }
-  function commit(e) {
-    if (e?.pointerId != null && e.pointerId !== pointer) return;
-    if (e?.type === 'pointerup' && Number.isFinite(e.clientX)) {
-      leftWidth.value = clampLeftWidth(startWidth + (e.clientX - startX));
-    }
-    cleanup();
-    if (leftWidth.value != null) persistLeftWidth(leftWidth.value);
-  }
-  function escape(e) {
-    if (e.key !== 'Escape') return;
-    cleanup();
-    leftWidth.value = startWidth;
-  }
-  stopResize = commit;
-  window.addEventListener('pointermove', move);
-  window.addEventListener('pointerup', commit);
-  window.addEventListener('pointercancel', commit);
-  window.addEventListener('blur', commit);
-  window.addEventListener('keydown', escape);
+  stopResize = finish;
+  window.addEventListener('pointermove', move, options);
+  window.addEventListener('pointerup', finish, options);
+  window.addEventListener('pointercancel', finish, options);
+  window.addEventListener('blur', finish, options);
+  window.addEventListener('resize', finish, options);
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') finish(); }, options);
 }
 watch(viewport, el => {
   vpObserver?.disconnect();
@@ -833,19 +851,20 @@ onUnmounted(() => {
         </div>
       </div>
       <div ref="viewport" class="sc-viewport">
-        <div class="sc-sheet" :class="{ 'is-all': isAllSpan, 'is-dense': isAllSpan && days.length > 21, 'is-auto-order': !canManualSort, 'is-resizing': resizingCol }" :style="sheetStyle">
+        <div class="sc-sheet" :class="{ 'is-all': isAllSpan, 'is-dense': isAllSpan && days.length > 21, 'is-auto-order': !canManualSort }" :style="sheetStyle">
+          <div class="sc-resize-guide" aria-hidden="true" />
           <div class="sc-line sc-calendar">
             <div class="sc-name">
               <span class="sc-h-name">任务名称</span>
-              <span class="sc-h-status">状态</span>
-              <span class="sc-h-progress">进度</span>
-              <div class="sc-col-resizer" data-testid="schedule-col-resizer" role="separator"
+              <div class="sc-name-resizer" data-testid="schedule-name-resizer" role="separator"
                    aria-orientation="vertical" aria-label="调整任务名称列宽度"
                    :aria-valuemin="MIN_LEFT_WIDTH" :aria-valuemax="MAX_LEFT_WIDTH"
                    :aria-valuenow="effectiveLeftWidth ?? 320" tabindex="0"
-                   title="左右拖动调整列宽，双击恢复默认"
-                   @pointerdown="beginColResize" @dblclick.prevent="resetLeftWidth"
+                   title="左右拖动调整任务名称列宽，双击恢复默认"
+                   @dragstart.prevent @pointerdown="beginColResize" @dblclick.prevent="resetLeftWidth"
                    @keydown="resizeByKey" />
+              <span class="sc-h-status">状态</span>
+              <span class="sc-h-progress">进度</span>
             </div>
             <div class="sc-days">
               <div v-for="d in days" :key="d.day" class="sc-day" :class="d.classes" :data-day="d.day" :title="d.day"><span>{{ d.label }}</span><b>{{ d.number }}</b></div>
@@ -908,13 +927,12 @@ onUnmounted(() => {
                     <em v-if="groupBy !== 'version' && version === -1" class="sc-task-ver">{{ versionMap.get(t.versionId)?.name || '未分配' }}</em>
                   </button>
                   <button v-if="failedRow?.id === t.id" type="button" class="sc-row-retry" title="保存失败，点击重试" @click.stop="retryFailedRow">重试</button>
+                  <div class="sc-name-resizer is-row" aria-hidden="true" title="左右拖动调整任务名称列宽，双击恢复默认"
+                       @dragstart.prevent @pointerdown="beginColResize" @dblclick.prevent="resetLeftWidth" />
                   <AppSelect class="sc-status" size="sm" :aria-label="`${t.name}，修改状态`" :model-value="t.status" :options="states" :disabled="busy" @change="optimisticRequest({ type: 'status', id: t.id, value: $event })" />
                   <ScheduleProgress :task="t" :busy="busy" @save="optimisticRequest({ type: 'progress', id: t.id, value: $event })" />
-                  <div class="sc-col-resizer is-row" aria-hidden="true" title="左右拖动调整列宽，双击恢复默认"
-                       @pointerdown="beginColResize" @dblclick.prevent="resetLeftWidth" />
                 </div>
-                <div class="sc-days">
-                  <div v-for="(d, i) in days" :key="d.day" class="sc-day" :class="d.classes" :style="{ gridArea: `1 / ${i + 1}` }" />
+                <div class="sc-days" :style="trackStyle">
                   <ScheduleBar :task="t" :first="viewFirst" :last="days[days.length - 1].day" :today="today" :due="g.kind === 'version' ? g.due : versionMap.get(t.versionId)?.due" :busy="busy"
                                @edit="openTask(t.versionId, t)" @preview="dragRange = $event" @save="optimisticRequest({ type: 'dates', id: t.id, value: $event })" />
                 </div>

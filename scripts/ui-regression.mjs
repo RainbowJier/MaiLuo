@@ -783,14 +783,18 @@ async function testSchedule() {
   await typeText(PROJECT_ROOT);
   await click('.modal-footer .btn-primary');
   await waitVisible('schedule-empty-add');
+  const waitDrawer = async () => {
+    await waitVisible('schedule-name');
+    await waitFor(() => evalJs(`(() => { const el = document.querySelector('.sc-drawer'); return !!el && el.getBoundingClientRect().right <= window.innerWidth + 1; })()`), 'schedule drawer settled');
+  };
   await pick(byId('schedule-version'), 'new');
-  await waitVisible('schedule-name');
+  await waitDrawer();
   await fill('schedule-name', '1.4.3');
   await save();
   await waitVisible('schedule-add');
   for (const name of ['整理客户反馈', '准备发布说明', '核对操作手册']) {
     await click(byId('schedule-add'));
-    await waitVisible('schedule-name');
+    await waitDrawer();
     await fill('schedule-name', name);
     await evalJs(`(() => {
       const input = document.querySelector('[data-testid="schedule-end"]');
@@ -928,7 +932,7 @@ async function testSchedule() {
   // 全部时间线 + 自动分组排序验证：先新增一个跨多周任务，再切到全部时间 / 按状态分组 / 按进度排序。
   await click(byId('schedule-add'));
   await waitVisible('schedule-name');
-  await fill('schedule-name', '远期上线回归');
+  await fill('schedule-name', '远期上线回归及生产环境数据迁移验收');
   await evalJs(`(() => {
     const startInput = document.querySelector('[data-testid="schedule-start"]');
     const endInput = document.querySelector('[data-testid="schedule-end"]');
@@ -954,24 +958,36 @@ async function testSchedule() {
   const expectedNames = [...sortedNames].sort((a, b) => a.localeCompare(b, 'zh-CN'));
   assert(sortedNames.join('|') === expectedNames.join('|'), 'tasks sorted by name-asc', { sortedNames, expectedNames });
   await pick(byId('schedule-sort'), 'manual');
-  // 任务名称列左右伸缩拖拽：验证表头手柄、任务行竖线手柄、双向拖动、任务名区域实际变化与双击重置。
-  const colW = () => evalJs(`Math.round(document.querySelector('.sc-calendar .sc-name').getBoundingClientRect().width)`);
-  const editW = () => evalJs(`Math.round(document.querySelector('.sc-task .sc-edit').getBoundingClientRect().width)`);
-  const beforeColW = await colW();
-  const beforeEditW = await editW();
-  await rpc.call('drag', { selector: byId('schedule-col-resizer'), dx: 120, dy: 0, steps: 6 });
-  await waitFor(async () => (await colW()) >= beforeColW + 100, 'resize task name column wider from header');
-  const widenedColW = await colW();
-  assert(await evalJs(`Math.round(document.querySelector('.sc-task .sc-name').getBoundingClientRect().width) === ${widenedColW}`), 'task row left column matches header width');
-  assert((await editW()) >= beforeEditW + 100, 'task name button width expanded with column resize');
-  assert(await evalJs(`!document.querySelector('.sc-sheet').classList.contains('is-resizing')`), 'resizing state cleared after pointerup');
+  // 直接验证长任务名的可见宽度，进度和时间线之间不再提供列宽手柄。
+  const divider = byId('schedule-name-resizer');
+  const nameWidth = () => evalJs(`document.querySelector('.sc-task:last-child .sc-edit span').clientWidth`);
+  const before = await nameWidth();
+  assert(await evalJs(`document.querySelectorAll('.sc-calendar [role=separator]').length === 1 && !document.querySelector('.sc-col-resizer')`), 'only task name has a resize handle');
+  await evalJs(`(() => {
+    const guide = document.querySelector('.sc-resize-guide');
+    window.__guidePositions = [];
+    const observer = new MutationObserver(() => window.__guidePositions.push(guide.style.transform));
+    observer.observe(guide, { attributes: true, attributeFilter: ['style'] });
+    window.addEventListener('pointerup', () => observer.disconnect(), { once: true, capture: true });
+  })()`);
+  await rpc.call('drag', { selector: divider, dx: 180, steps: 12 });
+  assert(await evalJs(`new Set(window.__guidePositions).size >= 2`), 'guide moves before release');
+  assert(Math.abs(await nameWidth() - before - 180) <= 1, 'long task name grows by the drag distance');
+  assert(await evalJs(`(() => {
+    const header = document.querySelector('.sc-h-status').getBoundingClientRect();
+    return [...document.querySelectorAll('.sc-task .sc-status')].every(el => Math.abs(el.getBoundingClientRect().left - header.left) < 1);
+  })()`), 'status stays aligned after resizing');
   await shot('schedule-col-resized');
-  await rpc.call('drag', { selector: '.sc-task .sc-col-resizer.is-row', dx: -160, dy: 0, steps: 6 });
-  await waitFor(async () => (await colW()) <= widenedColW - 120, 'resize task name column narrower from task row divider');
-  await rpc.call('drag', { selector: '.sc-task .sc-col-resizer.is-row', dx: 140, dy: 0, steps: 6 });
-  await waitFor(async () => (await colW()) >= beforeColW + 80, 'resize task name column wider from task row divider');
-  await dblclick(byId('schedule-col-resizer'));
-  await waitFor(async () => Math.abs((await colW()) - beforeColW) <= 2, 'double click resets task name column width');
+  await rpc.call('drag', { selector: '.sc-task .sc-name-resizer.is-row', dx: -150, steps: 6 });
+  assert(Math.abs(await nameWidth() - before - 30) <= 1, 'row divider shrinks task name');
+  const saved = await evalJs(`localStorage.getItem('mailuo:schedule:leftWidth')`);
+  await rpc.call('drag', { selector: divider, dx: 90, cancel: true });
+  assert(saved && await evalJs(`!document.querySelector('[data-resizing]') && localStorage.getItem('mailuo:schedule:leftWidth') === ${json(saved)}`)
+    && Math.abs(await nameWidth() - before - 30) <= 1, 'Escape restores width without saving the preview');
+  await dblclick(divider);
+  assert(await nameWidth() === before, 'double click resets task name width');
+  await click(divider);
+  assert(await evalJs(`localStorage.getItem('mailuo:schedule:leftWidth') === null`), 'click without drag keeps automatic width');
   await pick(byId('schedule-span'), '14');
   await waitFor(() => evalJs(`!document.querySelector('.sc-sheet')?.classList.contains('is-all')`), 'return to biweekly view');
   await click(byId('open-palette'));

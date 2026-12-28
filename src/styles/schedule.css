@@ -25,13 +25,17 @@
 .sc-viewport { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; container-name: sc-vp; scrollbar-width: thin; }
 .sc-sheet { min-width: max(720px, calc(var(--sc-left) + 320px)); --sc-left: clamp(300px, 31cqw, 368px); }
 .sc-sheet.is-all { min-width: max(720px, calc(var(--sc-left) + var(--days) * 38px)); }
-.sc-sheet.is-resizing { cursor: col-resize; user-select: none; }
-.sc-sheet.is-resizing * { cursor: col-resize !important; }
-.sc-sheet.is-resizing .sc-name,
-.sc-sheet:has(.sc-col-resizer:hover) .sc-name,
-.sc-sheet:has(.sc-col-resizer:focus-visible) .sc-name {
-  border-right-color: var(--accent);
-  box-shadow: inset -1px 0 0 var(--accent);
+.sc-sheet[data-resizing] { cursor: col-resize; user-select: none; }
+.sc-resize-guide {
+  display: none; position: fixed; width: 2px; z-index: 10; pointer-events: none;
+  background: var(--accent); border-radius: 1px; will-change: transform;
+}
+.sc-sheet[data-resizing] .sc-resize-guide { display: block; }
+.sc-sheet:has(.sc-name-resizer:hover) .sc-name-resizer::after,
+.sc-sheet:has(.sc-name-resizer:focus-visible) .sc-name-resizer::after {
+  width: 2px;
+  background: var(--accent);
+  opacity: 1;
 }
 .sc-sheet.is-dense .sc-day { font-size: 11px; }
 .sc-sheet.is-dense .sc-day b { font-size: 12.5px; }
@@ -43,10 +47,15 @@
 .sc-calendar .sc-h-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sc-calendar .sc-h-status { flex: none; width: 86px; text-align: center; }
 .sc-calendar .sc-h-progress { flex: none; width: 50px; padding-inline: 5px; text-align: right; }
-.sc-col-resizer {
-  position: absolute; top: 0; bottom: 0; right: -3px; width: 10px; z-index: 5;
+.sc-name-resizer {
+  position: absolute; top: 0; bottom: 0; right: 154px; width: 12px; z-index: 4;
   cursor: col-resize; touch-action: none; outline: none;
 }
+.sc-name-resizer::after {
+  content: ''; position: absolute; top: 0; bottom: 0; right: 3px; width: 1px;
+  background: var(--border-soft); opacity: 0; transition: background-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+.sc-calendar .sc-name-resizer::after { top: 18px; bottom: 18px; background: var(--border); opacity: .85; }
 .sc-days { display: grid; grid-template-columns: repeat(var(--days),minmax(0,1fr)); grid-template-rows: 100%; min-width: 0; }
 .sc-day { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--text-secondary); font-size: 12px; font-weight: 400; border-right: 1px solid color-mix(in srgb,var(--border) 42%, transparent); position: relative; transition: background-color var(--dur-fast) var(--ease-out); }
 .sc-day b { font-weight: 500; color: var(--text-primary); font-size: 13.5px; white-space: nowrap; }
@@ -57,7 +66,14 @@
 .sc-calendar .sc-day.in-drag { background: color-mix(in srgb, var(--accent-soft) 92%, var(--bg-card-2)); color: var(--accent-dark); box-shadow: inset 0 2px var(--accent); }
 .sc-calendar .sc-day.in-drag b { color: var(--accent-dark); font-weight: 600; }
 .sc-day.today b { background: var(--accent); color: var(--bg-main); border-radius: 50%; min-width: 24px; line-height: 24px; font-size: 12.5px; font-weight: 600; text-align: center; }
-.sc-task .today::before { content: ''; position: absolute; inset: 0 auto 0 50%; border-left: 1.5px solid var(--accent); opacity: .45; pointer-events: none; }
+.sc-task .sc-days {
+  --day: calc(100% / var(--days));
+  --grid-line: color-mix(in srgb, var(--border) 42%, transparent);
+  --weekend: color-mix(in srgb, var(--bg-card-2) 72%, transparent);
+  background-image: var(--sc-markers),
+    repeating-linear-gradient(to right, transparent 0 calc(var(--day) - 1px), var(--grid-line) 0 var(--day)),
+    repeating-linear-gradient(to right, transparent 0 calc(5 * var(--day)), var(--weekend) 0 calc(7 * var(--day)));
+}
 .sc-release { background: var(--bg-card-2); min-height: 41px; font-size: 13px; border-bottom: 1px solid var(--sc-line); }
 .sc-release-inner { position: sticky; left: 0; width: 100cqw; max-width: 100%; min-height: 41px; padding: 0 var(--rail-x); box-sizing: border-box; }
 .sc-release button, .sc-release-name { font-size: 14px; font-weight: 600; padding-block: 8px; }
@@ -90,7 +106,7 @@
 .sc-task.selected { box-shadow: inset 3px 0 var(--accent); }
 .sc-edit { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; text-align: left; height: 100%; font-size: 13px; }
 .sc-edit small { color: var(--text-secondary); font-size: 12px; min-width: 25px; }
-.sc-edit span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-edit span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .schedule .todo { --sc-tone: #8d85a7; --sc-ink: #635c78; }
 .schedule .doing { --sc-tone: #5184bc; --sc-ink: #315b86; }
 .schedule .late { --sc-tone: #cb684e; --sc-ink: #9b3923; }
