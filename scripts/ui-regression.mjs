@@ -19,7 +19,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2022,7 +2022,7 @@ async function testWorkflowRunningMotion(record) {
     await rpc.call('motion-preference', { value: 'no-preference' });
     await resetScenario([makeSession(1, '等待动效')]);
     const idle = await sample('idle', 250);
-    assert(idle.every(f => f.text === '1' && f.name === 'none'), 'idle step must keep its number without a breathing light');
+    assert(idle.every(f => f.text === '01' && f.name === 'none'), 'idle step must keep its number without a breathing light');
     await click(byId('discuss-seed'));
     await waitDiscussionRequest('等待动效');
     await waitFor(() => evalJs(`document.querySelector('.wf-step.running .wf-num')?.textContent.trim() === '…'`), 'running ellipsis');
@@ -2059,7 +2059,7 @@ async function testWorkflowRunningMotion(record) {
     await clickBusyCancel();
     assert(!await visible('discuss-stop'), 'cancel removes the composer stop control');
     const canceled = await sample('canceled', 250);
-    assert(canceled.every(f => f.name === 'none' && f.currentTime === null && f.text === '1' && f.shadow === 'none'),
+    assert(canceled.every(f => f.name === 'none' && f.currentTime === null && f.text === '01' && f.shadow === 'none'),
       'cancel must stop the breathing light and restore the number without residual glow');
   } finally {
     await evalJs(`document.documentElement.dataset.theme = 'light'`);
@@ -2191,7 +2191,7 @@ async function testThemeGradient(record) {
           panel: getComputedStyle(document.querySelector('.detail-panel')).backgroundColor
         }))()`);
         const controls = await evalJs(`(() => {
-          const el = document.querySelector('.window-controls');
+          const el = document.querySelector('.main-stack .window-controls');
           return el ? { color: getComputedStyle(el).color,
             buttons: el.querySelectorAll('button').length,
             background: getComputedStyle(el.closest('.detail-header')).backgroundColor } : null;
@@ -2462,8 +2462,34 @@ async function testDrawerDragCollapseResize(record) {
   assert(!expanded.collapsed, 'drawer did not expand again', expanded);
   assert(expanded.height > 200, 'expanded drawer height was not restored', expanded);
   assert(expanded.xterm && expanded.xterm.height > 80, 'xterm height not restored after expanding', expanded);
+  const dockLayout = await evalJs(`(() => {
+    const dock = document.querySelector('.stage-dock-wrap').getBoundingClientRect();
+    const drawer = document.querySelector('.terminal-drawer').getBoundingClientRect();
+    const header = document.querySelector('.detail-header').getBoundingClientRect();
+    return { top: dock.top, bottom: dock.bottom, drawerTop: drawer.top, headerBottom: header.bottom };
+  })()`);
+  assert(dockLayout.top >= dockLayout.headerBottom - 1 && dockLayout.bottom <= dockLayout.drawerTop + 1,
+    'stage navigation must remain visible above the expanded terminal', dockLayout);
   record.notes.push(`drawer before=${JSON.stringify(before)} dragged=${dragged.height} collapsed=${JSON.stringify(collapsed)} window=${JSON.stringify(afterWindow)} expanded=${JSON.stringify(expanded)}`);
   await shot('13-drawer-expanded');
+  await rpc.call('drag', { selector: '.td-resize', dx: 0, dy: -400, steps: 10 });
+  const tallHeight = await evalJs(`document.querySelector('.terminal-drawer').getBoundingClientRect().height`);
+  await rpc.call('resize-window', { width: 980, height: 640 });
+  await sleep(500);
+  const resizedDock = await evalJs(`(() => {
+    const dock = document.querySelector('.stage-dock-wrap').getBoundingClientRect();
+    const drawer = document.querySelector('.terminal-drawer').getBoundingClientRect();
+    const header = document.querySelector('.detail-header').getBoundingClientRect();
+    return { top: dock.top, bottom: dock.bottom, drawerTop: drawer.top, headerBottom: header.bottom };
+  })()`);
+  assert(resizedDock.top >= resizedDock.headerBottom - 1 && resizedDock.bottom <= resizedDock.drawerTop + 1,
+    'stage navigation must remain visible after shrinking a window with a tall terminal', resizedDock);
+  await rpc.call('drag', { selector: '.td-resize', dx: 0, dy: -40, steps: 5 });
+  await rpc.call('resize-window', { width: 1000, height: 720 });
+  await sleep(500);
+  const restoredHeight = await evalJs(`document.querySelector('.terminal-drawer').getBoundingClientRect().height`);
+  assert(Math.abs(restoredHeight - tallHeight) < 2,
+    'dragging against the reduced window limit should preserve the preferred terminal height', { tallHeight, restoredHeight });
 }
 
 async function testSidebarPhysicalCollapse(record) {
@@ -2502,9 +2528,11 @@ async function testSidebarPhysicalCollapse(record) {
   assert(distinctMargin > 3, 'sidebar should keep its slide animation under prefers-reduced-motion', { distinctMargin, frames: motion.frames.length });
   record.notes.push(`sidebar reduced-motion frames=${motion.frames.length} distinctMarginLeft=${distinctMargin}`);
   const closed = await read();
-  assert(closed.sidebar.right <= 2 || closed.sidebar.left <= -200, 'sidebar should be physically off-screen after the collapse animation', closed);
-  assert(closed.main.left <= 2, 'main stack should reclaim the sidebar space', closed);
-  assert(closed.main.width > 900, 'main stack should widen after sidebar collapse', closed);
+  assert(Math.abs(parseFloat(closed.marginLeft) + closed.sidebar.width) <= 2 && closed.sidebar.right <= 12,
+    'sidebar should slide out of the main layout after the collapse animation', closed);
+  assert(Math.abs(closed.main.left - 10) <= 2, 'collapsed canvas should retain its 10px outer margin', closed);
+  assert(closed.main.width - open.main.width >= open.sidebar.width - 12,
+    'main stack should reclaim the sidebar space while retaining the outer margin', { open, closed });
   await shot('14-sidebar-collapsed');
   await click('.menu-btn');
   await sleep(450);
@@ -3619,8 +3647,26 @@ async function testServerWorkspace() {
     await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-fingerprint-dialog"]')`), 'fingerprint dialog closed');
   };
 
+  const openSwitcher = async () => {
+    const isOpen = await evalJs(`!!document.querySelector('[data-testid="server-switcher-menu"]')`);
+    if (!isOpen) {
+      await click(byId('server-switcher'));
+      await waitVisible('server-switcher-menu');
+    }
+  };
+  const switchServerTab = async (index) => {
+    await openSwitcher();
+    await click('[data-testid="server-tab"]', { index });
+    await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-switcher-menu"]')`), 'switcher closed after selecting server');
+  };
+  const closeServerTab = async (index) => {
+    await openSwitcher();
+    await click('[data-testid="server-tab-close"]', { index });
+  };
+  const serverCount = () => evalJs(`(() => { const el = document.querySelector('[data-testid="server-switcher-count"]'); return el ? parseInt(el.textContent, 10) : 0; })()`);
+
   await connectOne({ host: '192.0.2.10', saveToProject: true });
-  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 1 && document.querySelector('.server-terminal .xterm')`), 'first server terminal ready');
+  await waitFor(async () => (await serverCount()) === 1 && await evalJs(`!!document.querySelector('.server-terminal .xterm')`), 'first server terminal ready');
   assert(await evalJs(`!document.querySelector('.server-terminal-head')`), 'no duplicate terminal header bar');
   // Verify saved profile persisted encrypted (never plaintext) and added to .gitignore.
   const serversJsonPath = path.join(PROJECT_ROOT, '.MaiLuo', 'servers.json');
@@ -3629,30 +3675,50 @@ async function testServerWorkspace() {
   const savedRaw = fs.readFileSync(serversJsonPath, 'utf8');
   assert(!savedRaw.includes('secret-demo-password'), 'plaintext password must not appear in servers.json');
   assert(fs.existsSync(gitignorePath) && fs.readFileSync(gitignorePath, 'utf8').includes('servers.json'), '.gitignore ignores servers.json');
-  // Re-open connect dialog to inspect saved server list and connect via saved profile without retyping password.
+  // Re-open connect dialog to verify form fields reset, inspect saved server list, and connect via saved profile.
   await click(byId('server-add'));
   await waitVisible('server-saved-list');
+  assert(await evalJs(`document.querySelector('[data-testid="server-name"]').value === '' && document.querySelector('[data-testid="server-host"]').value === '' && document.querySelector('[data-testid="server-port"]').value === '22' && document.querySelector('[data-testid="server-username"]').value === '' && document.querySelector('[data-testid="server-password"]').value === ''`), 'connect dialog resets old endpoint fields when reopened');
   assert(await evalJs(`document.querySelector('[data-testid="server-saved-item"]').textContent.includes('192.0.2.10:22') && document.querySelector('[data-testid="server-saved-item"]').textContent.includes('已存密码')`), 'saved profile shown with password badge');
   await shot('server-saved-profiles');
+  // Select saved profile then click "改为新连接" to verify endpoint fields are cleared too.
+  await click('[data-testid="server-saved-item"] .server-saved-select');
+  await waitFor(() => evalJs(`document.querySelector('[data-testid="server-host"]').value === '192.0.2.10'`), 'saved profile populates form');
+  await click('.server-saved-reset');
+  await waitFor(() => evalJs(`document.querySelector('[data-testid="server-host"]').value === '' && document.querySelector('[data-testid="server-username"]').value === '' && document.querySelector('[data-testid="server-port"]').value === '22'`), 'switching to new connection clears endpoint fields');
   await click(byId('server-saved-connect'));
   await waitVisible('server-fingerprint-dialog');
   await click(byId('server-fingerprint-accept'));
-  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'connected using saved encrypted password');
-  await click('[data-testid="server-tab-close"]', { index: 1 });
-  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 1`), 'closed duplicate saved tab');
+  await waitFor(async () => (await serverCount()) === 2, 'connected using saved encrypted password');
+  await closeServerTab(1);
+  await waitFor(async () => (await serverCount()) === 1, 'closed duplicate saved tab');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-switcher-menu"]')`), 'Escape closes server switcher');
   await connectOne({ host: '192.0.2.11', expectChanged: true });
-  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'second server tab opened');
+  await waitFor(async () => (await serverCount()) === 2, 'second server tab opened');
 
-  // Switch back to server 1 and verify delayed planning keeps bound target even after switching tabs!
+  // Verify dropdown lists both servers, test inline tab rename + persistence, and screenshot open switcher menu.
+  await openSwitcher();
+  assert(await evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'dropdown lists 2 servers');
+  await click('[data-testid="server-tab-rename"]', { index: 0 });
+  await waitVisible('server-tab-rename-input');
+  await fill('server-tab-rename-input', '生产 API 节点');
+  await click(byId('server-tab-rename-save'));
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-tab-rename-input"]') && document.querySelectorAll('[data-testid="server-tab"]')[0].textContent.includes('生产 API 节点')`), 'server 1 renamed inline');
+  await waitFor(() => JSON.parse(fs.readFileSync(serversJsonPath, 'utf8')).profiles[0]?.name === '生产 API 节点', 'renamed server persisted to servers.json');
+  await shot('server-switcher-open');
+  // Switch back to server 1 via dropdown and verify trigger shows custom name + delayed planning keeps bound target!
   await click('[data-testid="server-tab"]', { index: 0 });
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-switcher-menu"]')`), 'switcher closed after choosing server 1');
+  assert(await evalJs(`document.querySelector('[data-testid="server-switcher"]').textContent.includes('生产 API 节点')`), 'switcher trigger displays custom server name');
   await fill('server-ai-goal', '跨标签延迟规划检查磁盘');
   await click(byId('server-ai-submit'));
   // Immediately switch to server 2 while server 1 plan is still in-flight.
-  await click('[data-testid="server-tab"]', { index: 1 });
+  await switchServerTab(1);
   await sleep(800);
   assert(await evalJs(`!document.querySelector('[data-testid="server-ai-scope-dialog"]')`), 'server 1 plan does not pop over server 2');
   // Switch back to server 1 — its bound scope dialog appears showing server 1 address!
-  await click('[data-testid="server-tab"]', { index: 0 });
+  await switchServerTab(0);
   await waitVisible('server-ai-scope-dialog');
   assert(await evalJs(`document.querySelector('[data-testid="server-ai-scope-target"]').textContent.includes('192.0.2.10:22')`), 'scope dialog bound to server 1 snapshot');
   assert(await evalJs(`document.querySelector('[data-testid="server-ai-scope-dialog"]').textContent.includes('高危')`), 'high risk step flagged in scope dialog');
@@ -3678,14 +3744,34 @@ async function testServerWorkspace() {
   await click(byId('server-ai-authorize'));
   await waitVisible('server-ai-approval');
   await shot('server-ai-approval');
-  // Switch to server 2 while server 1 waits for approval — verify state isolation!
-  await click('[data-testid="server-tab"]', { index: 1 });
+  // Switch to server 2 while server 1 waits for approval — verify state isolation & background attention badge!
+  await switchServerTab(1);
   await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-ai-approval"]')`), 'server 2 does not show server 1 approval');
-  await click('[data-testid="server-tab"]', { index: 0 });
+  assert(await evalJs(`document.querySelector('[data-testid="server-switcher"]').textContent.includes('待确认')`), 'switcher surfaces background approval badge');
+  await switchServerTab(0);
   await waitVisible('server-ai-approval');
   await click(byId('server-ai-approve-step'));
   await waitFor(() => evalJs(`document.querySelector('.server-ai-log').textContent.includes('根分区使用率 62%')`), 'AI summary rendered after execution');
+
+  // Verify AI panel horizontal drag-resize via splitter and double-click reset.
+  const beforeAiW = await evalJs(`Math.round(document.querySelector('.server-assistant').getBoundingClientRect().width)`);
+  await evalJs(`(() => {
+    const el = document.querySelector('[data-testid="server-splitter"]');
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: x, clientY: y }));
+    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, clientX: x + 90, clientY: y }));
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, clientX: x + 90, clientY: y }));
+  })()`);
+  await waitFor(async () => {
+    const afterAiW = await evalJs(`Math.round(document.querySelector('.server-assistant').getBoundingClientRect().width)`);
+    return afterAiW >= beforeAiW + 70;
+  }, 'AI panel resized wider via splitter');
   await shot('server-workspace-light');
+  await evalJs(`document.querySelector('[data-testid="server-splitter"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+  await waitFor(async () => Math.abs((await evalJs(`Math.round(document.querySelector('.server-assistant').getBoundingClientRect().width)`)) - 348) <= 4, 'AI panel double-click resets default width');
+
   await evalJs(`document.documentElement.dataset.theme = 'dark'`);
   await sleep(180);
   await shot('server-workspace-dark');
@@ -3696,17 +3782,17 @@ async function testServerWorkspace() {
   await waitVisible('schedule-panel');
   await click(byId('server-open'));
   await waitVisible('server-panel');
-  assert(await evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'server tabs survive page switches');
+  assert((await serverCount()) === 2, 'server tabs survive page switches');
 
   // Verify password is never echoed into any AI IPC call.
   const calls = (await getState()).calls.filter(c => String(c.channel).startsWith('server:ai-'));
   assert(calls.length >= 2 && !JSON.stringify(calls).includes('secret-demo-password'), 'SSH password never sent to AI IPC');
 
-  // Close tabs cleanly.
-  await click('[data-testid="server-tab-close"]', { index: 1 });
-  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 1`), 'second server tab closed');
-  await click('[data-testid="server-tab-close"]', { index: 0 });
-  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 0 && !!document.querySelector('[data-testid="server-empty-connect"]')`), 'last server tab closed');
+  // Close servers cleanly via dropdown menu.
+  await closeServerTab(1);
+  await waitFor(async () => (await serverCount()) === 1, 'second server tab closed');
+  await closeServerTab(0);
+  await waitFor(async () => (await serverCount()) === 0 && await evalJs(`!!document.querySelector('[data-testid="server-empty-connect"]')`), 'last server tab closed');
 
   // Delete saved server profile from project and confirm it is removed from servers.json.
   await click(byId('server-empty-connect'));
@@ -3720,6 +3806,97 @@ async function testServerWorkspace() {
   assert(JSON.parse(fs.readFileSync(serversJsonPath, 'utf8')).profiles.length === 0, 'servers.json cleared after delete');
 }
 
+async function testServerAiConversations() {
+  await resetScenario([], { root: PROJECT_ROOT });
+  await click(byId('server-open'));
+  await waitVisible('server-panel');
+  await click(byId('server-add'));
+  await waitVisible('server-connect-dialog');
+  await fill('server-host', '192.0.2.31');
+  await fill('server-port', '22');
+  await fill('server-username', 'deploy');
+  await fill('server-password', 'session-fixture-password');
+  await click(byId('server-save-project'));
+  await click(byId('server-connect-submit'));
+  await waitVisible('server-fingerprint-dialog');
+  await click(byId('server-fingerprint-accept'));
+  await waitVisible('server-ai-new-conversation');
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-ai-conversation"]').length === 1`), 'initial AI conversation');
+  const conversationIds = () => evalJs(`Array.from(document.querySelectorAll('[data-testid="server-ai-conversation"]'), el => el.dataset.conversationId)`);
+  const selectConversation = async id => {
+    await click(`[data-testid="server-ai-conversation"][data-conversation-id="${id}"] .server-ai-conversation-select`);
+  };
+  const [firstId] = await conversationIds();
+  assert(firstId, 'initial conversation has a stable ID');
+  const goal = '多会话延迟归属检查磁盘';
+  await fill('server-ai-goal', goal);
+  await click(byId('server-ai-submit'));
+  await click(byId('server-ai-new-conversation'));
+  await waitFor(async () => (await conversationIds()).length === 2, 'new conversation appended');
+  const [originalId, secondId] = await conversationIds();
+  assert(originalId === firstId && secondId && secondId !== firstId, 'new conversation has a distinct ID');
+  assert(await evalJs(`document.querySelector('[data-testid="server-ai-conversation"][data-conversation-id="${secondId}"] .server-ai-conversation-select')?.getAttribute('aria-current') === 'true'`), 'new conversation is selected');
+  await waitFor(async () => (await getState()).calls.some(c => c.channel === 'mock:server-ai-plan-complete'), 'background planning completes', 10000);
+  await sleep(100);
+  assert(!await visible('server-ai-scope-dialog'), 'background plan must not show its scope dialog in the new conversation');
+  assert(!(await evalJs(`document.querySelector('.server-ai-log')?.textContent || ''`)).includes(goal), 'new conversation does not contain the first goal');
+  await selectConversation(firstId);
+  await waitVisible('server-ai-scope-dialog');
+  await click(byId('server-ai-allow-summary'));
+  await click(byId('server-ai-authorize'));
+  await waitVisible('server-ai-approval');
+  await selectConversation(secondId);
+  assert(!await visible('server-ai-approval'), 'background approval stays with its conversation');
+  await selectConversation(firstId);
+  await waitVisible('server-ai-approval');
+  await click(byId('server-ai-approve-step'));
+  await selectConversation(secondId);
+  await waitFor(async () => (await getState()).calls.some(c => c.channel === 'mock:server-ai-event' && c.payload?.type === 'done'), 'background execution completes', 10000);
+  await sleep(150); // Let the renderer process the delivered event while the second conversation is still selected.
+  assert(!(await evalJs(`document.querySelector('.server-ai-log')?.textContent || ''`)).includes('根分区使用率 62%'), 'background result does not leak into the selected conversation');
+  await selectConversation(firstId);
+  await waitFor(() => evalJs(`document.querySelector('.server-ai-log')?.textContent.includes('根分区使用率 62%')`), 'result belongs to original conversation');
+  await waitFor(async () => {
+    const calls = (await getState()).calls;
+    const savedSnapshot = calls.findLast(c => c.channel === 'server:ai-history-save'
+      && c.payload?.conversations?.length === 2 && JSON.stringify(c.payload).includes('根分区使用率 62%'));
+    return savedSnapshot && calls.some(c => c.channel === 'mock:server-ai-history-saved' && c.payload?.requestSeq === savedSnapshot.seq && c.payload?.ok);
+  }, 'completed result saved in both-conversation snapshot');
+  await rpc.call('server-ai-history-flush');
+  const dataDir = path.join(PROJECT_ROOT, '.MaiLuo');
+  const endpointHash = createHash('sha256').update(JSON.stringify(['192.0.2.31', 22, 'deploy'])).digest('hex');
+  const historyFile = path.join(dataDir, `server-ai-history-${endpointHash}.json`);
+  assert(fs.existsSync(historyFile), 'real history store wrote this server’s encrypted file');
+  const historyBytes = fs.readFileSync(historyFile, 'utf8');
+  assert(JSON.parse(historyBytes).ciphertext && !historyBytes.includes(goal) && !historyBytes.includes('根分区使用率 62%') && !historyBytes.includes('session-fixture-password'), 'history file keeps goal, output and credentials out of plaintext');
+  assert(fs.readFileSync(path.join(dataDir, '.gitignore'), 'utf8').includes('/server-ai-history-*'), 'encrypted history files are ignored by Git');
+  await click(byId('server-switcher'));
+  await waitVisible('server-switcher-menu');
+  await click(byId('server-tab-close'));
+  await waitVisible('server-empty-connect');
+  // Destroy renderer memory before reconnecting, so restored data must come from the store.
+  await rpc.call('reload', {}, 30000);
+  await waitRenderer();
+  await shimConfirm();
+  await click(byId('server-open'));
+  await waitVisible('server-empty-connect');
+  await click(byId('server-empty-connect'));
+  await waitVisible('server-saved-list');
+  await click(byId('server-saved-connect'));
+  await waitVisible('server-fingerprint-dialog');
+  await click(byId('server-fingerprint-accept'));
+  await waitFor(async () => (await conversationIds()).length === 2, 'conversations restored after reconnect');
+  const restoredIds = await conversationIds();
+  assert(restoredIds.includes(firstId) && restoredIds.includes(secondId), 'reconnected server restores both conversation IDs', restoredIds);
+  await selectConversation(firstId);
+  await waitFor(() => evalJs(`document.querySelector('.server-ai-log')?.textContent.includes('根分区使用率 62%')`), 'original result restored after reconnect');
+  await selectConversation(secondId);
+  assert(!(await evalJs(`document.querySelector('.server-ai-log')?.textContent || ''`)).includes('根分区使用率 62%'), 'restored second conversation remains isolated');
+  const historyCalls = (await getState()).calls.filter(c => c.channel === 'server:ai-history-load');
+  assert(historyCalls.length >= 2 && historyCalls[0].payload.serverId !== historyCalls.at(-1).payload.serverId, 'history loads again using the new connection ID');
+  await shot('server-ai-conversations-restored');
+}
+
 const tests = [
   ['01-boot-terminal-and-layout', testBootTerminalAndLayout],
   ['02-requirement-crud', testRequirementCrud],
@@ -3727,6 +3904,7 @@ const tests = [
   ['02-free-chat-continuity', testFreeChatContinuity],
   ['23-schedule', testSchedule],
   ['24-server', testServerWorkspace],
+  ['24-server-ai-sessions', testServerAiConversations],
   ['03-discussion-progress-label', testDiscussionProgress],
   ['04-discussion-context', testDiscussionContext],
   ['05-discussion-blocked', testDiscussionBlocked],

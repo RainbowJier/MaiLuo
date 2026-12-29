@@ -1,13 +1,16 @@
 <template>
-  <!-- 长方形上下文用量条：纯色填充 + 悬停 title 显示明细；无会话/无数据时不渲染 -->
-  <span v-if="visible" class="ctx-bar"
+  <!-- 紧凑上下文用量指示器：极细刻度轨 + 等宽百分比读数，悬停 title 展示完整 token 明细 -->
+  <span v-if="visible" class="ctx-meter"
         :class="level"
         :title="title"
         role="progressbar"
         :aria-valuenow="percent"
         aria-valuemin="0" aria-valuemax="100"
         :aria-label="`上下文用量估算 ${percentText}`">
-    <span class="ctx-fill" :style="{ width: percent + '%' }"></span>
+    <span class="ctx-bar" aria-hidden="true">
+      <span class="ctx-fill" :style="{ width: percent + '%' }"></span>
+    </span>
+    <span class="ctx-pct" aria-hidden="true">{{ percentText }}</span>
   </span>
 </template>
 
@@ -46,22 +49,39 @@ const title = computed(() => {
 </script>
 
 <style scoped>
-.ctx-bar {
-  width: 80px;
-  height: 8px;
-  border-radius: 4px;
-  background: rgba(128, 128, 128, 0.25);
-  overflow: hidden;
+.ctx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
   cursor: default;
+}
+.ctx-bar {
+  width: 64px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+  flex-shrink: 0;
 }
 .ctx-fill {
   display: block;
   height: 100%;
-  border-radius: 4px;
+  border-radius: var(--radius-pill);
   background: var(--green);
   transition: width var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out);
 }
-.ctx-bar.warn .ctx-fill { background: var(--amber); }
-.ctx-bar.danger .ctx-fill { background: var(--red); }
+.ctx-pct {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  line-height: 1;
+}
+.ctx-meter.warn .ctx-fill { background: var(--amber); }
+.ctx-meter.warn .ctx-pct { color: var(--amber); }
+.ctx-meter.danger .ctx-fill { background: var(--red); }
+.ctx-meter.danger .ctx-pct { color: var(--red); }
 </style>

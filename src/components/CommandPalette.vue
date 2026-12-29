@@ -201,53 +201,53 @@ onBeforeUnmount(() => {
   position: fixed; inset: 0; z-index: 1350;
   display: flex; justify-content: center; align-items: flex-start;
   padding: min(14vh, 110px) 16px 24px;
-  background: color-mix(in srgb, var(--text-primary) 24%, transparent);
-  backdrop-filter: blur(4px);
+  background: var(--backdrop);
 }
 .cp-dialog {
   width: min(560px, 100%); max-height: min(68vh, 480px);
   display: flex; flex-direction: column; overflow: hidden;
-  border-radius: 12px; border: 1px solid var(--border);
+  border-radius: var(--radius-card); border: 1px solid var(--border);
   background: var(--bg-card); color: var(--text-primary);
   box-shadow: var(--shadow-panel);
 }
 .cp-search {
   display: flex; align-items: center; gap: 10px;
-  padding: 13px 16px; border-bottom: 1px solid var(--border-soft);
-  color: var(--text-secondary);
+  padding: 12px 15px; border-bottom: 1px solid var(--border-soft);
+  color: var(--text-tertiary);
 }
 .cp-search input {
   flex: 1; min-width: 0; border: 0; background: transparent;
-  color: var(--text-primary); font-size: 14px; outline: none;
+  color: var(--text-primary); font-size: 13.5px; outline: none;
 }
-.cp-search input::placeholder { color: var(--text-secondary); }
-.cp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.cp-search input::placeholder { color: var(--text-tertiary); }
+.cp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; }
 .cp-empty { padding: 28px 16px; text-align: center; font-size: 13px; color: var(--text-secondary); }
 .cp-item {
   display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; align-items: center; gap: 10px;
-  width: 100%; padding: 9px 11px; border: 0; border-radius: 8px;
+  width: 100%; padding: 8px 10px; border: 0; border-radius: var(--radius-control);
   background: transparent; color: var(--text-primary); cursor: pointer; text-align: left;
   transition: background var(--dur-fast) var(--ease-out);
 }
 .cp-item.is-active { background: var(--bg-hover); }
 .cp-item.is-current .cp-title { color: var(--accent-dark); font-weight: 600; }
-.cp-group { font-size: 11px; font-weight: 600; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cp-group { font-size: 11px; font-weight: 600; color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cp-title { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cp-hint { font-size: 11.5px; color: var(--text-secondary); max-width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cp-hint { font-size: 11.5px; color: var(--text-tertiary); max-width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cp-foot {
-  display: flex; align-items: center; gap: 16px; padding: 9px 16px;
-  border-top: 1px solid var(--border-soft); background: var(--bg-card-2);
-  font-size: 11.5px; color: var(--text-secondary);
+  display: flex; align-items: center; gap: 16px; padding: 8px 15px;
+  border-top: 1px solid var(--border-soft); background: var(--surface-subtle);
+  font-size: 11.5px; color: var(--text-tertiary);
 }
 kbd {
-  display: inline-block; padding: 1px 5px; margin-inline: 2px; border-radius: 4px;
+  display: inline-block; padding: 1px 5px; margin-inline: 2px; border-radius: var(--radius-xs);
   border: 1px solid var(--border); background: var(--bg-main);
-  font: 500 10.5px/1.4 'Cascadia Code', Consolas, monospace; color: var(--text-secondary);
+  font: 500 10.5px/1.4 var(--font-mono); color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 .cp-pop-enter-active, .cp-pop-leave-active { transition: opacity var(--dur-base) var(--ease-out); }
 .cp-pop-enter-active .cp-dialog, .cp-pop-leave-active .cp-dialog {
   transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-base) var(--ease-out);
 }
 .cp-pop-enter-from, .cp-pop-leave-to { opacity: 0; }
-.cp-pop-enter-from .cp-dialog, .cp-pop-leave-to .cp-dialog { opacity: 0; transform: translateY(-10px) scale(0.98); }
+.cp-pop-enter-from .cp-dialog, .cp-pop-leave-to .cp-dialog { opacity: 0; transform: translateY(-8px) scale(0.985); }
 </style>

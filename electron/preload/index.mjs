@@ -1,6 +1,28 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
+const closeHandlers = new Set();
+ipcRenderer.on('server:ai-history-before-close', async (_event, requestId) => {
+  const handlers = [...closeHandlers];
+  const results = await Promise.all(handlers.map(async handler => {
+    try {
+      const result = await handler();
+      if (result?.ok === true) return { ok: true };
+      return { ok: false, error: typeof result?.error === 'string' ? result.error.slice(0, 300) : '' };
+    } catch { return { ok: false }; }
+  }));
+  const failure = results.find(result => !result.ok);
+  ipcRenderer.send('server:ai-history-close-result', requestId, failure || { ok: handlers.length > 0 });
+});
+
 const api = {
+  onServerAiHistoryBeforeClose: handler => {
+    if (typeof handler !== 'function') throw new TypeError('关闭前保存回调无效');
+    closeHandlers.add(handler);
+    ipcRenderer.send('server:ai-history-close-listening', true);
+    return () => {
+      if (closeHandlers.delete(handler) && !closeHandlers.size) ipcRenderer.send('server:ai-history-close-listening', false);
+    };
+  },
   selectFolder: () => ipcRenderer.invoke('dialog:selectFolder'),
   detectProjects: (root) => ipcRenderer.invoke('project:detect', root),
   getConfig: () => ipcRenderer.invoke('config:get'),
@@ -27,12 +49,15 @@ const api = {
   serverResize: p => ipcRenderer.invoke('server:resize', p),
   serverDisconnect: id => ipcRenderer.invoke('server:disconnect', id),
   serverProfilesList: root => ipcRenderer.invoke('server:profiles-list', root),
+  serverProfilesRename: p => ipcRenderer.invoke('server:profiles-rename', p),
   serverProfilesDelete: p => ipcRenderer.invoke('server:profiles-delete', p),
   onServerEvent: cb => {
     const listener = (_event, payload) => cb(payload);
     ipcRenderer.on('server:event', listener);
     return () => ipcRenderer.removeListener('server:event', listener);
   },
+  serverAiHistoryLoad: p => ipcRenderer.invoke('server:ai-history-load', p),
+  serverAiHistorySave: p => ipcRenderer.invoke('server:ai-history-save', p),
   serverAiPlan: p => ipcRenderer.invoke('server:ai-plan', p),
   serverAiPlanCancel: requestId => ipcRenderer.invoke('server:ai-plan-cancel', requestId),
   serverAiPlanDiscard: planId => ipcRenderer.invoke('server:ai-plan-discard', planId),

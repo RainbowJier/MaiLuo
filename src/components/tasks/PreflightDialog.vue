@@ -38,14 +38,17 @@ watch(() => S.activeId, () => { if (implementationPreflight.open) resolveImpleme
 onBeforeUnmount(() => { if (implementationPreflight.open) resolveImplementationPreflight(null); });
 </script>
 <style scoped>
-.preflight-backdrop { position: fixed; inset: 0; z-index: 1000; background: #0008; display: grid; place-items: center; padding: 24px; }
-.preflight-dialog { background: var(--bg-card, #fff); color: var(--text-primary, #222); border-radius: 12px; padding: 24px; max-width: 720px; width: 100%; max-height: 80vh; overflow: auto; box-shadow: 0 12px 36px #0004; }
-.preflight-dialog h2 { margin: 0 0 16px; }
-.preflight-dialog code { overflow-wrap: anywhere; }
-.suggestion { margin-top: 12px; padding: 12px 14px; border-radius: 10px; background: var(--bg-main); overflow-wrap: anywhere; }
+.preflight-backdrop { position: fixed; inset: 0; z-index: 1000; background: var(--backdrop); display: grid; place-items: center; padding: 24px; }
+.preflight-dialog { background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 20px 24px; max-width: 680px; width: 100%; max-height: 80vh; overflow: auto; box-shadow: var(--shadow-panel); font-size: 13px; line-height: 1.6; }
+.preflight-dialog h2 { margin: 0 0 12px; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
+.preflight-dialog p { margin: 6px 0; color: var(--text-secondary); }
+.preflight-dialog code { overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 12px; padding: 1px 5px; border-radius: var(--radius-xs); background: var(--surface-subtle); border: 1px solid var(--border-hairline); color: var(--text-primary); }
+.suggestion { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-control); background: var(--surface-subtle); overflow-wrap: anywhere; }
+.suggestion label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; color: var(--text-primary); font-weight: 500; }
 .suggestion input { accent-color: var(--accent); }
-.preflight-dialog details { padding: 8px 0; }
-.preflight-dialog summary { cursor: pointer; overflow-wrap: anywhere; }
-.preflight-block { color: #c63232; }
-.preflight-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.preflight-dialog details { padding: 6px 0 0; }
+.preflight-dialog summary { cursor: pointer; font-size: 12px; color: var(--text-tertiary); overflow-wrap: anywhere; }
+.preflight-dialog summary:hover { color: var(--text-primary); }
+.preflight-block { color: var(--red) !important; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--red-soft); }
+.preflight-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
 </style>

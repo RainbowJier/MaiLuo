@@ -43,7 +43,8 @@ function actionLabel(event) {
       <span title="本次尝试中模型上报的美元费用">{{ cost(task.activity) }}</span>
     </div>
     <div v-if="current" class="im-current" :class="{ live: live && !current.end }">
-      <span>{{ current.action }} · {{ actionLabel(current) }}</span>
+      <span v-if="live && !current.end" class="im-current-dot" aria-hidden="true"></span>
+      <span class="im-current-label" :class="{ 'ai-shimmer-text': live && !current.end }">{{ current.action }} · {{ actionLabel(current) }}</span>
       <code :title="current.file">{{ current.file }}</code>
     </div>
     <details :data-testid="'log-' + task.taskId">

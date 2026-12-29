@@ -735,7 +735,7 @@ test('killProcessTree: uses taskkill /T /PID with /F fallback on win32 and -pid 
     graceMs: 1,
     pollIntervalMs: 1,
     sleep: async () => {},
-    isAlive: () => true,
+    isAlive: () => !posixSignals.some(([, signal]) => signal === 'SIGKILL'),
     kill: (targetPid, sig) => { posixSignals.push([targetPid, sig]); }
   });
   assert.equal(posixRes.ok, true);

@@ -146,15 +146,15 @@ function copyReport() {
 </template>
 
 <style scoped>
-.verify { flex:none; padding:16px 20px; font-size:13px; overflow-wrap:anywhere; }
+.verify { flex:none; padding:16px 20px; font-size:13px; overflow-wrap:anywhere; box-shadow:none; }
 .bar,label { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
 .bar > :first-child { margin-right:auto; }
-.bar code { flex:1 1 155px; min-width:0; }
+.bar code { flex:1 1 155px; min-width:0; font-family:var(--font-mono); font-size:12px; }
 p,small,code { color:var(--text-secondary); }
 p { margin:10px 0; line-height:1.65; white-space:pre-wrap; }
 article { border-bottom:1px solid var(--border-soft); padding:10px 0; }
 summary,label { cursor:pointer; padding:7px 0; }
-pre { white-space:pre-wrap; overflow:auto; max-height:190px; padding:12px; background:var(--bg-main); border-radius:9px; font-size:12px; }
+pre { white-space:pre-wrap; overflow:auto; max-height:190px; padding:11px 12px; background:var(--surface-subtle); border:1px solid var(--border-hairline); border-radius:var(--radius-control); font:12px/1.6 var(--font-mono); }
 .passed { color:var(--green); }
 .failed,.timeout { color:var(--red); }
 input { accent-color:var(--accent); }

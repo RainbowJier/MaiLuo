@@ -311,7 +311,7 @@ function updateFlow(next) {
             <button type="button" class="btn-primary" data-testid="decision-submit" :disabled="running || !!blocked || !answer" :title="blocked || answer" @click="decide(question.key, answer)">确认方案</button>
           </div>
         </article>
-        <div v-if="running" class="dc-busy" role="status"><i class="status-dot running"></i>MaiLuo 正在整理方案…</div>
+        <div v-if="running" class="dc-busy" role="status"><i class="status-dot running" aria-hidden="true"></i><span class="dc-busy-text ai-shimmer-text">MaiLuo 正在整理方案…</span></div>
         <div v-else-if="failure" class="dc-error" :role="session.claudeError ? 'alert' : 'status'">
           <p>{{ failure }}</p>
           <button v-if="discussion.retry" type="button" class="dc-tool" data-testid="discuss-retry" :disabled="!!blocked" :title="blocked" @click="retryDiscussion()">

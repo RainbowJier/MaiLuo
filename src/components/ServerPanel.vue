@@ -18,58 +18,80 @@
     </TitleBar>
 
     <div class="server-tabs-bar">
-      <div class="server-tabs" role="tablist" aria-label="服务器工作区" @keydown="onTablistKeydown">
-        <span v-if="!sessions.length" class="server-tabs-empty">还没有服务器连接</span>
-        <div
-          v-for="(session, idx) in sessions"
-          :key="session.key"
-          class="server-tab-wrap"
-          :class="{ active: activeKey === session.key }"
+      <div class="server-switcher-wrap">
+        <button
+          ref="switcherTrigger"
+          type="button"
+          class="server-switcher"
+          :class="{ open: switcherOpen, empty: !sessions.length }"
+          aria-haspopup="listbox"
+          :aria-expanded="switcherOpen"
+          aria-label="切换或管理已连接的服务器"
+          data-testid="server-switcher"
+          @click="toggleSwitcher"
+          @keydown="onSwitcherTriggerKeydown"
         >
-          <button
-            :ref="el => setTabRef(session.key, el)"
-            type="button"
-            class="server-tab"
-            role="tab"
-            :aria-selected="activeKey === session.key"
-            :tabindex="activeKey === session.key ? 0 : -1"
-            :title="session.label"
-            data-testid="server-tab"
-            @click="selectSession(session, { focusTerminal: true })"
+          <span v-if="activeSession" class="server-status-dot" :class="activeSession.status" aria-hidden="true" />
+          <span v-else class="server-switcher-empty-dot" aria-hidden="true" />
+          <span
+            class="server-switcher-label"
+            :class="{ 'is-named': !!activeSession?.name }"
+            :title="activeSession ? sessionFullLabel(activeSession) : '未连接服务器'"
           >
-            <span class="server-status-dot" :class="session.status" aria-hidden="true" />
-            <span class="server-tab-label">{{ session.label }}</span>
-            <span v-if="session.aiStatus === 'approval'" class="server-tab-ai is-approval">待确认</span>
-            <span v-else-if="session.aiStatus === 'awaiting-scope'" class="server-tab-ai">待授权</span>
-            <span v-else-if="session.aiBusy" class="server-tab-ai">AI 执行中</span>
-          </button>
-          <button
-            type="button"
-            class="server-tab-close"
-            :aria-label="`断开 ${session.label}`"
-            title="断开此服务器"
-            data-testid="server-tab-close"
-            @click="removeSession(session)"
-          >×</button>
-        </div>
+            {{ activeSession ? sessionTitle(activeSession) : '未连接服务器' }}
+          </span>
+          <span v-if="activeSession?.aiStatus === 'approval'" class="server-tab-ai is-approval">待确认</span>
+          <span v-else-if="activeSession?.aiStatus === 'awaiting-scope'" class="server-tab-ai">待授权</span>
+          <span v-else-if="activeSession?.aiBusy" class="server-tab-ai">AI 执行中</span>
+          <span v-if="otherApprovalCount > 0" class="server-tab-ai is-approval">其他 {{ otherApprovalCount }} 待确认</span>
+          <span v-else-if="otherBusyCount > 0" class="server-tab-ai">后台 {{ otherBusyCount }} 执行中</span>
+          <span v-if="sessions.length" class="server-switcher-count" data-testid="server-switcher-count">{{ sessions.length }} 台</span>
+          <svg class="server-switcher-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
+          </svg>
+        </button>
       </div>
       <button type="button" class="btn-secondary server-add" data-testid="server-add" @click="openDialog">
         ＋ 连接服务器
       </button>
     </div>
 
-    <div class="server-content">
+    <div
+      ref="contentEl"
+      class="server-content"
+      :class="{ 'is-resizing': resizingAi }"
+      :style="{ '--srv-ai-width': `${aiWidth}px` }"
+    >
       <aside class="server-assistant">
         <ServerAiPanel
           ref="aiPanel"
           :server="activeServer"
           :servers="serverSummaries"
+          :root="activeSession?.projectRoot || ''"
+          :workspace-root="S.config.root || ''"
           :active="active"
           @status-change="onAiStatusChange"
         />
       </aside>
 
-      <main class="server-workspace" aria-label="远程终端">
+      <div
+        class="server-splitter"
+        :class="{ dragging: resizingAi }"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="左右拖动调整 AI 自动操作面板宽度"
+        :aria-valuenow="Math.round(aiWidth)"
+        :aria-valuemin="AI_WIDTH_MIN"
+        :aria-valuemax="AI_WIDTH_MAX"
+        tabindex="0"
+        title="左右拖动调整宽度，双击恢复默认"
+        data-testid="server-splitter"
+        @pointerdown="startResizeAi"
+        @dblclick="resetAiWidth"
+        @keydown="onSplitterKeydown"
+      />
+
+      <main class="server-workspace" :class="{ 'is-terminal': !!sessions.length }" aria-label="远程终端">
         <div class="server-screens">
           <div v-if="!sessions.length" class="server-empty">
             <svg class="server-empty-svg" width="66" height="56" viewBox="0 0 72 62" fill="none" aria-hidden="true">
@@ -107,16 +129,145 @@
           <span v-if="activeSession" class="server-foot-status">
             <span class="server-status-dot" :class="activeSession.status" aria-hidden="true" />
             <span>{{ statusText(activeSession.status) }}</span>
+            <template v-if="activeSession.name">
+              <span class="server-foot-sep">·</span>
+              <span class="server-foot-name">{{ activeSession.name }}</span>
+            </template>
             <span class="server-foot-sep">·</span>
-            <span>{{ activeSession.label }}</span>
+            <span class="server-foot-endpoint">{{ activeSession.label }}</span>
           </span>
           <span v-else>未连接服务器</span>
-          <span>密码经系统加密保存 · 不发送给 AI</span>
+          <span class="server-foot-note">密码经系统加密保存 · 不发送给 AI</span>
         </div>
       </main>
     </div>
 
     <Teleport to="body">
+      <div
+        v-if="props.active && switcherOpen"
+        ref="switcherMenu"
+        class="server-switcher-menu"
+        :style="switcherMenuStyle"
+        role="listbox"
+        aria-label="已连接的服务器列表"
+        data-testid="server-switcher-menu"
+        @keydown="onSwitcherMenuKeydown"
+      >
+        <div class="server-switcher-menu-head">
+          <span>服务器工作区</span>
+          <span class="server-switcher-menu-meta">
+            {{ sessions.length ? `共 ${sessions.length} 台` : '暂无连接' }}
+          </span>
+        </div>
+
+        <div v-if="sessions.length" class="server-switcher-list">
+          <div
+            v-for="session in sessions"
+            :key="session.key"
+            class="server-switcher-row"
+            :class="{ active: activeKey === session.key, 'is-renaming': renamingKey === session.key }"
+            data-testid="server-tab-item"
+          >
+            <form
+              v-if="renamingKey === session.key"
+              class="server-rename-form"
+              @submit.prevent="commitRename(session)"
+              @click.stop
+            >
+              <span class="server-status-dot" :class="session.status" aria-hidden="true" />
+              <input
+                ref="renameInput"
+                v-model="renameDraft"
+                type="text"
+                class="server-rename-input"
+                maxlength="60"
+                :placeholder="session.label"
+                aria-label="修改服务器名称"
+                data-testid="server-tab-rename-input"
+                @keydown.esc.prevent.stop="cancelRename"
+              >
+              <button
+                type="submit"
+                class="server-row-btn ok"
+                title="保存名称"
+                aria-label="保存名称"
+                data-testid="server-tab-rename-save"
+              >
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3.5 8.5 6.5 11.5 12.5 5" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="server-row-btn"
+                title="取消修改"
+                aria-label="取消修改"
+                data-testid="server-tab-rename-cancel"
+                @click.stop="cancelRename"
+              >×</button>
+            </form>
+            <template v-else>
+              <button
+                :ref="el => setTabRef(session.key, el)"
+                type="button"
+                class="server-switcher-item"
+                role="option"
+                :aria-selected="activeKey === session.key"
+                :title="sessionFullLabel(session)"
+                data-testid="server-tab"
+                @click="selectFromSwitcher(session)"
+              >
+                <span class="server-status-dot" :class="session.status" aria-hidden="true" />
+                <span class="server-switcher-item-main">
+                  <strong class="server-switcher-item-label" :class="{ 'is-named': !!session.name }">{{ sessionTitle(session) }}</strong>
+                  <small class="server-switcher-item-status">
+                    {{ statusText(session.status) }}<template v-if="session.name"> · {{ session.label }}</template>
+                  </small>
+                </span>
+                <span v-if="session.aiStatus === 'approval'" class="server-tab-ai is-approval">待确认</span>
+                <span v-else-if="session.aiStatus === 'awaiting-scope'" class="server-tab-ai">待授权</span>
+                <span v-else-if="session.aiBusy" class="server-tab-ai">AI 执行中</span>
+                <svg v-if="activeKey === session.key" class="server-switcher-check" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3.5 8.5 6.5 11.5 12.5 5" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="server-row-btn"
+                :aria-label="`修改 ${sessionTitle(session)} 名称`"
+                title="修改名称"
+                data-testid="server-tab-rename"
+                @click.stop="startRename(session)"
+              >
+                <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.7-7.5Z" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="server-tab-close"
+                :aria-label="`断开 ${sessionTitle(session)}`"
+                title="断开此服务器"
+                data-testid="server-tab-close"
+                @click.stop="removeSession(session)"
+              >×</button>
+            </template>
+          </div>
+        </div>
+        <div v-else class="server-switcher-empty">
+          当前还没有连接的服务器
+        </div>
+
+        <div class="server-switcher-menu-foot">
+          <button type="button" class="server-switcher-foot-btn primary" data-testid="server-switcher-add" @click="openDialogFromSwitcher">
+            ＋ 连接新服务器
+          </button>
+          <button v-if="sessions.length > 1" type="button" class="server-switcher-foot-btn danger" data-testid="server-disconnect-all" @click="disconnectAllSessions">
+            全部断开
+          </button>
+        </div>
+      </div>
+
       <div v-if="props.active && dialog" class="server-dialog-backdrop" @click.self="cancelDialog">
         <section
           v-if="dialog === 'connect'"
@@ -151,7 +302,10 @@
                   :disabled="!!pending"
                   @click="pickProfile(item)"
                 >
-                  <strong>{{ item.username }} @ {{ item.host }}:{{ item.port }}</strong>
+                  <span class="server-saved-text">
+                    <strong>{{ item.name || `${item.username} @ ${item.host}:${item.port}` }}</strong>
+                    <small v-if="item.name">{{ item.username }} @ {{ item.host }}:{{ item.port }}</small>
+                  </span>
                   <span class="server-saved-badge" :class="{ ok: item.hasPassword }">{{ item.hasPassword ? '已存密码' : '未存密码' }}</span>
                 </button>
                 <button
@@ -176,6 +330,10 @@
           </div>
 
           <form class="server-form" @submit.prevent="connect()">
+            <label>
+              服务器名称（可选）
+              <input v-model.trim="form.name" maxlength="60" autocomplete="off" placeholder="例如 生产 API 节点（留空默认显示账号与地址）" data-testid="server-name" :disabled="!!pending">
+            </label>
             <div class="server-form-pair">
               <label>
                 主机地址
@@ -298,6 +456,7 @@ const serverSummaries = computed(() => sessions.value.filter(s => s.id).map(s =>
 const activeServer = computed(() => activeSession.value && activeSession.value.id
   ? {
       id: activeSession.value.id,
+      name: activeSession.value.name || '',
       host: activeSession.value.host,
       port: activeSession.value.port,
       username: activeSession.value.username,
@@ -306,12 +465,37 @@ const activeServer = computed(() => activeSession.value && activeSession.value.i
   : null);
 
 const aiPanel = ref(null);
+const contentEl = ref(null);
+const switcherTrigger = ref(null);
+const switcherMenu = ref(null);
+const switcherOpen = ref(false);
+const switcherMenuStyle = ref({});
+const renamingKey = ref(null);
+const renameDraft = ref('');
+const renameInput = ref(null);
 const hostInput = ref(null);
 const passwordInput = ref(null);
 const dialogEl = ref(null);
 const fingerprintCancelBtn = ref(null);
 const tabRefs = new Map();
-const form = reactive({ host: '', port: 22, username: '', password: '' });
+const AI_WIDTH_STORAGE_KEY = 'mailuo:server-ai-width';
+const AI_WIDTH_DEFAULT = 348;
+const AI_WIDTH_MIN = 260;
+const AI_WIDTH_MAX = 640;
+const MIN_TERMINAL_WIDTH = 320;
+function loadSavedAiWidth() {
+  try {
+    const raw = Number(window.localStorage?.getItem(AI_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= AI_WIDTH_MIN && raw <= AI_WIDTH_MAX) return Math.round(raw);
+  } catch {}
+  return AI_WIDTH_DEFAULT;
+}
+const aiWidth = ref(loadSavedAiWidth());
+const resizingAi = ref(false);
+let resizeRaf = 0;
+let pendingAiWidth = null;
+let stopResizeListeners = null;
+const form = reactive({ name: '', host: '', port: 22, username: '', password: '' });
 const savedProfiles = ref([]);
 const selectedProfileId = ref('');
 const encryptionAvailable = ref(true);
@@ -333,6 +517,8 @@ let lastFocusedEl = null;
 const selectedProfile = computed(() => savedProfiles.value.find(p => p.id === selectedProfileId.value) || null);
 const usingSavedPassword = computed(() => !!selectedProfile.value?.hasPassword);
 const canSaveToProject = computed(() => !!S.config.root && encryptionAvailable.value);
+const otherApprovalCount = computed(() => sessions.value.filter(s => s.key !== activeKey.value && s.aiStatus === 'approval').length);
+const otherBusyCount = computed(() => sessions.value.filter(s => s.key !== activeKey.value && s.aiBusy && s.aiStatus !== 'approval').length);
 const passwordHint = computed(() => {
   if (!S.config.root) return '请先在左侧选择项目目录；未选择时密码仅用于本次连接，不会保存或发送给 AI。';
   if (!encryptionAvailable.value) return '当前系统不支持安全加密存储，密码仅用于本次连接，不会保存或发送给 AI。';
@@ -367,9 +553,34 @@ const statusText = status => ({
 
 function getTerminalTheme() {
   const isDark = document.documentElement.dataset.theme === 'dark';
-  return isDark
-    ? { background: '#24212b', foreground: '#f6efe6', cursor: '#f1ab84', selectionBackground: '#f1ab8455' }
-    : { background: '#f8f7f3', foreground: '#302d29', cursor: '#b45233', selectionBackground: '#b452332e' };
+  const bg = isDark ? '#1A1821' : '#1F1C26';
+  return {
+    background: bg,
+    foreground: '#F3ECE3',
+    cursor: '#F1AB84',
+    cursorAccent: bg,
+    selectionBackground: 'rgba(241, 171, 132, 0.30)',
+    selectionInactiveBackground: 'rgba(241, 171, 132, 0.14)',
+    black: isDark ? '#1A1821' : '#1F1C26',
+    red: '#CF756D',
+    green: '#8EA992',
+    yellow: '#D8AE61',
+    blue: '#99A9BE',
+    magenta: '#B19BB0',
+    cyan: '#7DA5A4',
+    white: '#F3ECE3',
+    brightBlack: '#786E82',
+    brightRed: '#E89690',
+    brightGreen: '#9AB89F',
+    brightYellow: '#DFB76B',
+    brightBlue: '#A5B5CA',
+    brightMagenta: '#C9B3E4',
+    brightCyan: '#9ABDBB',
+    brightWhite: '#FBF6EE',
+    scrollbarSliderBackground: 'rgba(120, 110, 130, 0.55)',
+    scrollbarSliderHoverBackground: 'rgba(137, 127, 147, 0.70)',
+    scrollbarSliderActiveBackground: 'rgba(241, 171, 132, 0.55)',
+  };
 }
 
 function ignoreFailure(promise) { Promise.resolve(promise).catch(() => {}); }
@@ -432,8 +643,22 @@ async function loadProfiles() {
   }
 }
 
+function sessionTitle(session) {
+  return session?.name || session?.label || '';
+}
+
+function sessionFullLabel(session) {
+  if (!session) return '';
+  return session.name ? `${session.name} (${session.label})` : session.label;
+}
+
+function sanitizeServerName(value) {
+  return String(value || '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 60);
+}
+
 function pickProfile(item) {
   selectedProfileId.value = item.id;
+  form.name = item.name || '';
   form.host = item.host;
   form.port = item.port;
   form.username = item.username;
@@ -444,11 +669,20 @@ function pickProfile(item) {
   if (!item.hasPassword) nextTick(() => passwordInput.value?.focus());
 }
 
-function clearSelectedProfile() {
-  selectedProfileId.value = '';
+function resetForm() {
+  form.name = '';
+  form.host = '';
+  form.port = 22;
+  form.username = '';
   form.password = '';
   showPassword.value = false;
+  selectedProfileId.value = '';
+  saveToProject.value = false;
   dialogError.value = '';
+}
+
+function clearSelectedProfile() {
+  resetForm();
   nextTick(() => hostInput.value?.focus());
 }
 
@@ -484,13 +718,10 @@ function quickConnectProfile(item) {
 }
 
 function openDialog() {
+  closeSwitcher();
   if (!dialog.value) lastFocusedEl = document.activeElement;
-  dialogError.value = '';
   profilesError.value = '';
-  form.password = '';
-  showPassword.value = false;
-  selectedProfileId.value = '';
-  saveToProject.value = false;
+  resetForm();
   dialog.value = 'connect';
   loadProfiles();
   nextTick(() => hostInput.value?.focus());
@@ -500,12 +731,8 @@ function cancelDialog() {
   const current = pending.value;
   pending.value = null;
   stop(current);
-  form.password = '';
-  showPassword.value = false;
-  selectedProfileId.value = '';
-  saveToProject.value = false;
-  dialogError.value = '';
   profilesError.value = '';
+  resetForm();
   dialog.value = '';
   restoreDialogFocus();
 }
@@ -542,6 +769,10 @@ function handleEvent(event) {
   if (event.type === 'profile-saved') {
     if (Array.isArray(event.profiles)) savedProfiles.value = event.profiles;
     else loadProfiles();
+    if (event.id && event.profile?.id) {
+      const target = sessions.value.find(s => s.id === event.id) || (pending.value?.id === event.id ? pending.value : null);
+      if (target) target.profileId = event.profile.id;
+    }
     return;
   }
   if (event.type === 'profile-save-error') {
@@ -600,6 +831,7 @@ async function connect(quickProfile = null) {
   const profile = quickProfile || selectedProfile.value;
   const typedPassword = quickProfile ? '' : form.password;
   const useProfile = profile && (quickProfile || (!typedPassword && profile.hasPassword));
+  const customName = sanitizeServerName(quickProfile ? (profile.name || '') : (form.name || (useProfile ? profile.name : '')));
   const host = useProfile ? profile.host : form.host;
   const port = useProfile ? profile.port : Number(form.port);
   const username = useProfile ? profile.username : form.username;
@@ -608,6 +840,9 @@ async function connect(quickProfile = null) {
     key: ++sequence,
     requestId,
     id: null,
+    profileId: profile?.id || '',
+    projectRoot: S.config.root || '',
+    name: customName,
     host,
     port,
     username,
@@ -633,14 +868,16 @@ async function connect(quickProfile = null) {
   });
   pending.value = current;
   dialogError.value = '';
+  const shouldSave = !!(saveToProject.value && canSaveToProject.value && (typedPassword || profile));
   const credentials = {
+    name: customName,
     host,
     port,
     username,
     requestId,
     ...(useProfile ? { root: S.config.root, profileId: profile.id } : {}),
     ...(typedPassword ? { password: typedPassword } : {}),
-    ...(saveToProject.value && canSaveToProject.value && typedPassword
+    ...(shouldSave
       ? { root: S.config.root, saveToProject: true, ...(profile ? { profileId: profile.id } : {}) }
       : {}),
   };
@@ -692,8 +929,7 @@ async function confirmFingerprint() {
     sessions.value.push(current);
     activeKey.value = current.key;
     pending.value = null;
-    selectedProfileId.value = '';
-    saveToProject.value = false;
+    resetForm();
     dialog.value = '';
     lastFocusedEl = null;
     activate(current);
@@ -717,10 +953,11 @@ function initTerminal(session) {
   if (!session.element || session.terminal || disposed) return;
   const terminal = markRaw(new Terminal({
     cursorBlink: true,
+    cursorStyle: 'block',
     scrollback: 5000,
-    fontSize: 12.5,
-    lineHeight: 1.25,
-    fontFamily: "'Cascadia Code', Consolas, 'Courier New', monospace",
+    fontSize: 13,
+    lineHeight: 1.35,
+    fontFamily: "'Cascadia Code', Consolas, 'JetBrains Mono', 'Courier New', monospace",
     theme: getTerminalTheme(),
   }));
   // Let global app shortcuts (Ctrl+K command palette, Ctrl+\ sidebar toggle) bypass xterm
@@ -761,7 +998,12 @@ function initTerminal(session) {
 
 function sendResize(session) {
   if (session.stopped || session.status !== 'connected' || !session.terminal || !props.active || activeKey.value !== session.key) return;
-  try { ignoreFailure(window.api.serverResize({ id: session.id, cols: session.terminal.cols, rows: session.terminal.rows })); } catch {}
+  const cols = session.terminal.cols;
+  const rows = session.terminal.rows;
+  if (session.lastCols === cols && session.lastRows === rows) return;
+  session.lastCols = cols;
+  session.lastRows = rows;
+  try { ignoreFailure(window.api.serverResize({ id: session.id, cols, rows })); } catch {}
 }
 
 function refit(session) {
@@ -775,6 +1017,222 @@ function refit(session) {
   });
 }
 
+function clampAiWidth(width) {
+  const containerW = contentEl.value?.clientWidth || 0;
+  const dynamicMax = containerW > 0
+    ? Math.min(AI_WIDTH_MAX, Math.max(AI_WIDTH_MIN, containerW - MIN_TERMINAL_WIDTH))
+    : AI_WIDTH_MAX;
+  return Math.round(Math.min(dynamicMax, Math.max(AI_WIDTH_MIN, width)));
+}
+
+function saveAiWidth(width) {
+  try { window.localStorage?.setItem(AI_WIDTH_STORAGE_KEY, String(width)); } catch {}
+}
+
+function startResizeAi(event) {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  stopResizeListeners?.();
+  closeSwitcher();
+  resizingAi.value = true;
+  const startX = event.clientX;
+  const startWidth = aiWidth.value;
+
+  const applyPending = () => {
+    resizeRaf = 0;
+    if (pendingAiWidth == null) return;
+    aiWidth.value = pendingAiWidth;
+    pendingAiWidth = null;
+  };
+
+  const onMove = (ev) => {
+    pendingAiWidth = clampAiWidth(startWidth + (ev.clientX - startX));
+    if (!resizeRaf) resizeRaf = requestAnimationFrame(applyPending);
+  };
+
+  const finish = () => {
+    if (resizeRaf) {
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = 0;
+    }
+    if (pendingAiWidth != null) {
+      aiWidth.value = pendingAiWidth;
+      pendingAiWidth = null;
+    }
+    resizingAi.value = false;
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', finish);
+    window.removeEventListener('pointercancel', finish);
+    window.removeEventListener('blur', finish);
+    stopResizeListeners = null;
+    saveAiWidth(aiWidth.value);
+    if (activeSession.value) refit(activeSession.value);
+  };
+
+  stopResizeListeners = finish;
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', finish);
+  window.addEventListener('blur', finish);
+}
+
+function resetAiWidth() {
+  aiWidth.value = clampAiWidth(AI_WIDTH_DEFAULT);
+  saveAiWidth(aiWidth.value);
+  if (activeSession.value) refit(activeSession.value);
+}
+
+function onSplitterKeydown(event) {
+  let next = null;
+  if (event.key === 'ArrowLeft') next = clampAiWidth(aiWidth.value - 20);
+  else if (event.key === 'ArrowRight') next = clampAiWidth(aiWidth.value + 20);
+  else if (event.key === 'Home') next = clampAiWidth(AI_WIDTH_DEFAULT);
+  if (next == null) return;
+  event.preventDefault();
+  aiWidth.value = next;
+  saveAiWidth(next);
+  if (activeSession.value) refit(activeSession.value);
+}
+
+function updateSwitcherPosition() {
+  const trigger = switcherTrigger.value;
+  if (!trigger) return;
+  const rect = trigger.getBoundingClientRect();
+  const pad = 10;
+  const gap = 6;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const width = Math.min(Math.max(Math.round(rect.width), 312), Math.min(420, vw - pad * 2));
+  let left = rect.left;
+  if (left + width > vw - pad) left = vw - pad - width;
+  if (left < pad) left = pad;
+  const maxHeight = Math.max(180, Math.min(380, vh - rect.bottom - gap - pad));
+  switcherMenuStyle.value = {
+    left: `${Math.round(left)}px`,
+    top: `${Math.round(rect.bottom + gap)}px`,
+    width: `${width}px`,
+    maxHeight: `${Math.round(maxHeight)}px`,
+  };
+}
+
+function onSwitcherOutsideMousedown(event) {
+  if (!switcherOpen.value) return;
+  const target = event.target;
+  if (switcherTrigger.value?.contains(target) || switcherMenu.value?.contains(target)) return;
+  closeSwitcher();
+}
+
+function openSwitcher() {
+  if (switcherOpen.value) return;
+  switcherOpen.value = true;
+  updateSwitcherPosition();
+  window.addEventListener('mousedown', onSwitcherOutsideMousedown, true);
+  window.addEventListener('resize', updateSwitcherPosition);
+  nextTick(() => {
+    updateSwitcherPosition();
+    const activeBtn = activeKey.value != null ? tabRefs.get(activeKey.value) : null;
+    if (activeBtn) activeBtn.focus();
+  });
+}
+
+function closeSwitcher({ restoreFocus = false } = {}) {
+  if (!switcherOpen.value) return;
+  renamingKey.value = null;
+  renameDraft.value = '';
+  switcherOpen.value = false;
+  window.removeEventListener('mousedown', onSwitcherOutsideMousedown, true);
+  window.removeEventListener('resize', updateSwitcherPosition);
+  if (restoreFocus && props.active) nextTick(() => switcherTrigger.value?.focus());
+}
+
+function startRename(session) {
+  renamingKey.value = session.key;
+  renameDraft.value = session.name || '';
+  nextTick(() => {
+    const raw = renameInput.value;
+    const el = Array.isArray(raw) ? raw[0] : raw;
+    el?.focus();
+    el?.select?.();
+  });
+}
+
+function cancelRename() {
+  const key = renamingKey.value;
+  renamingKey.value = null;
+  renameDraft.value = '';
+  if (key != null) nextTick(() => tabRefs.get(key)?.focus());
+}
+
+async function commitRename(session) {
+  if (!session || renamingKey.value !== session.key) return;
+  const nextName = sanitizeServerName(renameDraft.value);
+  session.name = nextName;
+  renamingKey.value = null;
+  renameDraft.value = '';
+  nextTick(() => tabRefs.get(session.key)?.focus());
+  if (!S.config.root || !window.api?.serverProfilesRename) return;
+  try {
+    const res = await window.api.serverProfilesRename({
+      root: S.config.root,
+      id: session.profileId || undefined,
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      name: nextName,
+    });
+    if (disposed) return;
+    if (Array.isArray(res?.profiles)) savedProfiles.value = res.profiles;
+    if (res?.profile?.id) session.profileId = res.profile.id;
+  } catch (err) {
+    if (!disposed) session.terminalNotice = cleanError(err) || '未能将修改后的服务器名称保存到项目配置。';
+  }
+}
+
+function toggleSwitcher() {
+  if (switcherOpen.value) closeSwitcher();
+  else openSwitcher();
+}
+
+function onSwitcherTriggerKeydown(event) {
+  if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+    if (!switcherOpen.value) {
+      event.preventDefault();
+      openSwitcher();
+    }
+  } else if (event.key === 'Escape' && switcherOpen.value) {
+    event.preventDefault();
+    closeSwitcher({ restoreFocus: true });
+  }
+}
+
+function onSwitcherMenuKeydown(event) {
+  if (renamingKey.value != null) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      cancelRename();
+    }
+    return;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeSwitcher({ restoreFocus: true });
+    return;
+  }
+  const list = sessions.value;
+  if (!list.length) return;
+  const buttons = list.map(s => tabRefs.get(s.key)).filter(Boolean);
+  if (!buttons.length) return;
+  const currentIdx = buttons.indexOf(document.activeElement);
+  let nextIdx = -1;
+  if (event.key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % buttons.length;
+  else if (event.key === 'ArrowUp') nextIdx = currentIdx < 0 ? buttons.length - 1 : (currentIdx - 1 + buttons.length) % buttons.length;
+  else if (event.key === 'Home') nextIdx = 0;
+  else if (event.key === 'End') nextIdx = buttons.length - 1;
+  if (nextIdx < 0) return;
+  event.preventDefault();
+  buttons[nextIdx]?.focus();
+}
+
 async function selectSession(session, { focusTerminal = false } = {}) {
   activeKey.value = session.key;
   await nextTick();
@@ -782,21 +1240,14 @@ async function selectSession(session, { focusTerminal = false } = {}) {
   if (focusTerminal && props.active) session.terminal?.focus();
 }
 
-function onTablistKeydown(event) {
-  const list = sessions.value;
-  if (!list.length) return;
-  const idx = list.findIndex(s => s.key === activeKey.value);
-  if (idx < 0) return;
-  let nextIdx = -1;
-  if (event.key === 'ArrowRight') nextIdx = (idx + 1) % list.length;
-  else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + list.length) % list.length;
-  else if (event.key === 'Home') nextIdx = 0;
-  else if (event.key === 'End') nextIdx = list.length - 1;
-  if (nextIdx < 0) return;
-  event.preventDefault();
-  const next = list[nextIdx];
-  selectSession(next, { focusTerminal: false });
-  nextTick(() => tabRefs.get(next.key)?.focus());
+function selectFromSwitcher(session) {
+  closeSwitcher();
+  selectSession(session, { focusTerminal: true });
+}
+
+function openDialogFromSwitcher() {
+  closeSwitcher();
+  openDialog();
 }
 
 function onAiStatusChange({ serverId, status, busy }) {
@@ -808,6 +1259,7 @@ function onAiStatusChange({ serverId, status, busy }) {
 
 async function removeSession(session, skipConfirm = false) {
   if (!skipConfirm && session.aiBusy) {
+    closeSwitcher();
     const ok = await askConfirm({
       title: '断开服务器',
       message: `AI 正在操作「${session.label}」，断开将停止此任务。确定断开吗？`,
@@ -818,11 +1270,11 @@ async function removeSession(session, skipConfirm = false) {
   }
   const index = sessions.value.indexOf(session);
   if (index < 0) return;
-  stop(session);
   if (session.id) {
-    try { ignoreFailure(window.api?.serverAiStop?.(session.id)); } catch {}
     aiPanel.value?.forgetServer?.(session.id);
+    try { ignoreFailure(window.api?.serverAiStop?.(session.id)); } catch {}
   }
+  stop(session);
   session.observer?.disconnect();
   cancelAnimationFrame(session.frame);
   session.terminal?.dispose();
@@ -833,11 +1285,36 @@ async function removeSession(session, skipConfirm = false) {
     activeKey.value = next?.key ?? null;
     if (next) nextTick(() => refit(next));
   }
+  if (!sessions.value.length) closeSwitcher();
+}
+
+async function disconnectAllSessions() {
+  if (!sessions.value.length) return;
+  closeSwitcher();
+  const busyCount = sessions.value.filter(s => s.aiBusy).length;
+  const ok = await askConfirm({
+    title: '断开全部服务器',
+    message: busyCount
+      ? `确定断开当前全部 ${sessions.value.length} 台服务器吗？其中 ${busyCount} 台正在执行 AI 任务，断开将一并停止。`
+      : `确定断开当前全部 ${sessions.value.length} 台服务器连接吗？`,
+    confirmText: '全部断开',
+    danger: true,
+  });
+  if (!ok) return;
+  for (const session of [...sessions.value]) {
+    await removeSession(session, true);
+  }
 }
 
 function onWindowKeydown(event) {
   if (!props.active || confirmState.open || event.defaultPrevented || event.key !== 'Escape') return;
   if (document.querySelector('[data-testid="command-palette"]')) return;
+  if (switcherOpen.value) {
+    event.preventDefault();
+    if (renamingKey.value != null) cancelRename();
+    else closeSwitcher({ restoreFocus: true });
+    return;
+  }
   if (aiPanel.value?.closeScopeDialog?.()) {
     event.preventDefault();
     return;
@@ -855,7 +1332,10 @@ watch(() => S.config.root, () => {
 });
 
 watch(() => props.active, (isActive) => {
-  if (!isActive) return;
+  if (!isActive) {
+    closeSwitcher();
+    return;
+  }
   loadProfiles();
   if (!activeSession.value) return;
   nextTick(() => {
@@ -883,6 +1363,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  closeSwitcher();
+  stopResizeListeners?.();
+  if (resizeRaf) cancelAnimationFrame(resizeRaf);
   themeObserver?.disconnect();
   window.removeEventListener('keydown', onWindowKeydown);
   stop(pending.value);

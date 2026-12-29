@@ -21,6 +21,7 @@ import { createRollbackService } from '../../electron/main/requirement-rollback.
 import { addDays, localDay, validDay } from '../../shared/schedule.mjs';
 import { normalizeScheduleImportPlan } from '../../shared/schedule-import.mjs';
 import { createServerAiService } from '../../electron/main/server-ai.mjs';
+import { createServerAiHistoryStore } from '../../electron/main/server-ai-history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -178,18 +179,17 @@ ipcMain.handle('schedule:request', (_event, action) => schedule(action));
 const mockServers = new Map();
 const mockKnownHosts = new Map();
 const mockPendingProfileSaves = new Map();
+const mockPendingHistoryProjects = new Map();
 const mockProfilePrefix = Buffer.from('MOCKENC:');
-const mockServerProfiles = createServerProfileStore(
-  () => state.config.root,
-  {
-    isAvailable: () => true,
-    encrypt: text => Buffer.concat([mockProfilePrefix, Buffer.from(text, 'utf8').map(b => b ^ 0x5a)]),
-    decrypt: buf => {
-      if (!buf.subarray(0, mockProfilePrefix.length).equals(mockProfilePrefix)) throw new Error('decrypt failed');
-      return buf.subarray(mockProfilePrefix.length).map(b => b ^ 0x5a).toString('utf8');
-    },
+const mockEncryption = {
+  isAvailable: () => true,
+  encrypt: text => Buffer.concat([mockProfilePrefix, Buffer.from(text, 'utf8').map(b => b ^ 0x5a)]),
+  decrypt: buf => {
+    if (!buf.subarray(0, mockProfilePrefix.length).equals(mockProfilePrefix)) throw new Error('decrypt failed');
+    return buf.subarray(mockProfilePrefix.length).map(b => b ^ 0x5a).toString('utf8');
   },
-);
+};
+const mockServerProfiles = createServerProfileStore(() => state.config.root, mockEncryption);
 const sendServerEvent = event => {
   if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('server:event', event);
 };
@@ -214,12 +214,28 @@ const mockServerHost = {
     return { ok: true, command, exitCode: 0, signal: null, stdout: `[mock:${s.host}] ok: ${command}`, stderr: '', truncated: false, durationMs: 35, aborted: false, timedOut: false, remoteExitConfirmed: true };
   },
 };
+const mockServerAiHistory = createServerAiHistoryStore({
+  getProjectRoot: () => state.config.root,
+  serverHost: mockServerHost,
+  cryptoAdapter: mockEncryption,
+});
+ipcMain.handle('server:ai-history-load', (_event, payload) => {
+  record('server:ai-history-load', payload);
+  return mockServerAiHistory.load(payload);
+});
+ipcMain.handle('server:ai-history-save', async (_event, payload) => {
+  const request = record('server:ai-history-save', payload);
+  const result = await mockServerAiHistory.save(payload);
+  record('mock:server-ai-history-saved', { requestSeq: request.seq, serverId: payload?.serverId, ...result });
+  return result;
+});
 const mockServerAi = createServerAiService({
   serverHost: mockServerHost,
   providerFactory: () => ({
     async *execute(spec) {
       const slow = spec.userPrompt.includes('跨标签延迟规划');
-      await sleep(slow ? 650 : 80);
+      const multiSession = spec.userPrompt.includes('多会话延迟归属');
+      await sleep(multiSession ? 1200 : slow ? 650 : 80);
       if (spec.userPrompt.includes('以下是远端执行结果')) {
         yield {
           type: 'result',
@@ -248,13 +264,17 @@ const mockServerAi = createServerAiService({
     },
   }),
   notify: event => {
+    record('mock:server-ai-event', event);
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('server:ai-event', event);
   },
 });
 ipcMain.handle('server:profiles-list', (_event, root) => mockServerProfiles.list(root));
+ipcMain.handle('server:profiles-rename', (_event, payload) => mockServerProfiles.rename(payload));
 ipcMain.handle('server:profiles-delete', (_event, payload) => mockServerProfiles.remove(payload));
 ipcMain.handle('server:connect', async (_event, payload = {}) => {
   const { root, profileId, saveToProject } = payload;
+  const historyProject = await mockServerAiHistory.captureProject();
+  let name = typeof payload.name === 'string' ? payload.name : undefined;
   let host = payload.host;
   let port = payload.port || 22;
   let username = payload.username;
@@ -263,6 +283,7 @@ ipcMain.handle('server:connect', async (_event, payload = {}) => {
   if (profileId && (typeof password !== 'string' || !password)) {
     const creds = await mockServerProfiles.resolveCredentials({ root, profileId });
     resolvedProfileId = creds.id;
+    if (name === undefined) name = creds.name;
     host = creds.host;
     port = creds.port;
     username = creds.username;
@@ -277,12 +298,23 @@ ipcMain.handle('server:connect', async (_event, payload = {}) => {
       pendingSave = {
         root,
         profileId: resolvedProfileId,
+        name,
         host,
         port,
         username,
         passwordEnc: mockServerProfiles.encryptPassword(password),
       };
-    } else if (!resolvedProfileId) {
+    } else if (resolvedProfileId) {
+      pendingSave = {
+        root,
+        profileId: resolvedProfileId,
+        name,
+        host,
+        port,
+        username,
+        passwordEnc: null,
+      };
+    } else {
       throw new Error('请填写密码后再保存到项目');
     }
   }
@@ -293,6 +325,7 @@ ipcMain.handle('server:connect', async (_event, payload = {}) => {
   const fp = host === '192.0.2.11' ? 'SHA256:DEMOChangedHostKeyFingerprint0002' : 'SHA256:DEMOInitialHostKeyFingerprint0001';
   const previousFingerprint = host === '192.0.2.11' ? 'SHA256:DEMOOldTrustedHostKeyFingerprint0000' : (mockKnownHosts.get(key) || null);
   mockServers.set(id, { id, host, port, username, phase: 'waiting', key, fp });
+  if (historyProject) mockPendingHistoryProjects.set(id, historyProject);
   if (pendingSave) mockPendingProfileSaves.set(id, pendingSave);
   return { id, fingerprint: fp, previousFingerprint, changed: previousFingerprint !== null && previousFingerprint !== fp };
 });
@@ -302,6 +335,7 @@ ipcMain.handle('server:confirm', async (_event, payload = {}) => {
   if (!s) throw new Error('SSH 会话不存在');
   if (!payload.accept) {
     mockPendingProfileSaves.delete(payload.id);
+    mockPendingHistoryProjects.delete(payload.id);
     mockServers.delete(payload.id);
     sendServerEvent({ id: payload.id, type: 'closed' });
     return;
@@ -310,10 +344,13 @@ ipcMain.handle('server:confirm', async (_event, payload = {}) => {
   s.phase = 'ready';
   setTimeout(() => {
     if (!mockServers.has(s.id)) return;
+    const historyProject = mockPendingHistoryProjects.get(s.id);
+    mockPendingHistoryProjects.delete(s.id);
+    if (historyProject) mockServerAiHistory.bindSession(s.id, historyProject);
     const pendingSave = mockPendingProfileSaves.get(s.id);
     if (pendingSave) {
       mockPendingProfileSaves.delete(s.id);
-      mockServerProfiles.saveEncrypted(pendingSave)
+      mockServerAiHistory.withProjectLock(pendingSave.root, () => mockServerProfiles.saveEncrypted(pendingSave))
         .then(({ profile, profiles }) => {
           sendServerEvent({ id: s.id, type: 'profile-saved', profile, profiles });
         })
@@ -335,10 +372,16 @@ ipcMain.handle('server:resize', (_event, payload = {}) => { record('server:resiz
 ipcMain.handle('server:disconnect', (_event, id) => {
   record('server:disconnect', id);
   mockPendingProfileSaves.delete(id);
+  mockPendingHistoryProjects.delete(id);
   mockServerAi.disposeServer(id);
   if (mockServers.delete(id)) sendServerEvent({ id, type: 'closed' });
 });
-ipcMain.handle('server:ai-plan', (_event, payload) => { record('server:ai-plan', payload); return mockServerAi.plan(payload); });
+ipcMain.handle('server:ai-plan', async (_event, payload) => {
+  record('server:ai-plan', payload);
+  const result = await mockServerAi.plan(payload);
+  record('mock:server-ai-plan-complete', { requestId: payload?.requestId });
+  return result;
+});
 ipcMain.handle('server:ai-plan-cancel', (_event, requestId) => mockServerAi.cancelPlan(requestId));
 ipcMain.handle('server:ai-plan-discard', (_event, planId) => mockServerAi.discardPlan(planId));
 ipcMain.handle('server:ai-run', (_event, payload) => { record('server:ai-run', payload); return mockServerAi.run(payload); });
@@ -979,6 +1022,8 @@ async function handle(cmd) {
       await loaded;
       return true;
     }
+    case 'server-ai-history-flush':
+      return mockServerAiHistory.flush();
     case 'window-state':
       return { maximized: win.isMaximized(), minimized: win.isMinimized(), bounds: win.getBounds() };
     case 'restore-window':
@@ -1003,7 +1048,13 @@ async function handle(cmd) {
         const size = image.getSize();
         const viewport = win.getContentBounds();
         const rect = await win.webContents.executeJavaScript(`(() => {
-          const r = document.querySelector('.window-controls').getBoundingClientRect();
+          // v-show keeps inactive panels in the DOM; sample the visible titlebar only.
+          const controls = [...document.querySelectorAll('.window-controls')].filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+          });
+          if (controls.length !== 1) throw new Error('expected one visible window-controls, found ' + controls.length);
+          const r = controls[0].getBoundingClientRect();
           return { left: r.left, top: r.top, width: r.width, height: r.height };
         })()`);
         const x = Math.round((rect.left + 6) * size.width / viewport.width);

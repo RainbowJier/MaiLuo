@@ -60,20 +60,19 @@ function onKeydown(event) {
 .confirm-overlay {
   position: fixed; inset: 0; z-index: 1400;
   display: grid; place-items: center; padding: 20px;
-  background: color-mix(in srgb, var(--text-primary) 26%, transparent);
-  backdrop-filter: blur(4px);
+  background: var(--backdrop);
 }
 .confirm-card {
-  width: min(420px, 100%); padding: 22px 24px 20px;
+  width: min(416px, 100%); padding: 20px 22px 18px;
   border-radius: var(--radius-card); border: 1px solid var(--border);
   background: var(--bg-card); color: var(--text-primary);
   box-shadow: var(--shadow-panel);
-  display: flex; flex-direction: column; gap: 12px;
+  display: flex; flex-direction: column; gap: 10px;
 }
 .confirm-head { display: flex; align-items: center; gap: 10px; }
-.confirm-head h3 { font-size: 15.5px; font-weight: 650; line-height: 1.3; margin: 0; }
+.confirm-head h3 { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.3; margin: 0; }
 .confirm-icon {
-  display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 9px;
+  display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: var(--radius-sm);
   background: var(--accent-soft); color: var(--accent-dark);
 }
 .confirm-icon.danger { background: var(--red-soft); color: var(--red); }
@@ -81,13 +80,13 @@ function onKeydown(event) {
   font-size: 13px; line-height: 1.65; color: var(--text-secondary);
   white-space: pre-line; overflow-wrap: anywhere;
 }
-.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 .confirm-pop-enter-active, .confirm-pop-leave-active { transition: opacity var(--dur-base) var(--ease-out); }
 .confirm-pop-enter-active .confirm-card, .confirm-pop-leave-active .confirm-card {
   transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-base) var(--ease-out);
 }
 .confirm-pop-enter-from, .confirm-pop-leave-to { opacity: 0; }
 .confirm-pop-enter-from .confirm-card, .confirm-pop-leave-to .confirm-card {
-  opacity: 0; transform: translateY(8px) scale(0.97);
+  opacity: 0; transform: translateY(6px) scale(0.985);
 }
 </style>

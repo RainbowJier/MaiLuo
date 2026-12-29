@@ -310,35 +310,63 @@ useSlidingIndicator(tabsRef, '[aria-selected="true"]', () => [tab.value, tabs.va
 </template>
 
 <style scoped>
-.im-recovery { display:grid; gap:9px; min-width:0; padding:12px; background:var(--bg-main); border-radius:12px; font-size:13px; }
-.im-recovery textarea { width:100%; min-width:0; resize:vertical; padding:9px; border:1px solid var(--border); border-radius:8px; color:inherit; background:var(--bg-card); }
-.im-recovery input { accent-color:var(--accent); }
-.tab-implement { overflow:hidden; padding-top:0; padding-bottom:0; }
-.im-tabs { position:relative; display:flex; flex:none; gap:clamp(12px,2.5vw,40px); overflow-x:auto; border-bottom:1px solid var(--border-soft); }
-.im-tabs button { position:relative; display:flex; align-items:center; gap:7px; padding:15px 2px 13px; background:none; color:var(--text-secondary); border:0; cursor:pointer; font-size:13px; font-weight:600; white-space:nowrap; transition:color var(--dur-fast) var(--ease-out); }
-.im-tabs button:focus-visible { outline-offset:-3px; border-radius:7px; }
-.im-tabs button:hover { color:var(--text-primary); }
-.im-tabs button[aria-selected=true] { color:var(--accent-dark); }
-.im-tabs span { background:var(--bg-card-2); border-radius:8px; padding:2px 7px; font-size:11px; transition:background var(--dur-fast) var(--ease-out); }
-.im-tabs [aria-selected=true] span { background:var(--accent-soft); }
-.im-tabs .im-tabs-indicator {
-  position:absolute; left:0; bottom:0; height:2px; padding:0; border-radius:2px;
-  background:var(--accent); pointer-events:none;
-  width:var(--ind-w, 0px); opacity:var(--ind-o, 0);
-  transform:translateX(var(--ind-x, 0px));
-  transition:transform var(--dur-base) var(--ease-spring), width var(--dur-base) var(--ease-spring), opacity var(--dur-fast);
+.im-recovery {
+  display: grid; gap: 8px; min-width: 0; padding: 11px 12px;
+  background: var(--surface-subtle); border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-control); font-size: 12.5px;
 }
-.im-view { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:14px; padding:2px 4px 28px; }
-.im-view > * { flex:none; }
-.im-search { flex-wrap:wrap; }
-.im-search input { width:min(320px,100%); color:inherit; background:var(--bg-card); padding:9px 12px; border:1px solid var(--border); border-radius:10px; }
-.im-review-group { padding:0 16px; font-size:13px; }
-.im-review-group .im-section-head { padding:14px 0; overflow-wrap:anywhere; }
-.im-review-group small { color:var(--text-secondary); white-space:nowrap; }
-.im-review-group button { width:100%; display:flex; gap:12px; align-items:center; text-align:left; padding:12px 4px; border:0; border-top:1px solid var(--border-soft); color:inherit; background:none; cursor:pointer; }
-.im-review-group button:hover { background:var(--bg-hover); }
-.im-review-group code { flex:1; min-width:0; overflow-wrap:anywhere; }
-.im-review-group .added { color:var(--green); }
-.im-review-group .deleted { color:var(--red); }
-.im-review-group .modified { color:var(--blue); }
+.im-recovery textarea {
+  width: 100%; min-width: 0; resize: vertical; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--text-primary); background: var(--bg-main);
+  font: 12px/1.55 var(--font-mono);
+}
+.im-recovery textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--focus-ring); }
+.im-recovery input { accent-color: var(--accent); }
+.tab-implement { overflow: hidden; padding-top: 0; padding-bottom: 0; }
+.im-tabs { position: relative; display: flex; flex: none; gap: clamp(14px, 2.5vw, 36px); overflow-x: auto; border-bottom: 1px solid var(--border-soft); }
+.im-tabs button {
+  position: relative; display: flex; align-items: center; gap: 7px; padding: 13px 2px 11px;
+  background: none; color: var(--text-secondary); border: 0; cursor: pointer;
+  font-size: 13px; font-weight: 550; white-space: nowrap; transition: color var(--dur-fast) var(--ease-out);
+}
+.im-tabs button:focus-visible { outline-offset: -3px; border-radius: var(--radius-sm); }
+.im-tabs button:hover { color: var(--text-primary); }
+.im-tabs button[aria-selected=true] { color: var(--text-primary); font-weight: 600; }
+.im-tabs span {
+  background: var(--surface-muted); border-radius: var(--radius-xs); padding: 1px 6px;
+  font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-secondary);
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.im-tabs [aria-selected=true] span { background: var(--accent-soft); color: var(--accent-dark); }
+.im-tabs .im-tabs-indicator {
+  position: absolute; left: 0; bottom: 0; height: 2px; padding: 0; border-radius: 2px 2px 0 0;
+  background: var(--accent); pointer-events: none;
+  width: var(--ind-w, 0px); opacity: var(--ind-o, 0);
+  transform: translateX(var(--ind-x, 0px));
+  transition: transform var(--dur-base) var(--ease-spring), width var(--dur-base) var(--ease-spring), opacity var(--dur-fast);
+}
+.im-view { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 12px 2px 28px; }
+.im-view > * { flex: none; }
+.im-search { flex-wrap: wrap; }
+.im-search input {
+  width: min(320px, 100%); color: var(--text-primary); background: var(--bg-main);
+  padding: 7px 11px; border: 1px solid var(--border); border-radius: var(--radius-control); font-size: 12.5px;
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+.im-search input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--focus-ring); }
+.im-review-group { padding: 0 16px; font-size: 13px; box-shadow: none; }
+.im-review-group .im-section-head { padding: 13px 0; overflow-wrap: anywhere; }
+.im-review-group small { color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.im-review-group button {
+  width: 100%; display: flex; gap: 12px; align-items: center; text-align: left;
+  padding: 10px 6px; border: 0; border-top: 1px solid var(--border-soft);
+  color: inherit; background: none; cursor: pointer; border-radius: var(--radius-sm);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+.im-review-group button:hover { background: var(--bg-hover); }
+.im-review-group code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 12px; }
+.im-review-group .added { color: var(--green); }
+.im-review-group .deleted { color: var(--red); }
+.im-review-group .modified { color: var(--blue); }
 </style>

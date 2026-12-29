@@ -246,7 +246,7 @@ defineExpose({ regenerate, generate });
       <p class="empty-desc">基于「需求讨论」与项目现有代码（只读），生成这个需求的库表设计：表、字段、索引与表关联，确认后即可进入拆分任务。</p>
       <p v-if="!discussionComplete" class="db-empty-hint">请返回需求讨论，确认文档后再生成表设计。</p>
       <div class="db-empty-actions">
-        <button type="button" class="btn-primary" :disabled="S.analyzing || !discussionComplete" @click="generate">⚙ 生成表设计</button>
+        <button type="button" class="btn-primary" :disabled="S.analyzing || !discussionComplete" @click="generate">生成表设计</button>
         <button type="button" class="btn-ghost" @click="backToDiscussion">← 返回需求讨论</button>
       </div>
     </div>
@@ -269,7 +269,7 @@ defineExpose({ regenerate, generate });
           <span class="gate-summary">{{ gateSummary }}</span>
         </div>
         <div class="gate-actions">
-          <button type="button" class="btn-ghost" title="返回讨论不丢失已生成的设计（FR-27）" @click="backToDiscussion">💬 返回讨论</button>
+          <button type="button" class="btn-ghost" title="返回讨论不丢失已生成的设计（FR-27）" @click="backToDiscussion">返回讨论</button>
           <button type="button" class="btn-ghost" title="从零重新生成，有手动修改时将二次确认（FR-23）" :disabled="S.analyzing" @click="regenerate">↻ 重新生成</button>
           <button type="button" class="btn-primary" :disabled="confirmed" @click="confirmAndAdvance('dbDesign')">{{ confirmed ? '✓ 已确认' : '✓ 确认表设计' }}</button>
         </div>
@@ -278,7 +278,7 @@ defineExpose({ regenerate, generate });
       <!-- 本次变更摘要（FR-22）：可关闭；关闭后表清单 / 字段表格角标消失 -->
       <div v-if="changeCols" class="card change-card">
         <header class="change-head">
-          <span class="change-flag">✨ 本次变更</span>
+          <span class="change-flag">本次变更</span>
           <span class="change-summary">共 {{ changes.count }} 处：新增 {{ changes.summary.addedTables.length }} 表 / 修改 {{ changes.summary.modifiedTables.length }} 表 / 删除 {{ changes.summary.removedTables.length }} 表，新增 {{ changes.summary.addedRelations.length }} 条关联</span>
           <button type="button" class="fd-close" title="关闭变更摘要（清除角标）" @click="dismissDbChanges()"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
         </header>
@@ -344,7 +344,6 @@ defineExpose({ regenerate, generate });
           </div>
         </div>
         <div class="db-adjust">
-          <span class="db-adjust-icon" aria-hidden="true">✨</span>
           <input v-model="adjustText" class="db-adjust-input" placeholder="告诉 AI 如何调整设计，例如：给订单表增加退款状态字段，并补充退款单表" aria-label="调整设计指令" @keydown.enter="onAdjustEnter">
           <button type="button" class="btn-primary" :disabled="S.analyzing || !adjustText.trim()" title="把指令与当前契约（含手动修改）一并交给 AI，仅应用本次变更（FR-21）" @click="onAdjust">
             <svg v-if="generating" class="spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/></svg>

@@ -18,6 +18,7 @@ import { BLOCKED_CHILD_ENV_KEYS, sanitizeChildEnv } from './child-env.mjs';
 import { createLogger } from './logger.mjs';
 import { createServerHost } from './server-host.mjs';
 import { createServerProfileStore } from './server-profiles.mjs';
+import { createServerAiHistoryStore } from './server-ai-history.mjs';
 import { createServerAiService } from './server-ai.mjs';
 import { createTerminalHost } from './terminal-host.mjs';
 import { buildPiTerminalArgs, findPiSessionFile, resolvePiRuntime } from './agent-runtime.mjs';
@@ -44,7 +45,11 @@ const TRUSTED_FILE_URL = pathToFileURL(RENDERER_FILE).href;
 let win = null;
 let serverHost;
 let serverProfiles;
+let serverAiHistory;
 let serverAi;
+let pendingProfileSaves = new Map();
+let connectionProjects = new Map();
+const pendingProfileWrites = new Set();
 let evalWatcher = null;
 let daemonBridge = null;
 let activeTrustedOrigin = null;
@@ -161,6 +166,74 @@ function isTrustedNavigation(targetUrl) {
   }
 }
 
+function installHistoryCloseGuard(window) {
+  const wc = window.webContents;
+  let listening = false;
+  let pending = null;
+  let approved = false;
+  let quitting = false;
+  const beforeQuit = () => { quitting = true; };
+  function reset() {
+    clearTimeout(pending?.timer);
+    pending = null;
+    quitting = false;
+    listening = false;
+  }
+  function resumeClose() {
+    // Only the immediate retry may bypass the guard, even if beforeunload vetoes it.
+    approved = true;
+    const resumeQuit = quitting;
+    quitting = false;
+    try { if (resumeQuit) app.quit(); else window.close(); }
+    finally { approved = false; }
+  }
+  function cancel(detail) {
+    clearTimeout(pending?.timer);
+    pending = null;
+    if (window.isDestroyed()) { quitting = false; return; }
+    const choice = dialog.showMessageBoxSync(window, {
+      type: 'warning', buttons: ['返回', '仍然关闭'], defaultId: 0, cancelId: 0,
+      message: '服务器 AI 历史尚未确认保存',
+      detail: `${detail || '请检查会话保存状态，解决错误后重试。'}\n\n仍然关闭可能导致未保存的历史丢失。`,
+      noLink: true,
+    });
+    if (choice === 1 && !window.isDestroyed()) resumeClose();
+    else quitting = false;
+  }
+  function subscription(event, enabled) {
+    if (event.sender === wc && isTrustedEvent(event)) listening = enabled === true;
+  }
+  function response(event, id, result) {
+    if (!pending || pending.id !== id || event.sender !== wc || !isTrustedEvent(event)) return;
+    if (result?.ok !== true) return cancel(typeof result?.error === 'string' ? result.error.slice(0, 300) : '');
+    clearTimeout(pending.timer);
+    pending = null;
+    resumeClose();
+  }
+  window.on('close', event => {
+    if (approved || (!pending && !listening)) return;
+    event.preventDefault();
+    if (pending) return;
+    const id = randomUUID();
+    pending = { id, timer: setTimeout(() => cancel('等待保存超过 30 秒，请检查会话状态后重试。'), 30000) };
+    try { wc.send('server:ai-history-before-close', id); }
+    catch { cancel('无法联系窗口，请检查应用状态后重试。'); }
+  });
+  app.on('before-quit', beforeQuit);
+  ipcMain.on('server:ai-history-close-listening', subscription);
+  ipcMain.on('server:ai-history-close-result', response);
+  wc.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) reset();
+  });
+  wc.on('render-process-gone', reset);
+  window.once('closed', () => {
+    reset();
+    app.off('before-quit', beforeQuit);
+    ipcMain.off('server:ai-history-close-listening', subscription);
+    ipcMain.off('server:ai-history-close-result', response);
+  });
+}
+
 function createWindow() {
   // 按主屏可用区域收口，避免高 DPI 缩放下窗口超出屏幕导致面板被裁
   const wa = screen.getPrimaryDisplay().workAreaSize;
@@ -184,12 +257,14 @@ function createWindow() {
       sandbox: true
     }
   });
+  installHistoryCloseGuard(win);
   const wc = win.webContents;
   const sendWindowState = () => {
     if (win && !win.isDestroyed() && !wc.isDestroyed()) wc.send('window:state', { maximized: win.isMaximized() });
   };
   const contents = win.webContents;
-  const pendingProfileSaves = new Map();
+  const pendingSaves = new Map();
+  const pendingHistoryProjects = new Map();
   let aiService;
   const profilesStore = createServerProfileStore(
     async () => (await readJson('config.json', {})).root,
@@ -204,10 +279,13 @@ function createWindow() {
   };
   const servers = createServerHost(event => {
     if (event?.type === 'connected' && event.id) {
-      const pendingSave = pendingProfileSaves.get(event.id);
+      const historyProject = pendingHistoryProjects.get(event.id);
+      pendingHistoryProjects.delete(event.id);
+      if (historyProject) serverAiHistory.bindSession(event.id, historyProject);
+      const pendingSave = pendingSaves.get(event.id);
       if (pendingSave) {
-        pendingProfileSaves.delete(event.id);
-        profilesStore.saveEncrypted(pendingSave)
+        pendingSaves.delete(event.id);
+        const profileWrite = serverAiHistory.withProjectLock(pendingSave.root, () => profilesStore.saveEncrypted(pendingSave))
           .then(({ profile, profiles }) => {
             sendServerEvent({ id: event.id, type: 'profile-saved', profile, profiles });
           })
@@ -218,10 +296,13 @@ function createWindow() {
               message: err?.message || '无法将服务器密码保存到当前项目',
             });
           });
+        pendingProfileWrites.add(profileWrite);
+        profileWrite.finally(() => pendingProfileWrites.delete(profileWrite));
       }
     }
     if (event?.type === 'closed' && event.id) {
-      pendingProfileSaves.delete(event.id);
+      pendingSaves.delete(event.id);
+      pendingHistoryProjects.delete(event.id);
       aiService?.disposeServer(event.id);
     }
     sendServerEvent(event);
@@ -243,9 +324,22 @@ function createWindow() {
   });
   serverHost = servers;
   serverProfiles = profilesStore;
+  serverAiHistory = createServerAiHistoryStore({
+    getProjectRoot: async () => (await readJson('config.json', {})).root,
+    serverHost: servers,
+    cryptoAdapter: {
+      isAvailable: () => safeStorage.isEncryptionAvailable() &&
+        (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'),
+      encrypt: text => safeStorage.encryptString(text),
+      decrypt: buf => safeStorage.decryptString(buf),
+    },
+  });
   serverAi = aiService;
+  pendingProfileSaves = pendingSaves;
+  connectionProjects = pendingHistoryProjects;
   const disposeServers = () => {
-    pendingProfileSaves.clear();
+    pendingSaves.clear();
+    pendingHistoryProjects.clear();
     aiService.dispose();
     servers.dispose();
   };
@@ -544,10 +638,12 @@ if (gotSingleInstanceLock) {
   /* 原生终端：PTY 里跑本机 pi TUI，pi 的会话 jsonl 用于分析结果提取。 */
   let history;
   handleTrusted('server:profiles-list', (_event, root) => serverProfiles.list(root));
+  handleTrusted('server:profiles-rename', (_event, payload) => serverProfiles.rename(payload));
   handleTrusted('server:profiles-delete', (_event, payload) => serverProfiles.remove(payload));
   handleTrusted('server:connect', async (_event, payload) => {
     const p = payload && typeof payload === 'object' ? payload : {};
     const { root, profileId, saveToProject, requestId } = p;
+    let name = typeof p.name === 'string' ? p.name : undefined;
     let host = p.host;
     let port = p.port ?? 22;
     let username = p.username;
@@ -556,6 +652,7 @@ if (gotSingleInstanceLock) {
     if (profileId && (typeof password !== 'string' || !password)) {
       const creds = await serverProfiles.resolveCredentials({ root, profileId });
       resolvedProfileId = creds.id;
+      if (name === undefined) name = creds.name;
       host = creds.host;
       port = creds.port;
       username = creds.username;
@@ -564,17 +661,23 @@ if (gotSingleInstanceLock) {
       resolvedProfileId = profileId;
     }
     let pendingSave = null;
+    // Capture the current project before the SSH handshake; the renderer cannot choose
+    // a different project's history by changing its request after connecting.
+    const historyProject = await serverAiHistory.captureProject();
     if (saveToProject) {
       const hasNewPassword = typeof p.password === 'string' && p.password.length > 0;
       if (hasNewPassword) {
         const passwordEnc = serverProfiles.encryptPassword(password);
-        pendingSave = { root, profileId: resolvedProfileId, host, port, username, passwordEnc };
-      } else if (!resolvedProfileId) {
+        pendingSave = { root, profileId: resolvedProfileId, name, host, port, username, passwordEnc };
+      } else if (resolvedProfileId) {
+        pendingSave = { root, profileId: resolvedProfileId, name, host, port, username, passwordEnc: null };
+      } else {
         throw new Error('请填写密码后再保存到项目');
       }
     }
     try {
       const result = await serverHost.connect({ host, port, username, password, requestId });
+      if (result?.id && historyProject) connectionProjects.set(result.id, historyProject);
       if (pendingSave && result?.id) {
         pendingProfileSaves.set(result.id, pendingSave);
       }
@@ -586,6 +689,8 @@ if (gotSingleInstanceLock) {
   for (const action of ['confirm', 'cancel', 'write', 'resize', 'disconnect']) {
     handleTrusted(`server:${action}`, (_event, payload) => serverHost[action](payload));
   }
+  handleTrusted('server:ai-history-load', (_event, payload) => serverAiHistory.load(payload));
+  handleTrusted('server:ai-history-save', (_event, payload) => serverAiHistory.save(payload));
   handleTrusted('server:ai-plan', (_event, payload) => serverAi.plan(payload));
   handleTrusted('server:ai-plan-cancel', (_event, requestId) => serverAi.cancelPlan(requestId));
   handleTrusted('server:ai-plan-discard', (_event, planId) => serverAi.discardPlan(planId));
@@ -648,7 +753,7 @@ if (gotSingleInstanceLock) {
       if (disposeTimer) clearTimeout(disposeTimer);
     });
     // 所有窗口关闭并完成 beforeunload 同步入队写入后，等待在途原子落盘与桥接释放完成再退出
-    Promise.allSettled([flushWrites(2000), schedule.flush(), serverProfiles?.flush?.(), disposeWithTimeout]).finally(() => app.quit());
+    Promise.allSettled([flushWrites(2000), schedule.flush(), serverProfiles?.flush?.(), serverAiHistory?.flush?.(), ...pendingProfileWrites, disposeWithTimeout]).finally(() => app.quit());
   });
 
   /* ---------------- IPC ---------------- */

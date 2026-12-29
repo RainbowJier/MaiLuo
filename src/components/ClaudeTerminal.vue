@@ -120,8 +120,9 @@ onMounted(() => {
     fontFamily: "'Cascadia Code', Consolas, 'Courier New', monospace",
     theme: {
       background: '#28252f', foreground: '#f6efe6', cursor: '#f1ab84', cursorAccent: '#28252f',
-      selectionBackground: '#f1ab8455', black: '#28252f', red: '#cf756d', green: '#8ea992',
-      yellow: '#d8ae61', blue: '#99a9be', magenta: '#b19bb0', cyan: '#7da5a4', white: '#f6efe6',
+      selectionBackground: '#f1ab8455', selectionInactiveBackground: '#f1ab8429',
+      black: '#28252f', red: '#cf756d', green: '#8ea992', yellow: '#d8ae61',
+      blue: '#99a9be', magenta: '#b19bb0', cyan: '#7da5a4', white: '#f6efe6',
       scrollbarSliderBackground: '#786e82cc', scrollbarSliderHoverBackground: '#897f93cc',
       scrollbarSliderActiveBackground: '#9d93a7dd'
     }
@@ -179,11 +180,11 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.ct-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; background: #28252f; }
+.ct-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; padding: 12px 16px; background: var(--terminal-bg); }
 .ct-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 /* xterm.css 给视口硬编码了纯黑底色；主题内联色未生效时四周就会露黑边，这里按终端主题钉死 */
-.ct-wrap :deep(.xterm) { padding: 0; background: #28252f; }
-.ct-wrap :deep(.xterm-viewport) { background-color: #28252f !important; scrollbar-color: #786e82cc transparent; }
+.ct-wrap :deep(.xterm) { padding: 0; background: var(--terminal-bg); }
+.ct-wrap :deep(.xterm-viewport) { background-color: var(--terminal-bg) !important; scrollbar-color: #786e82cc transparent; }
 .ct-banner { position: absolute; inset: auto 10px 10px 10px; padding: 8px 10px; color: #f0a184; background: #352522; border: 1px solid #67463d; border-radius: 7px; font-size: 12px; }
 .ct-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; background: rgba(40, 37, 47, 0.86); color: #bfb6c1; font-size: 12px; }
 .ct-overlay button { padding: 6px 14px; border: 1px solid #75665c; border-radius: 6px; background: #332d28; color: #f1ece5; cursor: pointer; }

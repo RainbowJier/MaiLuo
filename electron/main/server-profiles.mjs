@@ -7,12 +7,23 @@ import { createJsonStore } from './json-store.mjs';
 const FILE_NAME = 'servers.json';
 const GITIGNORE_NAME = '.gitignore';
 const MAX_PROFILES = 50;
+const MAX_NAME_LENGTH = 60;
 const HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 const validPort = n => Number.isInteger(n) && n >= 1 && n <= 65535;
 const normalizeHost = host => host.toLowerCase().replace(/\.$/, '');
+
+function validateName(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') throw new Error('服务器名称须为字符串');
+  const clean = value.trim();
+  if (clean.length > MAX_NAME_LENGTH || /[\x00-\x1f\x7f]/.test(clean)) {
+    throw new Error(`服务器名称不能包含控制字符且长度不超过 ${MAX_NAME_LENGTH} 个字符`);
+  }
+  return clean;
+}
 
 function normalizeRoot(p) {
   if (typeof p !== 'string' || !p.trim()) return '';
@@ -85,16 +96,17 @@ function validateData(raw) {
     }
     seen.add(item.id);
     const { host, port, username } = validateEndpoint(item);
+    const name = validateName(item.name);
     const passwordEnc = item.passwordEnc ? validatePasswordEnc(item.passwordEnc) : null;
     const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : '';
-    return { id: item.id, host, port, username, passwordEnc, updatedAt };
+    return { id: item.id, name, host, port, username, passwordEnc, updatedAt };
   });
   return { schema: 1, profiles };
 }
 
 // Never include passwordEnc or plaintext password in data returned to the renderer.
-function toPublicProfile({ id, host, port, username, passwordEnc, updatedAt }) {
-  return { id, host, port, username, hasPassword: !!passwordEnc, updatedAt };
+function toPublicProfile({ id, name, host, port, username, passwordEnc, updatedAt }) {
+  return { id, name: name || '', host, port, username, hasPassword: !!passwordEnc, updatedAt };
 }
 
 async function ensureGitignoreEntry(dir, entry) {
@@ -212,8 +224,10 @@ export function createServerProfileStore(getProjectRoot, cryptoAdapter) {
     return { hasProject: true, encryptionAvailable, profiles };
   }
 
-  async function saveEncrypted({ root, profileId, host, port, username, passwordEnc }) {
+  async function saveEncrypted({ root, profileId, name, host, port, username, passwordEnc }) {
     const clean = validateEndpoint({ host, port, username });
+    const hasNameInput = name !== undefined;
+    const cleanName = hasNameInput ? validateName(name) : '';
     const enc = passwordEnc ? validatePasswordEnc(passwordEnc) : null;
     if (profileId !== undefined && profileId !== null && (typeof profileId !== 'string' || !UUID_RE.test(profileId))) {
       throw new Error('服务器配置编号无效');
@@ -241,6 +255,7 @@ export function createServerProfileStore(getProjectRoot, cryptoAdapter) {
         const existing = data.profiles[index];
         saved = {
           id: existing.id,
+          name: hasNameInput ? cleanName : (existing.name || ''),
           ...clean,
           passwordEnc: enc ?? existing.passwordEnc ?? null,
           updatedAt: now,
@@ -250,12 +265,37 @@ export function createServerProfileStore(getProjectRoot, cryptoAdapter) {
         if (data.profiles.length >= MAX_PROFILES) {
           throw new Error(`每个项目最多保存 ${MAX_PROFILES} 个服务器配置`);
         }
-        saved = { id: randomUUID(), ...clean, passwordEnc: enc, updatedAt: now };
+        saved = { id: randomUUID(), name: cleanName, ...clean, passwordEnc: enc, updatedAt: now };
         data.profiles.unshift(saved);
       }
       await ensureGitignoreEntry(dir, FILE_NAME);
       await store.writeJson(FILE_NAME, data, { atomicOnly: true });
       return { profile: toPublicProfile(saved), profiles: data.profiles.map(toPublicProfile) };
+    });
+  }
+
+  async function rename({ root, id, host, port, username, name }) {
+    const cleanName = validateName(name);
+    const hasId = typeof id === 'string' && UUID_RE.test(id);
+    const endpoint = (!hasId && host && username) ? validateEndpoint({ host, port: port ?? 22, username }) : null;
+    if (!hasId && !endpoint) throw new Error('服务器配置标识无效');
+    return withProject(root, async ({ store, data }) => {
+      let index = hasId ? data.profiles.findIndex(p => p.id === id) : -1;
+      if (index < 0 && host && username) {
+        const clean = endpoint || validateEndpoint({ host, port: port ?? 22, username });
+        const hostKey = normalizeHost(clean.host);
+        index = data.profiles.findIndex(
+          p => normalizeHost(p.host) === hostKey && p.port === clean.port && p.username === clean.username,
+        );
+      }
+      if (index < 0) {
+        return { updated: false, profile: null, profiles: data.profiles.map(toPublicProfile) };
+      }
+      const existing = data.profiles[index];
+      const updated = { ...existing, name: cleanName, updatedAt: new Date().toISOString() };
+      data.profiles[index] = updated;
+      await store.writeJson(FILE_NAME, data, { atomicOnly: true });
+      return { updated: true, profile: toPublicProfile(updated), profiles: data.profiles.map(toPublicProfile) };
     });
   }
 
@@ -281,6 +321,7 @@ export function createServerProfileStore(getProjectRoot, cryptoAdapter) {
       const password = decryptPassword(found.passwordEnc);
       return {
         id: found.id,
+        name: found.name || '',
         host: found.host,
         port: found.port,
         username: found.username,
@@ -293,6 +334,7 @@ export function createServerProfileStore(getProjectRoot, cryptoAdapter) {
     list,
     encryptPassword,
     saveEncrypted,
+    rename,
     remove,
     resolveCredentials,
     flush: (timeoutMs = 2000) => {

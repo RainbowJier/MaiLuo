@@ -1,6 +1,6 @@
 <template>
   <section id="agent-terminal" class="terminal-drawer" :inert="!S.terminalOpen" :class="{ collapsed: !S.terminalOpen, resizing: resizing }"
-           :style="{ height: S.terminalOpen ? S.terminalHeight + 'px' : '0px', '--terminal-content-height': Math.max(1, S.terminalHeight - 41) + 'px' }">
+           :style="{ height: S.terminalOpen ? 'var(--terminal-target)' : '0px', '--terminal-content-height': 'max(1px, calc(var(--terminal-target) - 41px))' }">
     <div v-if="S.terminalOpen" class="td-resize" title="拖动调整高度" @mousedown="startResize"></div>
     <header class="td-head" @click="toggle">
       <span class="td-chevron" :class="{ open: S.terminalOpen }">
@@ -55,13 +55,17 @@ function toggle() { S.terminalOpen = !S.terminalOpen; }
 function startResize(ev) {
   ev.preventDefault();
   ev.stopPropagation();
+  const drawer = ev.currentTarget.closest('.terminal-drawer');
+  if (drawer.getAnimations().some(animation => animation.transitionProperty === 'height' && animation.playState === 'running')) return;
   stopDrag?.();
   resizing.value = true;
   const startY = ev.clientY;
-  const startH = S.terminalHeight;
+  const startH = drawer.getBoundingClientRect().height;
   const move = e => {
-    const max = Math.round(window.innerHeight * 0.75);
-    S.terminalHeight = Math.min(max, Math.max(160, startH + (startY - e.clientY)));
+    const max = Math.max(160, Math.min(Math.round(window.innerHeight * 0.75), window.innerHeight - 200));
+    const nextHeight = Math.min(max, Math.max(160, startH + (startY - e.clientY)));
+    if (S.terminalHeight > max && Math.abs(nextHeight - startH) < 1) return;
+    S.terminalHeight = nextHeight;
   };
   const up = () => {
     resizing.value = false;

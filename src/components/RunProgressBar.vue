@@ -107,14 +107,15 @@ function onCancel() {
 <template>
   <div class="rpb-fold" :class="{ 'is-open': visible }">
     <div>
-      <div v-if="active" class="run-progress-bar" role="status" aria-live="polite">
+      <div v-if="active" class="run-progress-bar" :class="phaseInfo.cls" role="status" aria-live="polite">
         <span class="rpb-dot" :class="phaseInfo.cls" aria-hidden="true"></span>
-        <span class="rpb-badge" :class="phaseInfo.cls">{{ phaseInfo.label }}</span>
+        <span class="rpb-badge" :class="[phaseInfo.cls, { 'ai-shimmer-text': phaseInfo.cls === 'running' || phaseInfo.cls === 'repairing' }]">{{ phaseInfo.label }}</span>
         <span v-if="stageLabel" class="rpb-stage">{{ stageLabel }}</span>
+        <span v-if="toolSummary" class="rpb-sep" aria-hidden="true"></span>
         <span v-if="toolSummary" class="rpb-tool mono" :title="toolSummary">{{ toolSummary }}</span>
-        <span v-if="showEta" class="rpb-elapsed mono">已用 {{ elapsedText }}</span>
-        <span v-if="etaHint" class="rpb-eta">· {{ etaHint }}</span>
-        <span v-if="otherRunningCount > 0" class="rpb-bg-pill" :title="`其他 ${otherRunningCount} 个后台任务正在运行`">其他需求后台运行中 ({{ otherRunningCount }})</span>
+        <span v-if="showEta" class="rpb-elapsed mono">{{ elapsedText }}</span>
+        <span v-if="etaHint" class="rpb-eta">{{ etaHint }}</span>
+        <span v-if="otherRunningCount > 0" class="rpb-bg-pill" :title="`其他 ${otherRunningCount} 个后台任务正在运行`">后台 +{{ otherRunningCount }}</span>
         <span class="rpb-spacer"></span>
         <span v-if="tokenText" class="rpb-tokens mono">{{ tokenText }}</span>
         <button

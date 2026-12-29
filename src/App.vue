@@ -4,7 +4,7 @@
     <SchedulePanel v-if="S.scheduleOpen" class="canvas-frame" :key="S.config.root" :root="S.config.root" />
     <ServerPanel v-show="S.serverOpen" class="canvas-frame" :active="S.serverOpen" @close="S.serverOpen = false" />
     <div v-show="!S.scheduleOpen && !S.serverOpen" class="main-stack canvas-frame" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
-         :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 0) + 'px' }">
+         :style="{ '--terminal-target': `min(${S.terminalHeight}px, max(160px, min(75vh, calc(100vh - 200px))))`, '--terminal-h': S.terminalOpen ? 'var(--terminal-target)' : '0px' }">
       <DetailPanel />
       <AgentTerminal v-if="hasDrawer" />
     </div>

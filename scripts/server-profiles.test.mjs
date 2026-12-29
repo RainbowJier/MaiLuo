@@ -149,3 +149,50 @@ test('server profiles reject mismatched project roots, corrupt files, and symlin
     // Windows without symlink privilege may skip; junction normally works.
   }
 });
+
+test('server profiles support saving and renaming custom display names', async t => {
+  const root = await createTempProject(t);
+  const store = createServerProfileStore(() => root, makeFakeCrypto(true));
+  const enc = store.encryptPassword('pw-alias');
+
+  const saved = await store.saveEncrypted({
+    root,
+    name: '  生产 API 节点  ',
+    host: '10.0.1.10',
+    port: 22,
+    username: 'deploy',
+    passwordEnc: enc,
+  });
+  assert.equal(saved.profile.name, '生产 API 节点');
+
+  // Updating password without passing name preserves existing custom name.
+  const updatedPw = await store.saveEncrypted({
+    root,
+    profileId: saved.profile.id,
+    host: '10.0.1.10',
+    port: 22,
+    username: 'deploy',
+    passwordEnc: store.encryptPassword('pw-alias-2'),
+  });
+  assert.equal(updatedPw.profile.name, '生产 API 节点');
+
+  // Rename via id persists to disk and updates public listing.
+  const renamed = await store.rename({ root, id: saved.profile.id, name: '核心网关' });
+  assert.equal(renamed.updated, true);
+  assert.equal(renamed.profile.name, '核心网关');
+  const listed = await store.list(root);
+  assert.equal(listed.profiles[0].name, '核心网关');
+
+  // Rename by endpoint fallback clears name when blank, and ignores unsaved endpoints safely.
+  const cleared = await store.rename({ root, host: '10.0.1.10', port: 22, username: 'deploy', name: '   ' });
+  assert.equal(cleared.updated, true);
+  assert.equal(cleared.profile.name, '');
+
+  const missing = await store.rename({ root, host: '10.0.1.99', port: 22, username: 'root', name: '临时主机' });
+  assert.equal(missing.updated, false);
+
+  await assert.rejects(
+    () => store.rename({ root, id: saved.profile.id, name: 'bad\nname' }),
+    /控制字符/,
+  );
+});

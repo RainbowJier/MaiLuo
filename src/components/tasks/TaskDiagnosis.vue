@@ -51,9 +51,24 @@ const check = ref(props.task.files?.some(file => /(?:\.java|pom\.xml)$/i.test(fi
 </template>
 
 <style scoped>
-.diagnosis { display:grid; gap:8px; min-width:0; padding:12px; border:1px solid var(--border); border-radius:10px; background:var(--bg-main); font-size:13px; }
-.diagnosis p { margin:0; }
-.evidence { white-space:pre-wrap; overflow-wrap:anywhere; max-height:12em; overflow:auto; color:var(--text-secondary); }
-.actions { display:flex; flex-wrap:wrap; gap:8px; }
-.diagnosis select { max-width:100%; color:inherit; background:var(--bg-card); }
+.diagnosis {
+  display: grid; gap: 7px; min-width: 0; padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-left: 2.5px solid var(--amber);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  font-size: 12.5px; line-height: 1.55;
+}
+.diagnosis strong { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.diagnosis p { margin: 0; color: var(--text-secondary); }
+.diagnosis details summary { cursor: pointer; font-size: 11.5px; font-weight: 500; color: var(--text-tertiary); user-select: none; }
+.diagnosis details summary:hover { color: var(--text-primary); }
+.evidence {
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto;
+  padding: 7px 9px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline); background: var(--bg-main);
+  color: var(--text-secondary); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5;
+}
+.actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+.diagnosis select { max-width: 100%; color: inherit; background: var(--bg-card); }
 </style>

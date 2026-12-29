@@ -61,6 +61,15 @@ function push({ id, text, type: rawType, duration, action }) {
   const key = id || `auto-${++seq}`;
   const type = rawType || inferType(text);
   const display = formatDisplay(text, type);
+  if (!id && !action && type !== 'error') {
+    for (let i = items.value.length - 1; i >= 0; i--) {
+      const prev = items.value[i];
+      if (!prev.action && prev.type !== 'error' && String(prev.id).startsWith('auto-')) {
+        clear(prev.id);
+        items.value.splice(i, 1);
+      }
+    }
+  }
   items.value.push({ id: key, text: display, type, action: action || null });
   if (items.value.length > 4) {
     const dropped = items.value.shift();
