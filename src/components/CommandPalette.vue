@@ -19,7 +19,12 @@ const items = computed(() => {
     {
       id: 'act:schedule', group: '工作台', title: S.scheduleOpen ? '关闭任务排期看板' : '打开任务排期看板',
       hint: '排期 · 版本 · 甘特图',
-      run: () => { S.scheduleOpen = !S.scheduleOpen; },
+      run: () => { const next = !S.scheduleOpen; S.scheduleOpen = next; if (next) S.serverOpen = false; },
+    },
+    {
+      id: 'act:server', group: '工作台', title: S.serverOpen ? '关闭服务器连接' : '打开服务器连接',
+      hint: 'SSH · 远程终端 · AI 操作',
+      run: () => { const next = !S.serverOpen; S.serverOpen = next; if (next) S.scheduleOpen = false; },
     },
     {
       id: 'act:new-req', group: '新建', title: '新建需求',
@@ -27,6 +32,7 @@ const items = computed(() => {
       run: () => {
         if (!S.config.root) { S.configOpen = true; return; }
         S.scheduleOpen = false;
+        S.serverOpen = false;
         S.createOpen = true;
       },
     },
@@ -35,7 +41,7 @@ const items = computed(() => {
       hint: '独立 Pi 终端对话',
       run: () => {
         if (!S.config.root) { S.configOpen = true; return; }
-        if (createFreeChat()) S.scheduleOpen = false;
+        if (createFreeChat()) { S.scheduleOpen = false; S.serverOpen = false; }
       },
     },
     {
@@ -59,13 +65,13 @@ const items = computed(() => {
     list.push({
       id: 'act:terminal', group: '界面', title: S.terminalOpen ? '隐藏底部终端' : '显示底部终端',
       hint: 'Pi 原生终端',
-      run: () => { S.scheduleOpen = false; S.terminalOpen = !S.terminalOpen; },
+      run: () => { S.scheduleOpen = false; S.serverOpen = false; S.terminalOpen = !S.terminalOpen; },
     });
     for (const key of ENABLED_STAGES) {
       list.push({
         id: `stage:${key}`, group: '当前需求阶段', title: `跳转到：${STAGE_LABELS[key]}`,
         hint: current.name,
-        run: () => { S.scheduleOpen = false; setStage(key); },
+        run: () => { S.scheduleOpen = false; S.serverOpen = false; setStage(key); },
       });
     }
   }
@@ -81,8 +87,8 @@ const items = computed(() => {
       group: s.freeChat ? '自由会话' : '需求列表',
       title: s.name,
       hint: badge,
-      active: !S.scheduleOpen && s.id === S.activeId,
-      run: () => { S.scheduleOpen = false; switchSession(s.id); },
+      active: !S.scheduleOpen && !S.serverOpen && s.id === S.activeId,
+      run: () => { S.scheduleOpen = false; S.serverOpen = false; switchSession(s.id); },
     });
   }
 
@@ -112,7 +118,7 @@ function choose(item) {
 
 function onInputKeydown(event) {
   const count = items.value.length;
-  if (event.key === 'Escape') { event.preventDefault(); close(); return; }
+  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return; }
   if (!count) return;
   if (event.key === 'ArrowDown') {
     event.preventDefault();
@@ -157,7 +163,7 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <Transition name="cp-pop">
-      <div v-if="open" class="cp-overlay" data-testid="command-palette" @click.self="close">
+      <div v-if="open" class="cp-overlay" data-testid="command-palette" @click.self="close" @keydown.esc.stop.prevent="close">
         <section class="cp-dialog" role="dialog" aria-modal="true" aria-label="快捷命令面板">
           <div class="cp-search">
             <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">

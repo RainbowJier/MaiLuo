@@ -20,6 +20,31 @@ const api = {
   claudeCheck: () => ipcRenderer.invoke('claude:check'),
 
   /* 原生 pi 终端（PTY 宿主在主进程）；claude:check 等通道名是历史命名 */
+  serverConnect: p => ipcRenderer.invoke('server:connect', p),
+  serverConfirm: p => ipcRenderer.invoke('server:confirm', p),
+  serverCancel: requestId => ipcRenderer.invoke('server:cancel', requestId),
+  serverWrite: p => ipcRenderer.invoke('server:write', p),
+  serverResize: p => ipcRenderer.invoke('server:resize', p),
+  serverDisconnect: id => ipcRenderer.invoke('server:disconnect', id),
+  serverProfilesList: root => ipcRenderer.invoke('server:profiles-list', root),
+  serverProfilesDelete: p => ipcRenderer.invoke('server:profiles-delete', p),
+  onServerEvent: cb => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('server:event', listener);
+    return () => ipcRenderer.removeListener('server:event', listener);
+  },
+  serverAiPlan: p => ipcRenderer.invoke('server:ai-plan', p),
+  serverAiPlanCancel: requestId => ipcRenderer.invoke('server:ai-plan-cancel', requestId),
+  serverAiPlanDiscard: planId => ipcRenderer.invoke('server:ai-plan-discard', planId),
+  serverAiRun: p => ipcRenderer.invoke('server:ai-run', p),
+  serverAiConfirmStep: p => ipcRenderer.invoke('server:ai-confirm-step', p),
+  serverAiStop: serverId => ipcRenderer.invoke('server:ai-stop', serverId),
+  onServerAiEvent: cb => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('server:ai-event', listener);
+    return () => ipcRenderer.removeListener('server:ai-event', listener);
+  },
+
   terminalStart: (p) => ipcRenderer.invoke('terminal:start', p),
   terminalWrite: (data, sessionId) => ipcRenderer.invoke('terminal:write', { data, sessionId }),
   terminalResize: (cols, rows, sessionId) => ipcRenderer.invoke('terminal:resize', { cols, rows, sessionId }),

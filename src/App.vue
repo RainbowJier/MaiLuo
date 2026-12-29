@@ -2,7 +2,8 @@
   <div class="app-shell">
     <Sidebar />
     <SchedulePanel v-if="S.scheduleOpen" class="canvas-frame" :key="S.config.root" :root="S.config.root" />
-    <div v-show="!S.scheduleOpen" class="main-stack canvas-frame" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
+    <ServerPanel v-show="S.serverOpen" class="canvas-frame" :active="S.serverOpen" @close="S.serverOpen = false" />
+    <div v-show="!S.scheduleOpen && !S.serverOpen" class="main-stack canvas-frame" :class="{ 'terminal-open': S.terminalOpen && hasDrawer }"
          :style="{ '--terminal-h': (S.terminalOpen ? S.terminalHeight : 0) + 'px' }">
       <DetailPanel />
       <AgentTerminal v-if="hasDrawer" />
@@ -17,6 +18,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted } from 'vue';
 import SchedulePanel from './components/schedule/SchedulePanel.vue';
+import ServerPanel from './components/ServerPanel.vue';
 import Sidebar from './components/Sidebar.vue';
 import DetailPanel from './components/DetailPanel.vue';
 import AgentTerminal from './components/AgentTerminal.vue';
@@ -33,7 +35,7 @@ function onGlobalShortcut(ev) {
   if (ev.key === '\\') {
     ev.preventDefault();
     S.sidebarOpen = !S.sidebarOpen;
-  } else if (ev.key === '`' && !S.scheduleOpen && hasDrawer.value) {
+  } else if (ev.key === '`' && !S.scheduleOpen && !S.serverOpen && hasDrawer.value) {
     ev.preventDefault();
     S.terminalOpen = !S.terminalOpen;
   }

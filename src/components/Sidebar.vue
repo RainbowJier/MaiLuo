@@ -26,11 +26,19 @@
       <kbd class="rail-search-kbd">Ctrl K</kbd>
     </button>
 
-    <button class="schedule-entry" data-testid="schedule-open" :aria-pressed="S.scheduleOpen" @click="S.scheduleOpen = !S.scheduleOpen">
+    <button class="schedule-entry" data-testid="schedule-open" :aria-pressed="S.scheduleOpen" @click="toggleSchedule">
       <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
         <path d="M2 5h16M2 10h8M7 15h11M5 3v4m3 1v4m6 1v4"/>
       </svg>
       <span>任务排期</span>
+    </button>
+    <button class="schedule-entry" data-testid="server-open" :aria-pressed="S.serverOpen" @click="toggleServer">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <rect x="2.5" y="3" width="15" height="6" rx="1.5"/>
+        <rect x="2.5" y="11" width="15" height="6" rx="1.5"/>
+        <path d="M5.5 6h.1M5.5 14h.1M9 6h5M9 14h5"/>
+      </svg>
+      <span>服务器连接</span>
     </button>
     <nav class="nav groups" aria-label="会话导航">
       <section v-for="group in groups" :key="group.title" :aria-label="group.title">
@@ -75,7 +83,7 @@
                   <TransitionGroup v-else name="list-flip" tag="div" class="req-list-group">
                     <div v-for="s in bucket.items" :key="s.id"
                          class="req-card" tabindex="0" @keydown.enter.self="onSelect(s)" @keydown.space.self.prevent="onSelect(s)"
-                         :class="{ active: !S.scheduleOpen && s.id === S.activeId, 'is-chat': group.chat }"
+                         :class="{ active: !S.scheduleOpen && !S.serverOpen && s.id === S.activeId, 'is-chat': group.chat }"
                          @click="onSelect(s)">
                       <div class="req-card-top">
                         <span v-if="group.chat || dotClass(s) === 'running' || dotClass(s) === 'error'" class="req-dot" :class="dotClass(s)" :title="group.chat ? group.title : stageLabel(s)"></span>
@@ -363,11 +371,23 @@ function openMove(session) {
   S.createOpen = true;
 }
 
+function toggleSchedule() {
+  const next = !S.scheduleOpen;
+  S.scheduleOpen = next;
+  if (next) S.serverOpen = false;
+}
+
+function toggleServer() {
+  const next = !S.serverOpen;
+  S.serverOpen = next;
+  if (next) S.scheduleOpen = false;
+}
+
 async function onCreate(chat, id = '') {
   if (!S.config.root) { S.configOpen = true; return; }
   if (!(await confirmSwitchIfBusy(-1))) return;
   if (chat) {
-    if (createFreeChat()) { S.scheduleOpen = false; setCollapsed('chats', false); }
+    if (createFreeChat()) { S.scheduleOpen = false; S.serverOpen = false; setCollapsed('chats', false); }
     return;
   }
   folderId.value = id;
@@ -389,7 +409,7 @@ function confirmCreate() {
   } else if (moving.value) {
     moveRequirement(moving.value.id, folderId.value);
   } else {
-    if (createRequirement(newName.value, '', folderId.value)) { S.scheduleOpen = false; setCollapsed('requirements', false); }
+    if (createRequirement(newName.value, '', folderId.value)) { S.scheduleOpen = false; S.serverOpen = false; setCollapsed('requirements', false); }
   }
   cancelCreate();
 }
@@ -404,6 +424,7 @@ function onCreateEnter(event) {
 async function onSelect(s) {
   if (!(await confirmSwitchIfBusy(s.id))) return;
   S.scheduleOpen = false;
+  S.serverOpen = false;
   if (s.id === S.activeId) return;
   switchSession(s.id);
 }

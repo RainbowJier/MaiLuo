@@ -16,9 +16,11 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createScheduleStore } from '../../electron/main/schedule-store.mjs';
+import { createServerProfileStore } from '../../electron/main/server-profiles.mjs';
 import { createRollbackService } from '../../electron/main/requirement-rollback.mjs';
 import { addDays, localDay, validDay } from '../../shared/schedule.mjs';
 import { normalizeScheduleImportPlan } from '../../shared/schedule-import.mjs';
+import { createServerAiService } from '../../electron/main/server-ai.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -171,6 +173,177 @@ ipcMain.on('sessions:save-sync', (event, data) => {
 
 const schedule = createScheduleStore(() => state.config.root);
 ipcMain.handle('schedule:request', (_event, action) => schedule(action));
+
+/* 模拟多服务器 SSH 与受控 AI 运维服务：不发起真实网络或模型调用 */
+const mockServers = new Map();
+const mockKnownHosts = new Map();
+const mockPendingProfileSaves = new Map();
+const mockProfilePrefix = Buffer.from('MOCKENC:');
+const mockServerProfiles = createServerProfileStore(
+  () => state.config.root,
+  {
+    isAvailable: () => true,
+    encrypt: text => Buffer.concat([mockProfilePrefix, Buffer.from(text, 'utf8').map(b => b ^ 0x5a)]),
+    decrypt: buf => {
+      if (!buf.subarray(0, mockProfilePrefix.length).equals(mockProfilePrefix)) throw new Error('decrypt failed');
+      return buf.subarray(mockProfilePrefix.length).map(b => b ^ 0x5a).toString('utf8');
+    },
+  },
+);
+const sendServerEvent = event => {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('server:event', event);
+};
+const mockServerHost = {
+  getSession(id) {
+    const s = mockServers.get(id);
+    return s ? { id, host: s.host, port: s.port, username: s.username, phase: s.phase } : null;
+  },
+  hasUnconfirmedExec() {
+    return false;
+  },
+  async execCommand(id, command, { signal } = {}) {
+    await sleep(60);
+    if (signal?.aborted) {
+      return { ok: false, command, exitCode: null, signal: null, stdout: '', stderr: '', truncated: false, durationMs: 60, aborted: true, timedOut: false, remoteExitConfirmed: false, error: '操作已停止' };
+    }
+    const s = mockServers.get(id);
+    if (!s || s.phase !== 'ready') throw new Error('服务器尚未连接完成或已断开');
+    if (command.includes('df -h')) {
+      return { ok: true, command, exitCode: 0, signal: null, stdout: 'Filesystem  Size  Used Avail Use% Mounted on\n/dev/vda1   100G   62G   38G  62% /\ntoken=super-secret-demo-token', stderr: '', truncated: false, durationMs: 42, aborted: false, timedOut: false, remoteExitConfirmed: true };
+    }
+    return { ok: true, command, exitCode: 0, signal: null, stdout: `[mock:${s.host}] ok: ${command}`, stderr: '', truncated: false, durationMs: 35, aborted: false, timedOut: false, remoteExitConfirmed: true };
+  },
+};
+const mockServerAi = createServerAiService({
+  serverHost: mockServerHost,
+  providerFactory: () => ({
+    async *execute(spec) {
+      const slow = spec.userPrompt.includes('跨标签延迟规划');
+      await sleep(slow ? 650 : 80);
+      if (spec.userPrompt.includes('以下是远端执行结果')) {
+        yield {
+          type: 'result',
+          isError: false,
+          text: JSON.stringify({
+            summary: '根分区使用率 62%，整体磁盘空间充足。',
+            findings: ['/dev/vda1 已用 62G / 100G', '高危清理步骤已按用户选择处理'],
+            nextGoals: ['查看 /var/log 目录占用详情'],
+          }),
+        };
+      } else {
+        yield {
+          type: 'result',
+          isError: false,
+          text: JSON.stringify({
+            summary: '排查磁盘空间并可选清理临时目录',
+            scope: '只读检查磁盘使用率，另含 1 项需二次确认的高危清理步骤。',
+            steps: [
+              { title: '检查文件系统空间', command: 'df -h', reason: '查看各挂载点占用比例' },
+              { title: '清理临时缓存', command: 'rm -rf /tmp/demo-cache', reason: '释放临时目录空间' },
+            ],
+            warnings: ['包含高危命令，执行到该步骤时会再次暂停等待确认。'],
+          }),
+        };
+      }
+    },
+  }),
+  notify: event => {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('server:ai-event', event);
+  },
+});
+ipcMain.handle('server:profiles-list', (_event, root) => mockServerProfiles.list(root));
+ipcMain.handle('server:profiles-delete', (_event, payload) => mockServerProfiles.remove(payload));
+ipcMain.handle('server:connect', async (_event, payload = {}) => {
+  const { root, profileId, saveToProject } = payload;
+  let host = payload.host;
+  let port = payload.port || 22;
+  let username = payload.username;
+  let password = payload.password;
+  let resolvedProfileId = null;
+  if (profileId && (typeof password !== 'string' || !password)) {
+    const creds = await mockServerProfiles.resolveCredentials({ root, profileId });
+    resolvedProfileId = creds.id;
+    host = creds.host;
+    port = creds.port;
+    username = creds.username;
+    password = creds.password;
+  } else if (profileId) {
+    resolvedProfileId = profileId;
+  }
+  let pendingSave = null;
+  if (saveToProject) {
+    const hasNewPassword = typeof payload.password === 'string' && payload.password.length > 0;
+    if (hasNewPassword) {
+      pendingSave = {
+        root,
+        profileId: resolvedProfileId,
+        host,
+        port,
+        username,
+        passwordEnc: mockServerProfiles.encryptPassword(password),
+      };
+    } else if (!resolvedProfileId) {
+      throw new Error('请填写密码后再保存到项目');
+    }
+  }
+  record('server:connect', { host, port, username, usedProfile: !!resolvedProfileId, saveToProject: !!saveToProject });
+  await sleep(60);
+  const id = randomUUID();
+  const key = `${host}:${port}`;
+  const fp = host === '192.0.2.11' ? 'SHA256:DEMOChangedHostKeyFingerprint0002' : 'SHA256:DEMOInitialHostKeyFingerprint0001';
+  const previousFingerprint = host === '192.0.2.11' ? 'SHA256:DEMOOldTrustedHostKeyFingerprint0000' : (mockKnownHosts.get(key) || null);
+  mockServers.set(id, { id, host, port, username, phase: 'waiting', key, fp });
+  if (pendingSave) mockPendingProfileSaves.set(id, pendingSave);
+  return { id, fingerprint: fp, previousFingerprint, changed: previousFingerprint !== null && previousFingerprint !== fp };
+});
+ipcMain.handle('server:confirm', async (_event, payload = {}) => {
+  record('server:confirm', payload);
+  const s = mockServers.get(payload.id);
+  if (!s) throw new Error('SSH 会话不存在');
+  if (!payload.accept) {
+    mockPendingProfileSaves.delete(payload.id);
+    mockServers.delete(payload.id);
+    sendServerEvent({ id: payload.id, type: 'closed' });
+    return;
+  }
+  mockKnownHosts.set(s.key, s.fp);
+  s.phase = 'ready';
+  setTimeout(() => {
+    if (!mockServers.has(s.id)) return;
+    const pendingSave = mockPendingProfileSaves.get(s.id);
+    if (pendingSave) {
+      mockPendingProfileSaves.delete(s.id);
+      mockServerProfiles.saveEncrypted(pendingSave)
+        .then(({ profile, profiles }) => {
+          sendServerEvent({ id: s.id, type: 'profile-saved', profile, profiles });
+        })
+        .catch(err => {
+          sendServerEvent({ id: s.id, type: 'profile-save-error', message: err?.message || '保存失败' });
+        });
+    }
+    sendServerEvent({ id: s.id, type: 'connected' });
+    sendServerEvent({ id: s.id, type: 'data', data: `Welcome to ${s.host} (mock SSH)\r\n${s.username}@${s.host}:~$ ` });
+  }, 40);
+});
+ipcMain.handle('server:cancel', (_event, requestId) => { record('server:cancel', requestId); });
+ipcMain.handle('server:write', (_event, payload = {}) => {
+  record('server:write', payload);
+  const s = mockServers.get(payload.id);
+  if (s?.phase === 'ready' && payload.data) sendServerEvent({ id: payload.id, type: 'data', data: payload.data });
+});
+ipcMain.handle('server:resize', (_event, payload = {}) => { record('server:resize', payload); });
+ipcMain.handle('server:disconnect', (_event, id) => {
+  record('server:disconnect', id);
+  mockPendingProfileSaves.delete(id);
+  mockServerAi.disposeServer(id);
+  if (mockServers.delete(id)) sendServerEvent({ id, type: 'closed' });
+});
+ipcMain.handle('server:ai-plan', (_event, payload) => { record('server:ai-plan', payload); return mockServerAi.plan(payload); });
+ipcMain.handle('server:ai-plan-cancel', (_event, requestId) => mockServerAi.cancelPlan(requestId));
+ipcMain.handle('server:ai-plan-discard', (_event, planId) => mockServerAi.discardPlan(planId));
+ipcMain.handle('server:ai-run', (_event, payload) => { record('server:ai-run', payload); return mockServerAi.run(payload); });
+ipcMain.handle('server:ai-confirm-step', (_event, payload) => mockServerAi.confirmStep(payload));
+ipcMain.handle('server:ai-stop', (_event, serverId) => mockServerAi.stop(serverId));
 ipcMain.handle('schedule:ai-import-cancel', (_event, id) => record('schedule:ai-import-cancel', id));
 ipcMain.handle('schedule:ai-import', async (_event, payload = {}) => {
   record('schedule:ai-import', payload);

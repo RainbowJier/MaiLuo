@@ -3589,12 +3589,144 @@ async function testWideBoard(record) {
   }
 }
 
+async function testServerWorkspace() {
+  await resetScenario([], { root: PROJECT_ROOT });
+  await click(byId('server-open'));
+  await waitVisible('server-panel');
+  assert(await evalJs(`document.querySelector('[data-testid="server-open"]').getAttribute('aria-pressed') === 'true'`), 'server sidebar entry pressed');
+  assert(await evalJs(`!document.querySelector('.terminal-toggle')`), 'Pi terminal toggle hidden on server page');
+  await shot('server-empty');
+
+  const connectOne = async ({ host, port = '22', username = 'deploy', password = 'secret-demo-password', saveToProject = false, expectChanged = false }) => {
+    await click(byId('server-add'));
+    await waitVisible('server-connect-dialog');
+    await fill('server-host', host);
+    await fill('server-port', port);
+    await fill('server-username', username);
+    await fill('server-password', password);
+    if (saveToProject) {
+      await click(byId('server-save-project'));
+    }
+    await click(byId('server-connect-submit'));
+    await waitVisible('server-fingerprint-dialog');
+    if (expectChanged) {
+      assert(await evalJs(`document.querySelector('[data-testid="server-fingerprint-dialog"]').textContent.includes('指纹已变更')`), 'changed host key warning shown');
+      await shot('server-fingerprint-changed');
+    } else {
+      await shot('server-fingerprint');
+    }
+    await click(byId('server-fingerprint-accept'));
+    await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-fingerprint-dialog"]')`), 'fingerprint dialog closed');
+  };
+
+  await connectOne({ host: '192.0.2.10', saveToProject: true });
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 1 && document.querySelector('.server-terminal .xterm')`), 'first server terminal ready');
+  assert(await evalJs(`!document.querySelector('.server-terminal-head')`), 'no duplicate terminal header bar');
+  // Verify saved profile persisted encrypted (never plaintext) and added to .gitignore.
+  const serversJsonPath = path.join(PROJECT_ROOT, '.MaiLuo', 'servers.json');
+  const gitignorePath = path.join(PROJECT_ROOT, '.MaiLuo', '.gitignore');
+  await waitFor(() => fs.existsSync(serversJsonPath), 'servers.json written after connect');
+  const savedRaw = fs.readFileSync(serversJsonPath, 'utf8');
+  assert(!savedRaw.includes('secret-demo-password'), 'plaintext password must not appear in servers.json');
+  assert(fs.existsSync(gitignorePath) && fs.readFileSync(gitignorePath, 'utf8').includes('servers.json'), '.gitignore ignores servers.json');
+  // Re-open connect dialog to inspect saved server list and connect via saved profile without retyping password.
+  await click(byId('server-add'));
+  await waitVisible('server-saved-list');
+  assert(await evalJs(`document.querySelector('[data-testid="server-saved-item"]').textContent.includes('192.0.2.10:22') && document.querySelector('[data-testid="server-saved-item"]').textContent.includes('已存密码')`), 'saved profile shown with password badge');
+  await shot('server-saved-profiles');
+  await click(byId('server-saved-connect'));
+  await waitVisible('server-fingerprint-dialog');
+  await click(byId('server-fingerprint-accept'));
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'connected using saved encrypted password');
+  await click('[data-testid="server-tab-close"]', { index: 1 });
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 1`), 'closed duplicate saved tab');
+  await connectOne({ host: '192.0.2.11', expectChanged: true });
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'second server tab opened');
+
+  // Switch back to server 1 and verify delayed planning keeps bound target even after switching tabs!
+  await click('[data-testid="server-tab"]', { index: 0 });
+  await fill('server-ai-goal', '跨标签延迟规划检查磁盘');
+  await click(byId('server-ai-submit'));
+  // Immediately switch to server 2 while server 1 plan is still in-flight.
+  await click('[data-testid="server-tab"]', { index: 1 });
+  await sleep(800);
+  assert(await evalJs(`!document.querySelector('[data-testid="server-ai-scope-dialog"]')`), 'server 1 plan does not pop over server 2');
+  // Switch back to server 1 — its bound scope dialog appears showing server 1 address!
+  await click('[data-testid="server-tab"]', { index: 0 });
+  await waitVisible('server-ai-scope-dialog');
+  assert(await evalJs(`document.querySelector('[data-testid="server-ai-scope-target"]').textContent.includes('192.0.2.10:22')`), 'scope dialog bound to server 1 snapshot');
+  assert(await evalJs(`document.querySelector('[data-testid="server-ai-scope-dialog"]').textContent.includes('高危')`), 'high risk step flagged in scope dialog');
+  // Open command palette over scope dialog via Ctrl+K and press Escape — only palette closes!
+  await key('K', ['control']);
+  await waitVisible('command-palette');
+  await key('Escape');
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="command-palette"]')`), 'palette closed on Escape');
+  assert(await evalJs(`!!document.querySelector('[data-testid="server-ai-scope-dialog"]')`), 'scope dialog stays open after closing palette');
+  // Switching to schedule via command palette hides the Teleport scope dialog cleanly.
+  await key('K', ['control']);
+  await waitVisible('command-palette');
+  await fill('command-palette-input', '打开任务排期看板');
+  await key('Enter');
+  await waitVisible('schedule-panel');
+  assert(await evalJs(`!document.querySelector('[data-testid="server-ai-scope-dialog"]')`), 'scope dialog hidden on schedule page');
+  await click(byId('server-open'));
+  await waitVisible('server-panel');
+  await waitVisible('server-ai-scope-dialog');
+  await shot('server-ai-scope');
+  // Opt into redacted output summary explicitly.
+  await click(byId('server-ai-allow-summary'));
+  await click(byId('server-ai-authorize'));
+  await waitVisible('server-ai-approval');
+  await shot('server-ai-approval');
+  // Switch to server 2 while server 1 waits for approval — verify state isolation!
+  await click('[data-testid="server-tab"]', { index: 1 });
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-ai-approval"]')`), 'server 2 does not show server 1 approval');
+  await click('[data-testid="server-tab"]', { index: 0 });
+  await waitVisible('server-ai-approval');
+  await click(byId('server-ai-approve-step'));
+  await waitFor(() => evalJs(`document.querySelector('.server-ai-log').textContent.includes('根分区使用率 62%')`), 'AI summary rendered after execution');
+  await shot('server-workspace-light');
+  await evalJs(`document.documentElement.dataset.theme = 'dark'`);
+  await sleep(180);
+  await shot('server-workspace-dark');
+  await evalJs(`document.documentElement.dataset.theme = 'light'`);
+
+  // Verify switching to schedule and back keeps both server tabs alive!
+  await click(byId('schedule-open'));
+  await waitVisible('schedule-panel');
+  await click(byId('server-open'));
+  await waitVisible('server-panel');
+  assert(await evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 2`), 'server tabs survive page switches');
+
+  // Verify password is never echoed into any AI IPC call.
+  const calls = (await getState()).calls.filter(c => String(c.channel).startsWith('server:ai-'));
+  assert(calls.length >= 2 && !JSON.stringify(calls).includes('secret-demo-password'), 'SSH password never sent to AI IPC');
+
+  // Close tabs cleanly.
+  await click('[data-testid="server-tab-close"]', { index: 1 });
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 1`), 'second server tab closed');
+  await click('[data-testid="server-tab-close"]', { index: 0 });
+  await waitFor(() => evalJs(`document.querySelectorAll('[data-testid="server-tab"]').length === 0 && !!document.querySelector('[data-testid="server-empty-connect"]')`), 'last server tab closed');
+
+  // Delete saved server profile from project and confirm it is removed from servers.json.
+  await click(byId('server-empty-connect'));
+  await waitVisible('server-saved-list');
+  await evalJs('window.__useConfirmDialog = true');
+  await click(byId('server-saved-delete'));
+  await waitVisible('confirm-dialog');
+  await click(byId('confirm-ok'));
+  await evalJs('window.__useConfirmDialog = false');
+  await waitFor(() => evalJs(`!document.querySelector('[data-testid="server-saved-list"]')`), 'saved profile deleted from dialog');
+  assert(JSON.parse(fs.readFileSync(serversJsonPath, 'utf8')).profiles.length === 0, 'servers.json cleared after delete');
+}
+
 const tests = [
   ['01-boot-terminal-and-layout', testBootTerminalAndLayout],
   ['02-requirement-crud', testRequirementCrud],
   ['02-requirement-groups', testRequirementGroups],
   ['02-free-chat-continuity', testFreeChatContinuity],
   ['23-schedule', testSchedule],
+  ['24-server', testServerWorkspace],
   ['03-discussion-progress-label', testDiscussionProgress],
   ['04-discussion-context', testDiscussionContext],
   ['05-discussion-blocked', testDiscussionBlocked],

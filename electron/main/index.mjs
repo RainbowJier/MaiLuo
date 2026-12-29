@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, screen } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -16,6 +16,9 @@ import { readJson, writeJson, flushWrites } from './persist.mjs';
 import { detectProjects } from './project.mjs';
 import { BLOCKED_CHILD_ENV_KEYS, sanitizeChildEnv } from './child-env.mjs';
 import { createLogger } from './logger.mjs';
+import { createServerHost } from './server-host.mjs';
+import { createServerProfileStore } from './server-profiles.mjs';
+import { createServerAiService } from './server-ai.mjs';
 import { createTerminalHost } from './terminal-host.mjs';
 import { buildPiTerminalArgs, findPiSessionFile, resolvePiRuntime } from './agent-runtime.mjs';
 import { createDaemonBridge } from './daemon-bridge.mjs';
@@ -39,6 +42,9 @@ const RENDERER_FILE = path.join(__dirname, '../renderer/index.html');
 const TRUSTED_FILE_URL = pathToFileURL(RENDERER_FILE).href;
 
 let win = null;
+let serverHost;
+let serverProfiles;
+let serverAi;
 let evalWatcher = null;
 let daemonBridge = null;
 let activeTrustedOrigin = null;
@@ -182,6 +188,72 @@ function createWindow() {
   const sendWindowState = () => {
     if (win && !win.isDestroyed() && !wc.isDestroyed()) wc.send('window:state', { maximized: win.isMaximized() });
   };
+  const contents = win.webContents;
+  const pendingProfileSaves = new Map();
+  let aiService;
+  const profilesStore = createServerProfileStore(
+    async () => (await readJson('config.json', {})).root,
+    {
+      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      encrypt: text => safeStorage.encryptString(text),
+      decrypt: buf => safeStorage.decryptString(buf),
+    },
+  );
+  const sendServerEvent = event => {
+    if (!contents.isDestroyed() && !contents.isCrashed()) contents.send('server:event', event);
+  };
+  const servers = createServerHost(event => {
+    if (event?.type === 'connected' && event.id) {
+      const pendingSave = pendingProfileSaves.get(event.id);
+      if (pendingSave) {
+        pendingProfileSaves.delete(event.id);
+        profilesStore.saveEncrypted(pendingSave)
+          .then(({ profile, profiles }) => {
+            sendServerEvent({ id: event.id, type: 'profile-saved', profile, profiles });
+          })
+          .catch(err => {
+            sendServerEvent({
+              id: event.id,
+              type: 'profile-save-error',
+              message: err?.message || '无法将服务器密码保存到当前项目',
+            });
+          });
+      }
+    }
+    if (event?.type === 'closed' && event.id) {
+      pendingProfileSaves.delete(event.id);
+      aiService?.disposeServer(event.id);
+    }
+    sendServerEvent(event);
+  }, {
+    read: () => readJson('server-known-hosts.json', {}, { strict: true }),
+    write: data => writeJson('server-known-hosts.json', data),
+  });
+  aiService = createServerAiService({
+    serverHost: servers,
+    providerFactory: () => createPiCliProvider(),
+    getModel: async () => {
+      const cfg = await readJson('config.json', {});
+      const cleanModel = typeof cfg?.model === 'string' ? cfg.model.trim() : '';
+      return cleanModel && MODEL_RE.test(cleanModel) ? cleanModel : '';
+    },
+    notify: event => {
+      if (!contents.isDestroyed() && !contents.isCrashed()) contents.send('server:ai-event', event);
+    },
+  });
+  serverHost = servers;
+  serverProfiles = profilesStore;
+  serverAi = aiService;
+  const disposeServers = () => {
+    pendingProfileSaves.clear();
+    aiService.dispose();
+    servers.dispose();
+  };
+  contents.once('destroyed', disposeServers);
+  contents.on('render-process-gone', disposeServers);
+  contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) disposeServers();
+  });
   win.on('maximize', sendWindowState);
   win.on('unmaximize', sendWindowState);
   win.on('closed', () => { win = null; });
@@ -471,6 +543,55 @@ if (gotSingleInstanceLock) {
 
   /* 原生终端：PTY 里跑本机 pi TUI，pi 的会话 jsonl 用于分析结果提取。 */
   let history;
+  handleTrusted('server:profiles-list', (_event, root) => serverProfiles.list(root));
+  handleTrusted('server:profiles-delete', (_event, payload) => serverProfiles.remove(payload));
+  handleTrusted('server:connect', async (_event, payload) => {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const { root, profileId, saveToProject, requestId } = p;
+    let host = p.host;
+    let port = p.port ?? 22;
+    let username = p.username;
+    let password = p.password;
+    let resolvedProfileId = null;
+    if (profileId && (typeof password !== 'string' || !password)) {
+      const creds = await serverProfiles.resolveCredentials({ root, profileId });
+      resolvedProfileId = creds.id;
+      host = creds.host;
+      port = creds.port;
+      username = creds.username;
+      password = creds.password;
+    } else if (profileId) {
+      resolvedProfileId = profileId;
+    }
+    let pendingSave = null;
+    if (saveToProject) {
+      const hasNewPassword = typeof p.password === 'string' && p.password.length > 0;
+      if (hasNewPassword) {
+        const passwordEnc = serverProfiles.encryptPassword(password);
+        pendingSave = { root, profileId: resolvedProfileId, host, port, username, passwordEnc };
+      } else if (!resolvedProfileId) {
+        throw new Error('请填写密码后再保存到项目');
+      }
+    }
+    try {
+      const result = await serverHost.connect({ host, port, username, password, requestId });
+      if (pendingSave && result?.id) {
+        pendingProfileSaves.set(result.id, pendingSave);
+      }
+      return result;
+    } finally {
+      password = undefined;
+    }
+  });
+  for (const action of ['confirm', 'cancel', 'write', 'resize', 'disconnect']) {
+    handleTrusted(`server:${action}`, (_event, payload) => serverHost[action](payload));
+  }
+  handleTrusted('server:ai-plan', (_event, payload) => serverAi.plan(payload));
+  handleTrusted('server:ai-plan-cancel', (_event, requestId) => serverAi.cancelPlan(requestId));
+  handleTrusted('server:ai-plan-discard', (_event, planId) => serverAi.discardPlan(planId));
+  handleTrusted('server:ai-run', (_event, payload) => serverAi.run(payload));
+  handleTrusted('server:ai-confirm-step', (_event, payload) => serverAi.confirmStep(payload));
+  handleTrusted('server:ai-stop', (_event, serverId) => serverAi.stop(serverId));
   const terminalHost = createTerminalHost({
     notify: (event) => {
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
@@ -506,6 +627,8 @@ if (gotSingleInstanceLock) {
     workspaceClosing = true;
     try { evalWatcher?.close(); } catch {}
     evalWatcher = null;
+    serverAi?.dispose();
+    serverHost?.dispose();
     terminalHost.dispose();
     const disposeBridge = () => {
       try {
@@ -525,7 +648,7 @@ if (gotSingleInstanceLock) {
       if (disposeTimer) clearTimeout(disposeTimer);
     });
     // 所有窗口关闭并完成 beforeunload 同步入队写入后，等待在途原子落盘与桥接释放完成再退出
-    Promise.allSettled([flushWrites(2000), schedule.flush(), disposeWithTimeout]).finally(() => app.quit());
+    Promise.allSettled([flushWrites(2000), schedule.flush(), serverProfiles?.flush?.(), disposeWithTimeout]).finally(() => app.quit());
   });
 
   /* ---------------- IPC ---------------- */

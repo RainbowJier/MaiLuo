@@ -71,6 +71,9 @@ export function buildPiCliArgs(spec = {}) {
     const mode = policyObj?.mode ?? policyObj?.type;
 
     args.push('--no-extensions', '--no-mcp');
+    if (s.isolated === true) {
+      args.push('--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files', '--no-approve');
+    }
     if (mode === 'none') {
       args.push('--no-tools');
     } else if (mode === 'read-only' || mode === 'scoped-write') {
@@ -352,13 +355,25 @@ export async function killProcessTree(pid, platform = process.platform, options 
     return { ok: true, forced: false, alreadyExited: true };
   }
 
-  const exited = await waitForExit(pid, graceMs, (p) => {
-    if (!checkAlive(p)) {
+  const isPosixAlive = (p) => {
+    // Poll the POSIX process group first so surviving child processes are not missed,
+    // and fall back to checking the direct pid when the process is not a group leader.
+    try {
+      if (checkAlive(-p)) return true;
+    } catch (err) {
+      if (err?.code !== 'ESRCH' && err?.code !== 'EPERM') throw err;
+    }
+    return checkAlive(p);
+  };
+  const checkPosixKill = (p) => {
+    if (!isPosixAlive(p)) {
       const e = new Error('ESRCH');
       e.code = 'ESRCH';
       throw e;
     }
-  }, sleepFn, pollIntervalMs);
+  };
+
+  const exited = await waitForExit(pid, graceMs, checkPosixKill, sleepFn, pollIntervalMs);
   if (exited) {
     return { ok: true, forced: false };
   }
@@ -367,6 +382,10 @@ export async function killProcessTree(pid, platform = process.platform, options 
     sendPosixSignal('SIGKILL');
   } catch (err) {
     return { ok: false, forced: true, error: err?.message || String(err) };
+  }
+  const killed = await waitForExit(pid, Math.min(graceMs, 500), checkPosixKill, sleepFn, pollIntervalMs);
+  if (!killed) {
+    return { ok: false, forced: true, error: 'Process group did not exit after SIGKILL' };
   }
   return { ok: true, forced: true };
 }
@@ -515,10 +534,21 @@ export function createPiCliProvider({
     const terminateChild = () => {
       if (childExited || killPromise) return killPromise;
       if (Number.isInteger(child.pid) && child.pid > 0) {
-        killPromise = Promise.resolve().then(() => killTree(child.pid, platform)).catch(() => {});
+        killPromise = Promise.resolve()
+          .then(() => killTree(child.pid, platform))
+          .then((res) => {
+            if (res && res.ok === false) {
+              console.warn(`[agent-provider] failed to terminate pid ${child.pid}: ${res.error || 'unknown error'}`);
+            }
+            return res;
+          })
+          .catch((err) => {
+            console.warn(`[agent-provider] terminate error for pid ${child.pid}: ${err?.message || String(err)}`);
+            return { ok: false, forced: false, error: err?.message || String(err) };
+          });
       } else {
         try { child.kill?.('SIGTERM'); } catch { /* ignore */ }
-        killPromise = Promise.resolve();
+        killPromise = Promise.resolve(null);
       }
       return killPromise;
     };
