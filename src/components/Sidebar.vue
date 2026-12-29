@@ -40,6 +40,7 @@
       </svg>
       <span>服务器连接</span>
     </button>
+    <div class="sidebar-divider" aria-hidden="true"></div>
     <nav class="nav groups" aria-label="会话导航">
       <section v-for="group in groups" :key="group.title" :aria-label="group.title">
         <div class="groups-head">

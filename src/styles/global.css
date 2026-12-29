@@ -326,7 +326,8 @@ html[data-theme="dark"] .brand-seal { color: var(--bg-main); }
   border-radius: var(--radius-pill); background: var(--accent);
 }
 .schedule-entry[aria-pressed="true"] svg { color: var(--accent); }
-.nav.groups { --fold-duration: 400ms; --fold-fade: 300ms; --fold-ease: cubic-bezier(.42, 0, .24, 1); min-height: 0; gap: 20px; padding: 16px 12px 12px; overflow-x: hidden; overflow-anchor: none; }
+.sidebar-divider { flex-shrink: 0; margin: 10px 12px 0; border-top: 1px dashed var(--border); }
+.nav.groups { --fold-duration: 400ms; --fold-fade: 300ms; --fold-ease: cubic-bezier(.42, 0, .24, 1); min-height: 0; gap: 20px; padding: 12px 12px 12px; overflow-x: hidden; overflow-anchor: none; }
 .nav.groups > section { flex: none; }
 /* 用内容自身的高度展开，快速反向点击时从当前进度继续。 */
 .sidebar-fold {
@@ -379,18 +380,27 @@ html[data-theme="dark"] .brand-seal { color: var(--bg-main); }
 /* 列表头部与行内重命名 */
 .groups-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 4px 10px; }
 .groups-head .add-folder { margin-left: auto; }
+.req-folder { margin: 2px 4px 4px 18px; }
 .folder-row, .folder-toggle { display: flex; align-items: center; }
-.folder-row { gap: 2px; padding: 3px 6px 3px 4px; border-radius: 7px; }
+.folder-row { gap: 0; padding: 2px 0 2px 6px; border-radius: var(--radius-sm); transition: background var(--dur-fast) var(--ease-out); }
 .folder-row:hover { background: var(--bg-hover); }
-.folder-toggle { flex: 1; min-width: 0; gap: 6px; padding: 5px 0; background: none; border: none; cursor: pointer; color: var(--text-primary); font-size: 13px; font-weight: 550; }
+.folder-toggle { flex: 1; min-width: 0; gap: 5px; margin-right: 4px; padding: 3px 0; min-height: 22px; background: none; border: none; cursor: pointer; color: var(--text-secondary); font-size: 12px; font-weight: 500; text-align: left; transition: color var(--dur-fast) var(--ease-out); }
+.folder-row:hover .folder-toggle, .folder-toggle:focus-visible { color: var(--text-primary); }
 .folder-toggle span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.folder-toggle small, .folder-toggle svg { flex: none; color: var(--text-secondary); }
+.folder-toggle small { flex: none; font-size: 11px; line-height: 1; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.folder-toggle svg { width: 12px; height: 12px; flex: none; color: var(--text-tertiary); }
 .folder-toggle svg, .groups-title svg { transition: transform var(--fold-duration) var(--fold-ease); }
 .folder-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-.req-folder .folder-items { margin-left: 11px; padding-left: 5px; border-left: 1px solid var(--border); }
-.req-folder .req-card { padding-inline: 7px; }
+.folder-row .g-btn { width: 24px; height: 22px; border-radius: var(--radius-sm); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+.folder-row:is(:hover, :focus-within) .g-btn { opacity: 1; }
+.folder-row .g-btn:hover { background: var(--selected); color: var(--text-primary); }
+.req-folder .folder-items { margin-left: 11px; padding: 2px 0 2px 5px; border-left: 1px solid var(--border); }
+.nav.groups .req-folder .empty-hint { padding: 5px 8px 5px 10px; font-size: 12px; color: var(--text-tertiary); }
+.req-folder .req-card { padding-inline: 6px; }
 .req-folder .req-actions .g-btn { width: 20px; }
-.ungrouped-title { padding: 10px; color: var(--text-secondary); font-size: 12px; }
+.ungrouped-title { padding: 10px 4px 3px 24px; color: var(--text-tertiary); font-size: 11px; font-weight: 500; }
+.ungrouped-title + .sidebar-fold .req-card { margin: 0 4px 0 18px; padding-inline: 6px; }
+.ungrouped-title + .sidebar-fold .req-actions .g-btn { width: 20px; }
 .modal-footer .remove-folder { margin-right: auto; color: var(--red); }
 .groups-title { display: flex; align-items: center; flex: 1; min-width: 0; gap: 6px; height: 28px; border: 0; background: transparent; cursor: pointer; font-size: 12px; color: var(--text-secondary); letter-spacing: .02em; font-weight: 600; transition: color var(--dur-fast); }
 .groups-title:hover { color: var(--text-primary); }
